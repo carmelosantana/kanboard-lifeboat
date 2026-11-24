@@ -1,0 +1,152 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
+use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Test\Engine\EngineFixture;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Introspection on SQLite, on the host: Kanboard's own schema (built by its migrations) and small crafted ones.
+ */
+class IntrospectorTest extends TestCase
+{
+    public static function tearDownAfterClass(): void
+    {
+        EngineFixture::dropAll();
+    }
+
+    private static function memory(string ...$ddl): PDO
+    {
+        $pdo = Connection::open(['driver' => 'sqlite', 'filename' => ':memory:']);
+        foreach ($ddl as $sql) {
+            $pdo->exec($sql);
+        }
+
+        return $pdo;
+    }
+
+    public function testKanboardInsertOrderPutsUsersBeforeTasks(): void
+    {
+        $introspector = new Introspector(EngineFixture::fresh('sqlite'));
+        $order = $introspector->insertOrder($introspector->tables());
+
+        $this->assertSame($introspector->tables(), array_values(array_intersect($introspector->tables(), $order)));
+        $this->assertCount(count($introspector->tables()), $order);
+        $this->assertLessThan(array_search('tasks', $order, true), array_search('users', $order, true));
+        $this->assertLessThan(array_search('columns', $order, true), array_search('projects', $order, true));
+    }
+
+    public function testCycleThrows(): void
+    {
+        $introspector = new Introspector(self::memory(
+            'CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER REFERENCES b(id))',
+            'CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id))',
+            'CREATE TABLE c (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id))',
+            'CREATE TABLE d (id INTEGER PRIMARY KEY)',
+        ));
+        try {
+            $introspector->insertOrder($introspector->tables());
+            $this->fail('a foreign-key cycle was ordered');
+        } catch (LifeboatException $e) {
+            $this->assertSame('fk_cycle', $e->code());
+            // Only the tables on the cycle, not those that merely depend on it.
+            $this->assertSame(['tables' => ['a', 'b']], $e->context());
+        }
+    }
+
+    public function testSelfReferenceIsIgnoredAndOutsideTablesToo(): void
+    {
+        $introspector = new Introspector(self::memory(
+            'CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), up INTEGER REFERENCES child(id))',
+            'CREATE TABLE parent (id INTEGER PRIMARY KEY, other INTEGER REFERENCES elsewhere(id))',
+        ));
+        $this->assertSame(['parent', 'child'], $introspector->insertOrder(['child', 'parent']));
+        $this->assertSame(['child'], $introspector->insertOrder(['child']));
+    }
+
+    public function testTablesAreSortedBaseTablesWithoutSqliteInternals(): void
+    {
+        $introspector = new Introspector(self::memory(
+            'CREATE TABLE zeta (id INTEGER PRIMARY KEY AUTOINCREMENT)',
+            'CREATE TABLE alpha (id INTEGER)',
+            'CREATE VIEW beta AS SELECT id FROM alpha',
+            'INSERT INTO zeta DEFAULT VALUES',
+        ));
+        $this->assertSame(['alpha', 'zeta'], $introspector->tables());
+        $this->assertFalse($introspector->isEmpty());
+        $this->assertTrue((new Introspector(self::memory()))->isEmpty());
+    }
+
+    public function testTableInfoOnSqlite(): void
+    {
+        $introspector = new Introspector(self::memory(
+            'CREATE TABLE owners (id INTEGER PRIMARY KEY, code VARCHAR(10) NOT NULL UNIQUE)',
+            'CREATE TABLE things (
+                id INTEGER PRIMARY KEY,
+                owner_code VARCHAR(10) REFERENCES owners(code),
+                name VARCHAR(255) NOT NULL,
+                body TEXT,
+                ratio REAL,
+                hours NUMERIC DEFAULT 0,
+                project INTEGER, slot INTEGER,
+                UNIQUE (project, slot)
+            )',
+            'CREATE UNIQUE INDEX things_name_idx ON things (name)',
+            'CREATE INDEX things_body_idx ON things (body)',
+            'CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (b, a), FOREIGN KEY (a) REFERENCES owners)',
+        ));
+
+        $things = $introspector->table('things');
+        $this->assertInstanceOf(TableInfo::class, $things);
+        $this->assertSame('things', $things->name);
+        $this->assertSame(['id', 'owner_code', 'name', 'body', 'ratio', 'hours', 'project', 'slot'], array_keys($things->columns));
+        $this->assertSame(['type' => 'varchar', 'length' => 255, 'nullable' => false, 'float' => null], $things->columns['name']);
+        $this->assertSame(['type' => 'text', 'length' => null, 'nullable' => true, 'float' => null], $things->columns['body']);
+        $this->assertSame('double', $things->columns['ratio']['float']);
+        $this->assertSame('double', $things->columns['hours']['float']);
+        $this->assertNull($things->columns['id']['float']);
+        $this->assertSame(['id'], $things->primaryKey);
+        $this->assertTrue($things->intPrimaryKey);
+        $this->assertNull($things->sequence);
+        $this->assertSame([['columns' => ['owner_code'], 'refTable' => 'owners', 'refColumns' => ['code']]], $things->foreignKeys);
+        $this->assertSame([['name'], ['project', 'slot']], $things->uniqueColumns);
+
+        $pairs = $introspector->table('pairs');
+        $this->assertSame(['b', 'a'], $pairs->primaryKey);
+        $this->assertFalse($pairs->intPrimaryKey);
+        // REFERENCES owners with no column list means owners' primary key.
+        $this->assertSame([['columns' => ['a'], 'refTable' => 'owners', 'refColumns' => ['id']]], $pairs->foreignKeys);
+        $this->assertSame([['code']], $introspector->table('owners')->uniqueColumns);
+    }
+
+    public function testUnknownTableIsRefused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new Introspector(self::memory('CREATE TABLE a (id INTEGER)')))->table('b');
+    }
+
+    public function testSqliteConnection(): void
+    {
+        $pdo = self::memory();
+        $this->assertSame(PDO::ERRMODE_EXCEPTION, $pdo->getAttribute(PDO::ATTR_ERRMODE));
+        $this->assertSame('sqlite', Connection::driver($pdo));
+        $this->assertSame(1, (int) $pdo->query('PRAGMA foreign_keys')->fetchColumn());
+    }
+
+    public function testUnknownDriverAndDsnInjectionAreRefused(): void
+    {
+        foreach ([
+            ['driver' => 'mssql', 'database' => 'x'],
+            ['driver' => 'mysql', 'hostname' => 'db;unix_socket=/tmp/x', 'database' => 'kanboard', 'username' => 'u', 'password' => 'p'],
+            ['driver' => 'postgres', 'hostname' => 'db', 'database' => "kanboard;sslmode=disable", 'username' => 'u', 'password' => 'p'],
+        ] as $settings) {
+            try {
+                Connection::open($settings);
+                $this->fail('opened '.$settings['driver']);
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+}

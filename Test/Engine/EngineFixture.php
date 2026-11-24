@@ -2,6 +2,7 @@
 namespace Kanboard\Plugin\Lifeboat\Test\Engine;
 
 use Kanboard\Core\Security\Role;
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
 use PDO;
 use PHPUnit\Framework\TestCase;
 use PicoDb\Database;
@@ -49,7 +50,7 @@ final class EngineFixture
 
     /**
      * A new, uniquely named database holding Kanboard's core schema at \Schema\VERSION, as Kanboard's own
-     * migrations build it. Answers Lifeboat's kind of connection to it (see pdoOptions()).
+     * migrations build it. Answers Lifeboat's kind of connection to it (Connection::open()).
      *
      * The migrations run once per process through PicoDb, into a template; each call clones it, because the 139
      * MySQL migrations take about 30 s. SQLite copies the file, Postgres uses CREATE DATABASE … TEMPLATE, MySQL
@@ -196,17 +197,36 @@ final class EngineFixture
         }
     }
 
-    private static function connect(string $engine, string $name): PDO
+    /**
+     * Connection::open() settings for a database fresh() made, from its PDO (MySQL: DATABASE(), Postgres:
+     * current_database(), SQLite: the main file).
+     */
+    public static function settings(string $engine, PDO $pdo): array
     {
         if ($engine === 'sqlite') {
-            $pdo = new PDO('sqlite:'.$name, null, null, self::pdoOptions($engine));
-            $pdo->exec('PRAGMA foreign_keys = ON');
+            $file = $pdo->query('PRAGMA database_list')->fetch(PDO::FETCH_ASSOC)['file'];
 
-            return $pdo;
+            return ['driver' => 'sqlite', 'filename' => $file];
+        }
+
+        return self::settingsFor($engine, (string) $pdo->query($engine === 'mysql' ? 'SELECT DATABASE()' : 'SELECT current_database()')->fetchColumn());
+    }
+
+    private static function settingsFor(string $engine, string $name): array
+    {
+        if ($engine === 'sqlite') {
+            return ['driver' => 'sqlite', 'filename' => $name];
         }
         $url = self::url($engine);
 
-        return new PDO(self::dsn($engine, $url, $name), $url['user'], $url['pass'], self::pdoOptions($engine));
+        return ['driver' => $engine, 'hostname' => $url['host'], 'port' => $url['port'] ?? null, 'username' => $url['user'],
+            'password' => $url['pass'], 'database' => $name];
+    }
+
+    /** Lifeboat's own kind of connection to a test database. */
+    private static function connect(string $engine, string $name): PDO
+    {
+        return Connection::open(self::settingsFor($engine, $name));
     }
 
     /** A quoted MySQL identifier (db or db.table). The names are lb_t_<hex> or from information_schema. */
