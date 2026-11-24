@@ -83,8 +83,13 @@ final class Snapshot
             }
             return;
         }
-        if ($source->inTransaction()) {
-            $source->exec('ROLLBACK');
+        // A dead connection (killed, timed out) can't roll back, and its transaction is gone with it anyway.
+        // Swallowed so that end(), called from a `finally`, never replaces the exception that is really wrong.
+        try {
+            if ($source->inTransaction()) {
+                $source->exec('ROLLBACK');
+            }
+        } catch (\PDOException) {
         }
     }
 }

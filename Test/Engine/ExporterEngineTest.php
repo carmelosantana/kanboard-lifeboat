@@ -90,6 +90,30 @@ class ExporterEngineTest extends TestCase
         }
     }
 
+    public function testEndSurvivesADeadConnection(): void
+    {
+        // Kills: ROLLBACK's PDOException escaping end(), where (in a finally) it would replace the exception
+        // that is really wrong; end() not marking the snapshot ended.
+        EngineFixture::skipUnlessEngine($this, 'mysql', 'postgres');
+        $engine = EngineFixture::engine();
+        $pdo = EngineFixture::fresh($engine);
+        $killer = Connection::open(EngineFixture::settings($engine, $pdo));
+        $id = (int) $pdo->query($engine === 'mysql' ? 'SELECT CONNECTION_ID()' : 'SELECT pg_backend_pid()')->fetchColumn();
+
+        $snapshot = new Snapshot();
+        $snapshot->begin($pdo, new TempFiles($this->dir.'/tmp'));
+        $killer->exec($engine === 'mysql' ? "KILL $id" : "SELECT pg_terminate_backend($id)");
+        usleep(200000);
+
+        $snapshot->end();
+        $snapshot->end();
+        // Ended, so it can begin again (on a live connection) instead of refusing "already begun".
+        $snapshot->begin($killer, new TempFiles($this->dir.'/tmp'));
+        $this->assertTrue($killer->inTransaction());
+        $snapshot->end();
+        $this->assertFalse($killer->inTransaction());
+    }
+
     public function testExportRoundTripsWithSourceHashes(): void
     {
         EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);

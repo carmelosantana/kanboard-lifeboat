@@ -13,6 +13,8 @@ final readonly class ExportRequest
      * @param list<array{name: string, version: string, has_tables: bool}> $plugins the manifest's `plugins`
      * @param ?string $filesDir Kanboard's files directory; null exports the database only
      * @param string $outPath where the encrypted archive is written (ArchiveCipher publishes it by rename)
+     * @param list<string> $excludeDirs absolute directories never walked, whole subtree, compared by realpath
+     *     (the glue passes Lifeboat's own data directory, so the key and the archives never enter an archive)
      */
     public function __construct(
         public string $kanboardVersion,
@@ -20,6 +22,7 @@ final readonly class ExportRequest
         public ?string $filesDir,
         public string $outPath,
         public Key $key,
+        public array $excludeDirs = [],
     ) {
     }
 }

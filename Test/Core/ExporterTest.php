@@ -67,7 +67,7 @@ class ExporterTest extends TestCase
         return str_repeat("\x24", 32);
     }
 
-    private function request(?string $filesDir): ExportRequest
+    private function request(?string $filesDir, array $excludeDirs = []): ExportRequest
     {
         return new ExportRequest(
             kanboardVersion: '1.2.47',
@@ -75,12 +75,18 @@ class ExporterTest extends TestCase
             filesDir: $filesDir,
             outPath: $this->dir.'/out/a.lbx',
             key: Key::instance(self::raw()),
+            excludeDirs: $excludeDirs,
         );
     }
 
-    private function exporter(?Closure $free = null): Exporter
+    private function exporter(?Closure $free = null, ?string $tmpDir = null): Exporter
     {
-        return new Exporter($this->pdo, new TempFiles($this->dir.'/tmp'), $free);
+        return new Exporter($this->pdo, new TempFiles($tmpDir ?? $this->dir.'/tmp'), $free);
+    }
+
+    private function outEntries(): array
+    {
+        return array_values(array_diff(scandir($this->dir.'/out'), ['.', '..']));
     }
 
     /** Decrypts $lbx into tmp/plain.zip and opens it; returns the reader and the header. */
@@ -266,6 +272,121 @@ class ExporterTest extends TestCase
         $read = $snapshot->begin($this->pdo, new TempFiles($quoted));
         $this->assertSame(3, (int) $read->query('SELECT COUNT(*) FROM tags')->fetchColumn());
         $snapshot->end();
+    }
+
+    public function testExecutableNamesAreSkippedAndReported(): void
+    {
+        // Kills: a stray .htaccess failing the whole backup (late, after the snapshot); skipped files not
+        // reported; the rest of the files dropped with it.
+        file_put_contents($this->dir.'/files/.htaccess', 'Deny from all');
+        file_put_contents($this->dir.'/files/tasks/12/shell.php.jpg', '<?php');
+        file_put_contents($this->dir.'/files/tasks/12/a1', 'first');
+
+        $result = $this->exporter()->export($this->request($this->dir.'/files'));
+
+        $this->assertSame(['tasks/12/a1'], array_column($result->manifest->files, 'path'));
+        $this->assertSame([
+            ['path' => '.htaccess', 'rule' => 'executable'],
+            ['path' => 'tasks/12/shell.php.jpg', 'rule' => 'executable'],
+        ], $result->skipped);
+        $this->assertSame([], $this->exporter()->export($this->request(null))->skipped);
+    }
+
+    public static function badNames(): array
+    {
+        return [
+            'non-ASCII' => [["tasks/12/caf\u{e9}"], 'non_ascii', 'tasks/12/caf%C3%A9'],
+            'case collision' => [['tasks/12/Report', 'tasks/12/report'], 'collision', 'tasks/12/report'],
+            'trailing dot' => [['tasks/12/x.'], 'segment', 'tasks/12/x.'],
+        ];
+    }
+
+    /** @dataProvider badNames */
+    public function testBadNamesFailBeforeTheSnapshot(array $names, string $rule, string $path): void
+    {
+        // Kills: names checked only in ArchiveWriter::addFile (after the whole database was streamed), without
+        // a path; the case collision surfacing as a plain InvalidArgumentException.
+        foreach ($names as $name) {
+            file_put_contents($this->dir.'/files/'.$name, 'x');
+        }
+        $probed = false;
+        try {
+            $this->exporter(function () use (&$probed) {
+                $probed = true;
+                return false;
+            })->export($this->request($this->dir.'/files'));
+            $this->fail('expected archive_invalid');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame(['rule' => $rule, 'path' => $path], $e->context());
+        }
+        $this->assertFalse($probed, 'names are checked before the pre-flight');
+        $this->assertSame([], $this->tmpEntries());
+        $this->assertSame([], $this->outEntries());
+    }
+
+    public function testExcludedDirsAreNeverWalked(): void
+    {
+        // Kills: excludeDirs ignored (the key and archives would back themselves up); compared by spelling
+        // instead of realpath.
+        mkdir($this->dir.'/files/lifeboat/archives', 0700, true);
+        file_put_contents($this->dir.'/files/lifeboat/key', str_repeat('k', 32));
+        file_put_contents($this->dir.'/files/lifeboat/archives/x.lbx', 'archive');
+        file_put_contents($this->dir.'/files/tasks/12/a1', 'first');
+
+        $result = $this->exporter()->export($this->request($this->dir.'/files', [$this->dir.'/files/tasks/../lifeboat']));
+
+        $this->assertSame(['tasks/12/a1'], array_column($result->manifest->files, 'path'));
+    }
+
+    public function testTempDirParentUnderFilesDirIsExcluded(): void
+    {
+        // Kills: no auto-exclusion of Lifeboat's own directory when tmp/ lives under the walk root.
+        mkdir($this->dir.'/files/lifeboat/tmp', 0700, true);
+        file_put_contents($this->dir.'/files/lifeboat/key', str_repeat('k', 32));
+        file_put_contents($this->dir.'/files/tasks/12/a1', 'first');
+
+        $result = $this->exporter(null, $this->dir.'/files/lifeboat/tmp')->export($this->request($this->dir.'/files'));
+
+        $this->assertSame(['tasks/12/a1'], array_column($result->manifest->files, 'path'));
+    }
+
+    public function testOutputDirOnAnotherDeviceNeedsTheEstimate(): void
+    {
+        // Kills: free space probed at tmp/ only. Same device: 2x at tmp/ covers both. /dev/shm is another
+        // device than the test temp dir on Linux.
+        if (!is_dir('/dev/shm') || !is_writable('/dev/shm') || stat('/dev/shm')['dev'] === stat($this->dir)['dev']) {
+            $this->markTestSkipped('needs /dev/shm on another device');
+        }
+        $tmp = realpath($this->dir.'/tmp');
+        $out = '/dev/shm/lifeboat-out-'.bin2hex(random_bytes(6));
+        mkdir($out, 0700);
+        try {
+            $probes = [];
+            $free = function (string $dir) use (&$probes, $tmp) {
+                $probes[] = $dir;
+                return $dir === $tmp ? PHP_INT_MAX : 0;
+            };
+            $request = new ExportRequest('1.2.47', [], null, $out.'/a.lbx', Key::instance(self::raw()));
+            try {
+                $this->exporter($free)->export($request);
+                $this->fail('expected disk_space');
+            } catch (LifeboatException $e) {
+                $this->assertSame('disk_space', $e->code());
+            }
+            $this->assertSame([$tmp, $out], $probes);
+            $this->assertSame([], array_values(array_diff(scandir($out), ['.', '..'])));
+
+            // On the same device as tmp/ the out dir isn't probed separately.
+            $probes = [];
+            $this->exporter($free)->export($this->request(null));
+            $this->assertSame([$tmp], $probes);
+        } finally {
+            foreach (glob($out.'/*') ?: [] as $f) {
+                unlink($f);
+            }
+            rmdir($out);
+        }
     }
 
     public function testPolicy(): void
