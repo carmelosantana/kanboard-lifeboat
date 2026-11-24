@@ -1,0 +1,95 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Test\Engine\EngineFixture;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * @group engines
+ */
+class EngineSmokeTest extends TestCase
+{
+    public static function tearDownAfterClass(): void
+    {
+        EngineFixture::dropAll();
+    }
+
+    public function testFreshKanboardSchemaHasUsersTable(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $pdo = EngineFixture::fresh(EngineFixture::engine());
+
+        $this->assertSame([['username' => 'admin']], $pdo->query("SELECT username FROM users WHERE username = 'admin'")->fetchAll(PDO::FETCH_ASSOC));
+        $this->assertSame(PDO::ERRMODE_EXCEPTION, $pdo->getAttribute(PDO::ATTR_ERRMODE));
+    }
+
+    public function testSeedProfilesLoad(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        foreach (['basic' => 3, 'edge' => 6] as $profile => $tasks) {
+            $pdo = EngineFixture::fresh(EngineFixture::engine());
+            EngineFixture::seed($pdo, $profile);
+            $this->assertSame($tasks, (int) $pdo->query('SELECT COUNT(*) FROM tasks')->fetchColumn(), $profile);
+            $this->assertSame(3, (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn(), $profile);
+        }
+        $this->assertSame('Emoji 🛟 and ü, ß, 漢字', $pdo->query('SELECT title FROM tasks WHERE id = 2147483000')->fetchColumn());
+        $this->assertSame(9007199254740000, (int) $pdo->query('SELECT date_due FROM tasks WHERE id = 2147483000')->fetchColumn());
+        // A row inserted without an id lands after the seeded ones on every engine (Postgres: the sequence moved).
+        $pdo->exec("INSERT INTO tags (name, project_id, color_id) VALUES ('after-seed', 1, '')");
+        $this->assertSame(3, (int) $pdo->query("SELECT id FROM tags WHERE name = 'after-seed'")->fetchColumn());
+    }
+
+    public function testLocalInfileRefused(): void
+    {
+        EngineFixture::skipUnlessEngine($this, 'mysql');
+        // The default is already off in pdo_mysql, so the option itself is asserted too: Lifeboat's connections
+        // state it rather than inherit it.
+        $this->assertFalse(EngineFixture::pdoOptions('mysql')[PDO::MYSQL_ATTR_LOCAL_INFILE] ?? null);
+
+        $pdo = EngineFixture::fresh('mysql');
+        $pdo->exec('CREATE TABLE lb_infile_probe (line TEXT)');
+        try {
+            $pdo->exec("LOAD DATA LOCAL INFILE '/etc/hostname' INTO TABLE lb_infile_probe");
+            $this->fail('LOAD DATA LOCAL INFILE was accepted');
+        } catch (PDOException $e) {
+            $this->assertSame(0, (int) $pdo->query('SELECT COUNT(*) FROM lb_infile_probe')->fetchColumn());
+        }
+    }
+
+    // Lifeboat's own version_1 for this engine, run twice on a Kanboard database: the second run changes nothing.
+    public function testLifeboatSchemaRunsTwice(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $engine = EngineFixture::engine();
+        require_once __DIR__.'/../../Schema/'.['sqlite' => 'Sqlite', 'mysql' => 'Mysql', 'postgres' => 'Postgres'][$engine].'.php';
+        $pdo = EngineFixture::fresh($engine);
+
+        \Kanboard\Plugin\Lifeboat\Schema\version_1($pdo);
+        \Kanboard\Plugin\Lifeboat\Schema\version_1($pdo);
+
+        $archive = fn (string $n) => $pdo->prepare('INSERT INTO lifeboat_archives (archive_id, filename, size, sha256, created_at, kind, key_kind, includes_files, kanboard_version, engine)
+            VALUES (?, ?, 5000000000, ?, 1795000000, ?, ?, 1, ?, ?)')->execute([str_repeat($n, 32), "f$n.zip.lbx", str_repeat('e', 64), 'manual', 'instance', '1.2.47', $engine]);
+        $archive('a');
+        $archive('b');
+        $ids = $pdo->query('SELECT id FROM lifeboat_archives ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+        $pdo->exec('DELETE FROM lifeboat_archives WHERE id = '.(int) $ids[1]);
+        $archive('c');
+        $this->assertGreaterThan((int) $ids[1], (int) $pdo->query("SELECT id FROM lifeboat_archives WHERE filename = 'fc.zip.lbx'")->fetchColumn(), 'id reused');
+        $this->assertSame(5000000000, (int) $pdo->query("SELECT size FROM lifeboat_archives WHERE filename = 'fa.zip.lbx'")->fetchColumn());
+
+        $pdo->exec("INSERT INTO lifeboat_lease (id, operation, holder_user_id, started_at, unlock_hash) VALUES (1, 'restore', 1, 1, 'x')");
+        try {
+            $pdo->exec("INSERT INTO lifeboat_lease (id, operation, holder_user_id, started_at, unlock_hash) VALUES (2, 'restore', 1, 1, 'x')");
+            $this->fail('a second lease row was accepted');
+        } catch (PDOException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $indexes = match ($engine) {
+            'sqlite' => "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'lifeboat\\_%\\_idx' ESCAPE '\\'",
+            'mysql' => "SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name LIKE 'lifeboat\\_%\\_idx'",
+            'postgres' => "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname LIKE 'lifeboat\\_%\\_idx'",
+        };
+        $found = $pdo->query($indexes)->fetchAll(PDO::FETCH_COLUMN);
+        sort($found);
+        $this->assertSame(['lifeboat_archives_created_at_idx', 'lifeboat_log_created_at_idx'], $found);
+    }
+}
