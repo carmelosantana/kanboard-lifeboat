@@ -297,8 +297,11 @@ final class EngineFixture
 
         return [
             'users' => [
-                ['id' => 2, 'username' => 'alice', 'password' => '', 'name' => 'Alice Example', 'email' => 'alice@example.test', 'role' => Role::APP_MANAGER],
-                ['id' => 3, 'username' => 'bob', 'password' => '', 'name' => 'Bob Example', 'email' => 'bob@example.test', 'role' => Role::APP_USER],
+                // lock_expiration_date is explicit: its default is 0 on SQLite and Postgres, NULL on MySQL.
+                ['id' => 2, 'username' => 'alice', 'password' => '', 'name' => 'Alice Example', 'email' => 'alice@example.test', 'role' => Role::APP_MANAGER,
+                    'lock_expiration_date' => 0],
+                ['id' => 3, 'username' => 'bob', 'password' => '', 'name' => 'Bob Example', 'email' => 'bob@example.test', 'role' => Role::APP_USER,
+                    'lock_expiration_date' => 0],
             ],
             'projects' => [
                 ['id' => 1, 'name' => 'Lifeboat fixture', 'is_active' => 1, 'last_modified' => $t, 'owner_id' => 2, 'identifier' => 'LBF'],

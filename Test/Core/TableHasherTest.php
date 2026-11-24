@@ -1,0 +1,70 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
+use Kanboard\Plugin\Lifeboat\Core\Data\TableHasher;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * The per-table hash: SHA-256 over one normalised JSON line per row, in the order given.
+ */
+class TableHasherTest extends TestCase
+{
+    private const ROWS = [
+        ['id' => 1, 'time_spent' => '0.100000001490116', 'title' => 'a'],
+        ['id' => 2, 'time_spent' => '0.5', 'title' => 'b'],
+    ];
+
+    public function testDigestIsOverLinesInOrder(): void
+    {
+        $expected = hash('sha256', Normaliser::line(self::ROWS[0])."\n".Normaliser::line(self::ROWS[1])."\n");
+
+        $this->assertSame($expected, TableHasher::hash(self::ROWS, ['id', 'time_spent', 'title'], []));
+        $this->assertSame(hash('sha256', ''), TableHasher::hash([], ['id'], []));
+    }
+
+    public function testOrderMatters(): void
+    {
+        $columns = ['id', 'time_spent', 'title'];
+
+        $this->assertNotSame(
+            TableHasher::hash(self::ROWS, $columns, []),
+            TableHasher::hash(array_reverse(self::ROWS), $columns, []),
+        );
+    }
+
+    public function testProjectionIgnoresExtraColumns(): void
+    {
+        $extra = array_map(fn (array $row) => $row + ['is_admin' => 1], self::ROWS);
+
+        $this->assertSame(TableHasher::hash(self::ROWS, ['id', 'title'], []), TableHasher::hash($extra, ['id', 'title'], []));
+        $this->assertNotSame(TableHasher::hash(self::ROWS, ['id', 'title'], []), TableHasher::hash(self::ROWS, ['id', 'time_spent', 'title'], []));
+    }
+
+    public function testProjectionOrderIsByName(): void
+    {
+        $this->assertSame(TableHasher::hash(self::ROWS, ['title', 'id'], []), TableHasher::hash(self::ROWS, ['id', 'title'], []));
+    }
+
+    public function testFloatPrecisionOverride(): void
+    {
+        // The same value read from a MySQL FLOAT (single) and a SQLite REAL (double): equal once both are single.
+        $mysql = [['id' => 1, 'time_spent' => '0.100000001490116']];
+        $sqlite = [['id' => 1, 'time_spent' => '0.1']];
+        $columns = ['id', 'time_spent'];
+
+        $this->assertNotSame(TableHasher::hash($mysql, $columns, []), TableHasher::hash($sqlite, $columns, []));
+        $this->assertSame(
+            TableHasher::hash($mysql, $columns, ['time_spent' => 'single']),
+            TableHasher::hash($sqlite, $columns, ['time_spent' => 'single']),
+        );
+        $this->assertSame(
+            TableHasher::hash([['id' => 1, 'time_spent' => null]], $columns, ['time_spent' => 'single']),
+            TableHasher::hash([['id' => 1, 'time_spent' => null]], $columns, []),
+        );
+    }
+
+    public function testMissingColumnThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        TableHasher::hash(self::ROWS, ['id', 'nope'], []);
+    }
+}

@@ -1,0 +1,121 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
+use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Row values as the archive and the per-table hash see them, whatever the engine's PDO driver handed back.
+ */
+class NormaliserTest extends TestCase
+{
+    private static function table(array $types): TableInfo
+    {
+        $columns = [];
+        foreach ($types as $name => [$type, $float]) {
+            $columns[$name] = ['type' => $type, 'length' => null, 'nullable' => true, 'float' => $float];
+        }
+
+        return new TableInfo('t', $columns, ['id'], [], [], true, null);
+    }
+
+    public function testTypes(): void
+    {
+        $t = self::table([
+            'id' => ['bigint', null],
+            'is_active' => ['boolean', null],
+            'is_open' => ['tinyint', null],
+            'score' => ['integer', null],
+            'big' => ['bigint', null],
+            'note' => ['text', null],
+            'title' => ['varchar', null],
+            'time_spent' => ['real', 'single'],
+            'rate' => ['double precision', 'double'],
+            'missing' => ['integer', null],
+        ]);
+
+        $row = Normaliser::row([
+            'title' => 'Emoji 🛟 and a ZWJ 👩‍💻',
+            'id' => '12',
+            'is_active' => true,
+            'is_open' => false,
+            'score' => 7,
+            'big' => '9007199254740993',
+            'note' => 42,
+            'time_spent' => -0.0,
+            'rate' => '1.5',
+            'missing' => null,
+        ], $t);
+
+        $this->assertSame([
+            'big' => 9007199254740993,
+            'id' => 12,
+            'is_active' => 1,
+            'is_open' => 0,
+            'missing' => null,
+            'note' => '42',
+            'rate' => '1.5',
+            'score' => 7,
+            'time_spent' => '0',
+            'title' => 'Emoji 🛟 and a ZWJ 👩‍💻',
+        ], $row);
+        $this->assertSame(
+            '{"big":9007199254740993,"id":12,"is_active":1,"is_open":0,"missing":null,"note":"42","rate":"1.5","score":7,"time_spent":"0","title":"Emoji 🛟 and a ZWJ 👩‍💻"}',
+            Normaliser::line($row),
+        );
+    }
+
+    public function testSqliteDeclaredTypesAndDriverStrings(): void
+    {
+        // SQLite declares INTEGER / INT / BIGINT; MySQL's emulated prepares hand back every value as a string.
+        $t = self::table(['a' => ['int', null], 'b' => ['smallint', null], 'c' => ['numeric', 'double'], 'd' => ['float', 'single']]);
+
+        $this->assertSame(['a' => -3, 'b' => 0, 'c' => '0', 'd' => '0.1'], Normaliser::row(['d' => '0.1', 'c' => 0, 'b' => '0', 'a' => '-3'], $t));
+    }
+
+    public function testValueThatDoesNotFitItsColumnStaysAString(): void
+    {
+        // SQLite stores whatever it is given; nothing is lost, so a cross-engine verify sees the difference.
+        $t = self::table(['n' => ['integer', null], 'f' => ['numeric', 'double']]);
+
+        $this->assertSame(['f' => 'abc', 'n' => '1.5'], Normaliser::row(['n' => 1.5, 'f' => 'abc'], $t));
+        $this->assertSame(['f' => null, 'n' => '12a'], Normaliser::row(['n' => '12a', 'f' => null], $t));
+    }
+
+    public function testUnknownColumnThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Normaliser::row(['nope' => 1], self::table(['id' => ['integer', null]]));
+    }
+
+    public function testSinglePrecisionCollapses(): void
+    {
+        $this->assertSame(Normaliser::float(0.3, 'single'), Normaliser::float(0.1 + 0.2, 'single'));
+        // %.15g already rounds 0.1 + 0.2 to 0.3, so the double pair that differs is MySQL's case: FLOAT 0.1 read
+        // back through the binary protocol as the double 0.10000000149011612.
+        $this->assertSame(Normaliser::float(0.1, 'single'), Normaliser::float(0.10000000149011612, 'single'));
+        $this->assertSame('0.1', Normaliser::float(0.10000000149011612, 'single'));
+        $this->assertNotSame(Normaliser::float(0.1, 'double'), Normaliser::float(0.10000000149011612, 'double'));
+        $this->assertSame('0.100000001490116', Normaliser::float(0.10000000149011612, 'double'));
+    }
+
+    public function testFloatFormats(): void
+    {
+        $this->assertSame('0', Normaliser::float(-0.0, 'double'));
+        $this->assertSame('0', Normaliser::float('-0', 'single'));
+        $this->assertSame('-1.5', Normaliser::float('-1.5', 'single'));
+        $this->assertSame('3', Normaliser::float(3, 'double'));
+        $this->assertSame('1234568', Normaliser::float(1234567.89, 'single'));
+    }
+
+    public function testUnknownPrecisionThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Normaliser::float(1.0, 'half');
+    }
+
+    public function testLineRefusesInvalidUtf8(): void
+    {
+        $this->expectException(JsonException::class);
+        Normaliser::line(['t' => "\xC3\x28"]);
+    }
+}
