@@ -89,7 +89,7 @@ class ArchiveRoundTripTest extends TestCase
         $w->addFile('tasks/12/abc', $this->dir.'/src/tasks/12/abc');
         $w->addFile('top', $this->dir.'/src/top');
         $m = new Manifest(
-            archiveId: 'abcdef0123456789',
+            archiveId: '0123456789abcdef0123456789abcdef',
             createdAt: 1763600000,
             kanboardVersion: '1.2.47',
             sourceEngine: 'sqlite',
@@ -123,7 +123,7 @@ class ArchiveRoundTripTest extends TestCase
     private static function manifestArray(array $tables = [], array $files = []): array
     {
         return [
-            'format' => 1, 'archive_id' => 'abcdef0123456789', 'created_at' => 1, 'kanboard_version' => '1.2.47',
+            'format' => 1, 'archive_id' => '0123456789abcdef0123456789abcdef', 'created_at' => 1, 'kanboard_version' => '1.2.47',
             'source_engine' => 'mysql', 'plugins' => [], 'tables' => $tables, 'files' => $files,
             'includes_files' => $files !== [],
         ];
@@ -142,6 +142,9 @@ class ArchiveRoundTripTest extends TestCase
         $z->open($path, ZipArchive::CREATE);
         foreach ($entries as $name => $bytes) {
             $z->addFromString($name, $bytes);
+            if (str_starts_with($name, 'tables/')) {
+                $z->setCompressionName($name, ZipArchive::CM_STORE);
+            }
         }
         if ($manifest !== null) {
             $z->addFromString('manifest.json', json_encode($manifest));
@@ -226,7 +229,29 @@ class ArchiveRoundTripTest extends TestCase
             'duplicate file' => array_replace($valid, ['files' => [$valid['files'][0], $valid['files'][0]]]),
             'files without includes_files' => array_replace($valid, ['includes_files' => false]),
             'tables not a list' => array_replace($valid, ['tables' => ['t' => $valid['tables'][0]]]),
+            'archive_id 16 hex' => array_replace($valid, ['archive_id' => 'abcdef0123456789']),
+            'archive_id 64 hex' => array_replace($valid, ['archive_id' => str_repeat('a', 64)]),
+            'archive_id upper' => array_replace($valid, ['archive_id' => str_repeat('A', 32)]),
+            'column injection' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['columns' => ['id"; DROP TABLE users; --']])]]),
+            'column newline' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['columns' => ["a\nb"]])]]),
+            'column space' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['columns' => ['a b']])]]),
+            'column too long' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['columns' => [str_repeat('a', 65)]])]]),
+            'plugin name' => array_replace($valid, ['plugins' => [['name' => '../A', 'version' => '1', 'has_tables' => false]]]),
+            'plugin name too long' => array_replace($valid, ['plugins' => [['name' => str_repeat('A', 65), 'version' => '1', 'has_tables' => false]]]),
+            'plugin version control' => array_replace($valid, ['plugins' => [['name' => 'A', 'version' => "1\n", 'has_tables' => false]]]),
+            'duplicate plugin' => array_replace($valid, ['plugins' => [['name' => 'A', 'version' => '1', 'has_tables' => false], ['name' => 'A', 'version' => '2', 'has_tables' => false]]]),
+            'kanboard_version control' => array_replace($valid, ['kanboard_version' => "1.2.47\0"]),
+            'kanboard_version too long' => array_replace($valid, ['kanboard_version' => str_repeat('1', 33)]),
+            'sha256 trailing newline' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['sha256' => hash('sha256', 'x')."\n"])]]),
+            'column trailing newline' => array_replace($valid, ['tables' => [array_replace($valid['tables'][0], ['columns' => ["a\n"]])]]),
+            'archive_id trailing newline' => array_replace($valid, ['archive_id' => str_repeat('a', 32)."\n"]),
+            'kanboard_version non-ascii' => array_replace($valid, ['kanboard_version' => "1.2.\u{e9}"]),
         ];
+        // Mixed-case identifiers are fine (plugin tables, Postgres quoted names): only the character set is fixed.
+        Manifest::fromArray(array_replace($valid, [
+            'tables' => [array_replace($valid['tables'][0], ['columns' => ['Id_2', str_repeat('a', 64)]])],
+            'plugins' => [['name' => 'TimeReport', 'version' => '1.7.1', 'has_tables' => true], ['name' => 'Ai_Connector2', 'version' => '1.2.0-rc.1', 'has_tables' => false]],
+        ]));
         foreach ($bad as $label => $array) {
             try {
                 Manifest::fromArray($array);
@@ -298,6 +323,64 @@ class ArchiveRoundTripTest extends TestCase
     {
         $r = ArchiveReader::open($this->oneTable($line."\n"), new EntryPolicy());
         self::assertCode('archive_invalid', fn () => iterator_to_array($r->rows('t')));
+    }
+
+    public function testRowKeysMustBeExactlyTheManifestColumns(): void
+    {
+        // Rows feed prepared INSERTs keyed by column name: a key the manifest doesn't list never gets through.
+        $cases = [
+            'foreign key' => '{"evil; DROP TABLE x":1,"zzz":"q"}',
+            'extra key' => '{"a":1,"b":2}',
+            'missing key' => '{}',
+            'other key' => '{"b":1}',
+        ];
+        foreach ($cases as $label => $line) {
+            $r = ArchiveReader::open($this->oneTable($line."\n"), new EntryPolicy());
+            try {
+                iterator_to_array($r->rows('t'));
+                $this->fail('Accepted: '.$label);
+            } catch (LifeboatException $e) {
+                $this->assertSame('archive_invalid', $e->code(), $label);
+                $this->assertSame('columns', $e->context()['rule'] ?? null, $label);
+            }
+        }
+    }
+
+    /** A gzip body of $n empty stored deflate blocks (5 bytes each) that inflates to nothing. */
+    private static function emptyBlockGzip(int $n): string
+    {
+        return "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03".str_repeat("\x00\x00\x00\xff\xff", $n)."\x03\x00".pack('V', 0).pack('V', 0);
+    }
+
+    public function testZipDeflatedTableEntryRefused(): void
+    {
+        // The writer stores tables (they are gzip already); a zip-deflated one would let a tiny zip feed an
+        // unbounded gzip stream to inflate.
+        $path = $this->craft(['tables/t.jsonl.gz' => self::emptyBlockGzip(200000)], self::manifestArray([self::tableEntry('t', 0, '')]));
+        $z = new ZipArchive();
+        $z->open($path);
+        $z->setCompressionName('tables/t.jsonl.gz', ZipArchive::CM_DEFLATE);
+        $z->close();
+        $this->assertLessThan(100000, filesize($path));
+
+        self::assertCode('archive_invalid', fn () => ArchiveReader::open($path, new EntryPolicy()), 'compression');
+    }
+
+    public function testCompressedTableBytesAreCounted(): void
+    {
+        // 1 MB of empty deflate blocks inflates to 0 bytes: the bytes fed to inflate count against the caps too.
+        $gz = self::emptyBlockGzip(200000);
+        $path = $this->craft(['tables/t.jsonl.gz' => $gz], self::manifestArray([self::tableEntry('t', 0, '')]));
+        $z = new ZipArchive();
+        $z->open($path);
+        $z->setCompressionName('tables/t.jsonl.gz', ZipArchive::CM_STORE);
+        $z->close();
+
+        $this->assertSame([], iterator_to_array(ArchiveReader::open($path, new EntryPolicy())->rows('t')));
+        $r = ArchiveReader::open($path, new EntryPolicy(maxTableBytes: 1024));
+        self::assertCode('archive_invalid', fn () => iterator_to_array($r->rows('t')), 'table_size');
+        $r = ArchiveReader::open($path, new EntryPolicy(maxTotalBytes: 4096));
+        self::assertCode('archive_invalid', fn () => iterator_to_array($r->rows('t')), 'total_size');
     }
 
     public function testTruncatedGzipRejected(): void
@@ -475,6 +558,36 @@ class ArchiveRoundTripTest extends TestCase
         // An unfinished writer leaves nothing behind in tmp/: no table temp file, no partial plaintext zip.
         unset($w);
         $this->assertSame(['.', '..'], scandir($this->dir.'/tmp'));
+    }
+
+    public function testAttachmentChangedBeforeFinishIsCaught(): void
+    {
+        // ZipArchive reads the file at close(), after addFile() recorded its size and hash: a change in between
+        // must not produce an archive whose bytes disagree with its manifest.
+        file_put_contents($this->dir.'/src/tasks/12/abc', 'attachment bytes');
+        $zip = $this->dir.'/tmp/w.zip';
+        $w = ArchiveWriter::open($zip);
+        $w->addFile('tasks/12/abc', $this->dir.'/src/tasks/12/abc');
+        file_put_contents($this->dir.'/src/tasks/12/abc', 'ATTACHMENT BYTES');
+        $m = Manifest::fromArray(self::manifestArray([], $w->files()));
+
+        try {
+            $w->finish($m);
+            $this->fail('finish accepted a changed attachment');
+        } catch (RuntimeException $e) {
+            $this->assertNotInstanceOf(LifeboatException::class, $e);
+        }
+        unset($w);
+        $this->assertSame(['.', '..'], scandir($this->dir.'/tmp'));
+    }
+
+    public function testWriterRefusesCaseFoldDuplicateFile(): void
+    {
+        file_put_contents($this->dir.'/src/top', 'x');
+        $w = ArchiveWriter::open($this->dir.'/tmp/w.zip');
+        $w->addFile('a/B', $this->dir.'/src/top');
+        $this->expectException(InvalidArgumentException::class);
+        $w->addFile('A/b', $this->dir.'/src/top');
     }
 
     public function testAbortRemovesEverything(): void

@@ -5,7 +5,12 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 
 /**
  * manifest.json, the archive's last entry. fromArray() is strict: an unknown or missing key at any level, or a
- * value of the wrong type, is archive_invalid (context names the field, never a value).
+ * value of the wrong type, is archive_invalid (context names the field, never a value). Table, column and
+ * plugin names are identifiers ([A-Za-z0-9_]{1,64}; tables lowercase); versions are short printable ASCII.
+ *
+ * archive_id is the 16-byte id from the .lbx header as 32 lowercase hex (lifeboat_archives keeps it in a
+ * CHAR(32) column). This class can't see the header: restore must check archive_id equals the decrypted
+ * header's id (Task 11 enforces it).
  */
 final readonly class Manifest
 {
@@ -15,6 +20,13 @@ final readonly class Manifest
     private const PLUGIN_KEYS = ['name', 'version', 'has_tables'];
     private const TABLE_KEYS = ['name', 'rows', 'sha256', 'columns', 'float_precision'];
     private const FILE_KEYS = ['path', 'size', 'sha256'];
+    private const IDENTIFIER = '/^[A-Za-z0-9_]{1,64}$/D';
+    private const VERSION = '/^[\x21-\x7e]{1,32}$/D';
+
+    /** @var array<string, int> table name => index in $tables */
+    private array $tableIndex;
+    /** @var array<string, int> file path => index in $files */
+    private array $fileIndex;
 
     /**
      * @param list<array{name: string, version: string, has_tables: bool}> $plugins
@@ -32,6 +44,8 @@ final readonly class Manifest
         public bool $includesFiles,
     ) {
         self::validate($this->toArray());
+        $this->tableIndex = array_flip(array_column($tables, 'name'));
+        $this->fileIndex = array_flip(array_column($files, 'path'));
     }
 
     public static function fromArray(array $a): self
@@ -59,52 +73,46 @@ final readonly class Manifest
     /** @return ?array{name: string, rows: int, sha256: string, columns: list<string>, float_precision: array<string, string>} */
     public function table(string $name): ?array
     {
-        foreach ($this->tables as $t) {
-            if ($t['name'] === $name) {
-                return $t;
-            }
-        }
-        return null;
+        return isset($this->tableIndex[$name]) ? $this->tables[$this->tableIndex[$name]] : null;
     }
 
     /** @return ?array{path: string, size: int, sha256: string} */
     public function file(string $path): ?array
     {
-        foreach ($this->files as $f) {
-            if ($f['path'] === $path) {
-                return $f;
-            }
-        }
-        return null;
+        return isset($this->fileIndex[$path]) ? $this->files[$this->fileIndex[$path]] : null;
     }
 
     private static function validate(array $a): void
     {
         self::keys($a, self::KEYS, 'manifest');
         self::that($a['format'] === self::FORMAT, 'format');
-        self::that(is_string($a['archive_id']) && preg_match('/^[0-9a-f]{16,64}$/', $a['archive_id']) === 1, 'archive_id');
+        self::that(is_string($a['archive_id']) && preg_match('/^[0-9a-f]{32}$/D', $a['archive_id']) === 1, 'archive_id');
         self::that(is_int($a['created_at']) && $a['created_at'] >= 0, 'created_at');
-        self::that(is_string($a['kanboard_version']) && $a['kanboard_version'] !== '', 'kanboard_version');
+        self::that(is_string($a['kanboard_version']) && preg_match(self::VERSION, $a['kanboard_version']) === 1, 'kanboard_version');
         self::that(in_array($a['source_engine'], self::ENGINES, true), 'source_engine');
         self::that(is_bool($a['includes_files']), 'includes_files');
 
         self::that(is_array($a['plugins']) && array_is_list($a['plugins']), 'plugins');
+        $seen = [];
         foreach ($a['plugins'] as $p) {
             self::keys($p, self::PLUGIN_KEYS, 'plugins');
-            self::that(is_string($p['name']) && $p['name'] !== '' && is_string($p['version']) && is_bool($p['has_tables']), 'plugins');
+            self::that(is_string($p['name']) && preg_match(self::IDENTIFIER, $p['name']) === 1 && !isset($seen[$p['name']]), 'plugins.name');
+            $seen[$p['name']] = true;
+            self::that(is_string($p['version']) && preg_match(self::VERSION, $p['version']) === 1, 'plugins.version');
+            self::that(is_bool($p['has_tables']), 'plugins.has_tables');
         }
 
         self::that(is_array($a['tables']) && array_is_list($a['tables']), 'tables');
         $seen = [];
         foreach ($a['tables'] as $t) {
             self::keys($t, self::TABLE_KEYS, 'tables');
-            self::that(is_string($t['name']) && preg_match('/^[a-z0-9_]{1,64}$/', $t['name']) === 1 && !isset($seen[$t['name']]), 'tables.name');
+            self::that(is_string($t['name']) && preg_match('/^[a-z0-9_]{1,64}$/D', $t['name']) === 1 && !isset($seen[$t['name']]), 'tables.name');
             $seen[$t['name']] = true;
             self::that(is_int($t['rows']) && $t['rows'] >= 0, 'tables.rows');
             self::that(self::isSha256($t['sha256']), 'tables.sha256');
             $columns = $t['columns'];
             self::that(is_array($columns) && $columns !== [] && array_is_list($columns)
-                && count(array_filter($columns, fn ($c) => is_string($c) && $c !== '')) === count($columns)
+                && count(array_filter($columns, fn ($c) => is_string($c) && preg_match(self::IDENTIFIER, $c) === 1)) === count($columns)
                 && count(array_unique($columns)) === count($columns), 'tables.columns');
             self::that(is_array($t['float_precision']), 'tables.float_precision');
             foreach ($t['float_precision'] as $column => $precision) {
@@ -135,7 +143,7 @@ final readonly class Manifest
 
     private static function isSha256(mixed $v): bool
     {
-        return is_string($v) && preg_match('/^[0-9a-f]{64}$/', $v) === 1;
+        return is_string($v) && preg_match('/^[0-9a-f]{64}$/D', $v) === 1;
     }
 
     private static function that(bool $ok, string $field): void

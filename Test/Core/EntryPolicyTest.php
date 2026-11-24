@@ -46,6 +46,9 @@ class EntryPolicyTest extends TestCase
         $z->open($path, ZipArchive::CREATE);
         foreach ($entries as $name => $bytes) {
             str_ends_with($name, '/') ? $z->addEmptyDir(rtrim($name, '/')) : $z->addFromString($name, $bytes);
+            if (str_starts_with($name, 'tables/') && !str_ends_with($name, '/')) {
+                $z->setCompressionName($name, ZipArchive::CM_STORE);
+            }
         }
         if ($tweak) {
             $tweak($z);
@@ -110,6 +113,11 @@ class EntryPolicyTest extends TestCase
             'table name too long' => ['tables/'.str_repeat('a', 65).'.jsonl.gz', 'not_allowed'],
             'table nested' => ['tables/x/users.jsonl.gz', 'not_allowed'],
             'table dir nested' => ['tables/x/', 'not_allowed'],
+            // Windows and some servers strip a trailing space or dot: "x.php " would become x.php.
+            'trailing space' => ['files/x.php ', 'segment'],
+            'trailing dot' => ['files/x.php.', 'segment'],
+            'directory trailing dot' => ['files/dir./x', 'segment'],
+            'directory trailing space' => ['files/dir /x', 'segment'],
         ];
     }
 
@@ -207,6 +215,30 @@ class EntryPolicyTest extends TestCase
         // "files/a" as a file and "files/A/" as a directory would land on one path on a case-folding disk.
         $z = $this->zip(['files/a' => 'x', 'files/A/' => '']);
         self::assertRefused(fn () => (new EntryPolicy())->checkZip($z), 'collision');
+    }
+
+    public function testFileThatIsAlsoADirectoryRefused(): void
+    {
+        // "files/a" as a file and "files/a/b" need "a" to be both a file and a directory.
+        foreach ([['files/a' => 'x', 'files/a/b' => 'y'], ['files/A/b' => 'y', 'files/a' => 'x']] as $entries) {
+            $z = $this->zip($entries);
+            self::assertRefused(fn () => (new EntryPolicy())->checkZip($z), 'collision');
+        }
+        // A directory entry with its own children is fine.
+        $this->assertSame(['files/a/', 'files/a/b'], (new EntryPolicy())->checkZip($this->zip(['files/a/' => '', 'files/a/b' => 'y'])));
+    }
+
+    public function testTableEntryMustBeStored(): void
+    {
+        $z = $this->zip(['tables/t.jsonl.gz' => str_repeat('x', 1000)], function (ZipArchive $z): void {
+            $z->setCompressionName('tables/t.jsonl.gz', ZipArchive::CM_DEFLATE);
+        });
+        self::assertRefused(fn () => (new EntryPolicy())->checkZip($z), 'compression');
+
+        $z = $this->zip(['tables/t.jsonl.gz' => str_repeat('x', 1000)], function (ZipArchive $z): void {
+            $z->setCompressionName('tables/t.jsonl.gz', ZipArchive::CM_STORE);
+        });
+        $this->assertSame(['tables/t.jsonl.gz'], (new EntryPolicy())->checkZip($z));
     }
 
     public function testEntryCountCap(): void

@@ -72,13 +72,14 @@ final class EntryPolicy
         $isDir = str_ends_with($name, '/');
         $segments = explode('/', $isDir ? substr($name, 0, -1) : $name);
         foreach ($segments as $segment) {
-            if ($segment === '' || $segment === '.' || $segment === '..') {
+            // Also a trailing dot or space: Windows and some servers strip them ("x.php." becomes x.php).
+            if ($segment === '' || str_ends_with($segment, '.') || str_ends_with($segment, ' ')) {
                 self::refuse('segment');
             }
         }
 
         if ($name === 'manifest.json' || $name === 'tables/' || $name === 'files/'
-            || preg_match('#^tables/[a-z0-9_]{1,64}\.jsonl\.gz$#', $name)) {
+            || preg_match('#^tables/[a-z0-9_]{1,64}\.jsonl\.gz$#D', $name)) {
             return;
         }
         if ($segments[0] !== 'files' || count($segments) < 2) {
@@ -91,8 +92,10 @@ final class EntryPolicy
 
     /**
      * Checks every entry of an open zip before anything is read from it: the count, each name, its type from
-     * the external attributes, zip-level encryption and the compression method, and names that collide once
-     * lower-cased. Returns the names by index.
+     * the external attributes, zip-level encryption and the compression method (store or deflate; a table
+     * entry must be stored, as the writer writes it, so a tiny zip can't feed an unbounded gzip stream to
+     * inflate), names that collide once lower-cased, and a file name that another entry uses as a directory.
+     * Returns the names, list index = zip index.
      *
      * A unix symlink, device, fifo or socket is refused by its S_IFMT bits. A hardlink has no representation in
      * the zip central directory (Info-ZIP stores the linked file's content as a plain regular entry, and its
@@ -109,6 +112,8 @@ final class EntryPolicy
         }
         $names = [];
         $folded = [];
+        $files = [];
+        $parents = [];
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $name = $zip->getNameIndex($i, ZipArchive::FL_ENC_RAW);
             $stat = $zip->statIndex($i, ZipArchive::FL_ENC_RAW);
@@ -123,7 +128,8 @@ final class EntryPolicy
             if ($stat['encryption_method'] !== ZipArchive::EM_NONE) {
                 self::refuse('encrypted', $i);
             }
-            if (!in_array($stat['comp_method'], [ZipArchive::CM_STORE, ZipArchive::CM_DEFLATE], true)) {
+            $allowed = str_starts_with($name, 'tables/') && $name !== 'tables/' ? [ZipArchive::CM_STORE] : [ZipArchive::CM_STORE, ZipArchive::CM_DEFLATE];
+            if (!in_array($stat['comp_method'], $allowed, true)) {
                 self::refuse('compression', $i);
             }
             if ($opsys === ZipArchive::OPSYS_UNIX) {
@@ -138,7 +144,17 @@ final class EntryPolicy
                 self::refuse('collision', $i);
             }
             $folded[$key] = true;
+            if (!str_ends_with($name, '/')) {
+                $files[$key] = $i;
+            }
+            // Every parent of this entry must be a directory, so none may also be a file entry.
+            for ($at = strrpos($key, '/'); $at !== false; $at = strrpos($key, '/', $at - strlen($key) - 1)) {
+                $parents[substr($key, 0, $at)] = true;
+            }
             $names[] = $name;
+        }
+        foreach (array_intersect_key($files, $parents) as $i) {
+            self::refuse('collision', $i);
         }
 
         return $names;

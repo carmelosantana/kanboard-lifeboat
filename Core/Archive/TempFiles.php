@@ -31,7 +31,7 @@ final class TempFiles
     /** A new, empty 0600 file under tmp/ with a random name ending in $suffix (e.g. ".zip"). */
     public function create(string $suffix): string
     {
-        if (!preg_match('/^[A-Za-z0-9._-]{0,32}$/', $suffix)) {
+        if (!preg_match('/^[A-Za-z0-9._-]{0,32}$/D', $suffix)) {
             throw new InvalidArgumentException('Suffix is a short plain extension');
         }
         $path = $this->dir.'/lifeboat-'.bin2hex(random_bytes(12)).$suffix;

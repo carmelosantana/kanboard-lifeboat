@@ -23,6 +23,8 @@ final class ArchiveReader
 
     private ZipArchive $zip;
     private Manifest $manifest;
+    /** @var array<string, int> checked entry name => zip index */
+    private array $index;
     private int $total = 0;
 
     private function __construct(private readonly EntryPolicy $policy)
@@ -38,6 +40,7 @@ final class ArchiveReader
         }
         $r->zip = $zip;
         $names = $p->checkZip($zip);
+        $r->index = array_flip($names);
 
         if (!in_array('manifest.json', $names, true)) {
             self::refuse('manifest');
@@ -78,7 +81,9 @@ final class ArchiveReader
 
     /**
      * The table's rows, decoded line by line from its gzip stream: each line at most maxLineBytes, the table at
-     * most maxTableBytes decompressed. A row is a JSON object of int, string or null values. After the last
+     * most maxTableBytes decompressed, and the stored gzip bytes fed to inflate count against the same table
+     * and total caps (empty deflate blocks inflate to nothing). A row is a JSON object whose keys are exactly
+     * the manifest's columns and whose values are int, string or null. After the last
      * row the count and the SHA-256 of the decompressed stream must equal the manifest's (verify_failed).
      *
      * @return \Generator<int, array<string, int|string|null>>
@@ -86,6 +91,8 @@ final class ArchiveReader
     public function rows(string $table): \Generator
     {
         $meta = $this->manifest->table($table) ?? self::refuse('unlisted');
+        $columns = $meta['columns'];
+        sort($columns, SORT_STRING);
         $stream = $this->stream('tables/'.$table.'.jsonl.gz');
         $inflate = inflate_init(ZLIB_ENCODING_GZIP);
         $ctx = hash_init('sha256');
@@ -107,6 +114,10 @@ final class ArchiveReader
                     self::refuse('gzip');
                 }
                 $fed += strlen($chunk);
+                if ($fed > $this->policy->maxTableBytes) {
+                    self::refuse('table_size');
+                }
+                $this->count(strlen($chunk));
                 $out = @inflate_add($inflate, $chunk, ZLIB_SYNC_FLUSH);
                 if ($out === false) {
                     self::refuse('gzip');
@@ -131,7 +142,7 @@ final class ArchiveReader
                         self::refuse('line');
                     }
                     $rows++;
-                    yield self::row(substr($buffer, $at, $nl - $at));
+                    yield self::row(substr($buffer, $at, $nl - $at), $columns);
                     $at = $nl + 1;
                 }
                 $buffer = substr($buffer, $at);
@@ -243,10 +254,10 @@ final class ArchiveReader
         $this->zip->close();
     }
 
-    /** @return resource */
+    /** @return resource reading the entry open() checked under this name, by its zip index */
     private function stream(string $entry)
     {
-        $s = $this->zip->getStream($entry);
+        $s = isset($this->index[$entry]) ? $this->zip->getStreamIndex($this->index[$entry]) : false;
         if ($s === false) {
             self::refuse('unreadable');
         }
@@ -283,8 +294,11 @@ final class ArchiveReader
         }
     }
 
-    /** @return array<string, int|string|null> */
-    private static function row(string $line): array
+    /**
+     * @param string[] $columns the manifest's columns, sorted (rows are written sorted by column name)
+     * @return array<string, int|string|null>
+     */
+    private static function row(string $line, array $columns): array
     {
         if ($line === '' || $line[0] !== '{') {
             self::refuse('row');
@@ -293,6 +307,9 @@ final class ArchiveReader
             $row = json_decode($line, true, 2, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             self::refuse('json');
+        }
+        if (array_map('strval', array_keys($row)) !== $columns) {
+            self::refuse('columns');
         }
         foreach ($row as $value) {
             if (!(is_int($value) || is_string($value) || $value === null)) {

@@ -13,7 +13,10 @@ use ZipArchive;
  * manifest.json last. ZipArchive reads added files only at close(), so each table is gzip-streamed into its
  * own 0600 temp file next to the zip and those temp files live until finish() or abort().
  *
- * An unfinished writer aborts when it is destroyed, so a failed backup never leaves a partial plaintext zip.
+ * An unfinished writer aborts when it is destroyed (an exception unwinding past it). A fatal error or a killed
+ * process is different: ext/zip's own free handler still runs zip_close and can leave a partial plaintext zip
+ * (and table temp files) in tmp/. Removing those is the job of the start-of-run TempFiles::sweep() and of the
+ * caller's shutdown handler, not this class.
  */
 final class ArchiveWriter
 {
@@ -28,6 +31,8 @@ final class ArchiveWriter
     private array $tables = [];
     /** @var list<array{path: string, size: int, sha256: string}> */
     private array $files = [];
+    /** @var array<string, string> lower-cased path => crc32b (hex) recorded at addFile() */
+    private array $fileCrc = [];
     private bool $done = false;
 
     private function __construct(private readonly string $path)
@@ -73,6 +78,9 @@ final class ArchiveWriter
         $tmp = $this->temps->create('.jsonl.gz');
         try {
             $fh = fopen($tmp, 'wb');
+            if ($fh === false) {
+                throw new \RuntimeException('Cannot open a table temp file');
+            }
             try {
                 $deflate = deflate_init(ZLIB_ENCODING_GZIP, ['level' => 6]);
                 $buffer = '';
@@ -115,17 +123,16 @@ final class ArchiveWriter
         if (is_link($absolute) || !is_file($absolute)) {
             throw new InvalidArgumentException('Not a regular file');
         }
-        foreach ($this->files as $f) {
-            if (strtolower($f['path']) === strtolower($relative)) {
-                throw new InvalidArgumentException('File already added');
-            }
+        $key = strtolower($relative);
+        if (isset($this->fileCrc[$key])) {
+            throw new InvalidArgumentException('File already added');
         }
-        $sha256 = hash_file('sha256', $absolute);
-        $size = filesize($absolute);
-        if ($sha256 === false || $size === false || !$this->zip->addFile($absolute, 'files/'.$relative)) {
+        [$size, $sha256, $crc] = self::digest($absolute);
+        if (!$this->zip->addFile($absolute, 'files/'.$relative)) {
             throw new \RuntimeException('Cannot add a file to the archive');
         }
         $this->files[] = ['path' => $relative, 'size' => $size, 'sha256' => $sha256];
+        $this->fileCrc[$key] = $crc;
     }
 
     /** @return list<array{path: string, size: int, sha256: string}> the manifest's `files`, in add order */
@@ -137,6 +144,10 @@ final class ArchiveWriter
     /**
      * Writes manifest.json as the last entry and closes the zip. The manifest's tables and files must be
      * exactly what was added (InvalidArgumentException otherwise; the writer stays open to abort()).
+     *
+     * ZipArchive reads attachments only now, so after close the zip is reopened and each file entry's CRC-32
+     * and size compared with what addFile() recorded: an attachment changed in between makes this throw
+     * \RuntimeException and discards the zip instead of shipping bytes that disagree with the manifest.
      */
     public function finish(Manifest $m): void
     {
@@ -155,6 +166,12 @@ final class ArchiveWriter
             }
             $this->done = true;
             chmod($this->path, 0600);
+            $this->verifyFiles();
+        } catch (\Throwable $e) {
+            if ($this->done && is_file($this->path) && !is_link($this->path)) {
+                @unlink($this->path);
+            }
+            throw $e;
         } finally {
             $this->releaseTemps();
         }
@@ -183,6 +200,54 @@ final class ArchiveWriter
     {
         if (isset($this->zip)) {
             $this->abort();
+        }
+    }
+
+    /** @return array{0: int, 1: string, 2: string} size, sha256 and crc32b of the file, in one read */
+    private static function digest(string $absolute): array
+    {
+        $fh = fopen($absolute, 'rb');
+        if ($fh === false) {
+            throw new \RuntimeException('Cannot read a file for the archive');
+        }
+        try {
+            $sha = hash_init('sha256');
+            $crc = hash_init('crc32b');
+            $size = 0;
+            while (!feof($fh)) {
+                $chunk = fread($fh, 1 << 16);
+                if ($chunk === false) {
+                    throw new \RuntimeException('Cannot read a file for the archive');
+                }
+                $size += strlen($chunk);
+                hash_update($sha, $chunk);
+                hash_update($crc, $chunk);
+            }
+        } finally {
+            fclose($fh);
+        }
+
+        return [$size, hash_final($sha), hash_final($crc)];
+    }
+
+    private function verifyFiles(): void
+    {
+        if ($this->files === []) {
+            return;
+        }
+        $zip = new ZipArchive();
+        if ($zip->open($this->path, ZipArchive::RDONLY) !== true) {
+            throw new \RuntimeException('Cannot reopen the archive');
+        }
+        try {
+            foreach ($this->files as $f) {
+                $stat = $zip->statName('files/'.$f['path']);
+                if ($stat === false || $stat['size'] !== $f['size'] || sprintf('%08x', $stat['crc']) !== $this->fileCrc[strtolower($f['path'])]) {
+                    throw new \RuntimeException('An attachment changed while the archive was written');
+                }
+            }
+        } finally {
+            $zip->close();
         }
     }
 
