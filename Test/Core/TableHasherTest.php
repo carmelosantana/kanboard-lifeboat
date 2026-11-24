@@ -83,6 +83,24 @@ class TableHasherTest extends TestCase
         }
     }
 
+    public function testIncrementalMatchesHashAndReturnsTheHashedLine(): void
+    {
+        // The archive writer streams each row through add() and stores the returned line, so the JSONL it
+        // writes is exactly the bytes hashed (projected, columns by name, float precision re-applied).
+        $columns = ['title', 'id', 'time_spent'];
+        $single = ['time_spent' => 'single'];
+        $h = new TableHasher($columns, $single);
+        $lines = [];
+        foreach (self::ROWS as $row) {
+            $lines[] = $h->add($row + ['extra' => 1]);
+        }
+
+        $this->assertSame('{"id":1,"time_spent":"0.1","title":"a"}', $lines[0]);
+        $this->assertSame(2, $h->rows());
+        $this->assertSame(TableHasher::hash(self::ROWS, $columns, $single), $h->digest());
+        $this->assertSame(hash('sha256', implode("\n", $lines)."\n"), $h->digest());
+    }
+
     public function testMissingColumnThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);

@@ -1,0 +1,104 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * DATA_DIR/lifeboat/tmp/: plaintext zips and staging files live here only for one run, 0600, and whatever a
+ * crash leaves is swept at the start of the next run.
+ */
+class TempFilesTest extends TestCase
+{
+    private string $root;
+    private string $tmp;
+
+    protected function setUp(): void
+    {
+        $this->root = sys_get_temp_dir().'/lifeboat-tmpfiles-'.bin2hex(random_bytes(6));
+        mkdir($this->root, 0700);
+        $this->tmp = $this->root.'/tmp';
+    }
+
+    protected function tearDown(): void
+    {
+        self::rmTree($this->root);
+    }
+
+    private static function rmTree(string $dir): void
+    {
+        if (!file_exists($dir) && !is_link($dir)) {
+            return;
+        }
+        if (is_link($dir) || !is_dir($dir)) {
+            unlink($dir);
+            return;
+        }
+        foreach (array_diff(scandir($dir), ['.', '..']) as $e) {
+            self::rmTree($dir.'/'.$e);
+        }
+        rmdir($dir);
+    }
+
+    public function testCreateIsPrivateAndUnique(): void
+    {
+        $t = new TempFiles($this->tmp);
+        $a = $t->create('.zip');
+        $b = $t->create('.zip');
+
+        $this->assertSame(0700, fileperms($this->tmp) & 0777);
+        $this->assertNotSame($a, $b);
+        $this->assertSame($this->tmp, dirname($a));
+        $this->assertStringEndsWith('.zip', $a);
+        $this->assertSame(0600, fileperms($a) & 0777);
+        $this->assertSame(0, filesize($a));
+    }
+
+    public function testCreateRefusesASuffixThatIsAPath(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new TempFiles($this->tmp))->create('/../x');
+    }
+
+    public function testReleaseDeletesOneFileAndToleratesItBeingGone(): void
+    {
+        $t = new TempFiles($this->tmp);
+        $a = $t->create('.zip');
+        $b = $t->create('.zip');
+        $t->release($a);
+        $t->release($a);
+
+        $this->assertFileDoesNotExist($a);
+        $this->assertFileExists($b);
+    }
+
+    public function testReleaseRefusesAPathOutsideTmp(): void
+    {
+        $outside = $this->root.'/keep';
+        touch($outside);
+        $this->expectException(InvalidArgumentException::class);
+        try {
+            (new TempFiles($this->tmp))->release($outside);
+        } finally {
+            $this->assertFileExists($outside);
+        }
+    }
+
+    public function testSweepRemovesLeftovers(): void
+    {
+        $t = new TempFiles($this->tmp);
+        $t->create('.zip');
+        $t->create('.gz');
+        mkdir($this->tmp.'/stage/tasks/12', 0700, true);
+        file_put_contents($this->tmp.'/stage/tasks/12/abc', 'x');
+        file_put_contents($this->tmp.'/.hidden', 'x');
+        // A symlink out of tmp/ is removed itself; what it points at is untouched.
+        mkdir($this->root.'/outside');
+        file_put_contents($this->root.'/outside/precious', 'x');
+        symlink($this->root.'/outside', $this->tmp.'/link');
+
+        // 2 created + .hidden + link + stage, stage/tasks, stage/tasks/12, abc = 8
+        $this->assertSame(8, $t->sweep());
+        $this->assertSame(['.', '..'], scandir($this->tmp));
+        $this->assertFileExists($this->root.'/outside/precious');
+        $this->assertSame(0, $t->sweep());
+    }
+}

@@ -11,32 +11,80 @@ use InvalidArgumentException;
  */
 final class TableHasher
 {
+    /** @var string[] sorted */
+    private array $columns;
+    private \HashContext $ctx;
+    private int $rows = 0;
+    private ?string $digest = null;
+
     /**
-     * @param iterable<array<string, int|string|null>> $normalisedRows Normaliser::row() output, in canonical order
+     * Incremental form of hash(): add() each row in canonical order, then digest(). The archive writer stores
+     * the line add() returns, so the JSONL it writes is exactly the bytes hashed.
+     *
      * @param string[] $columns the columns to hash; their order doesn't matter (rows are projected by name)
      * @param array<string, string> $floatPrecision column => 'single'|'double', re-applied to that column's value
+     */
+    public function __construct(array $columns, private readonly array $floatPrecision)
+    {
+        sort($columns, SORT_STRING);
+        $this->columns = $columns;
+        $this->ctx = hash_init('sha256');
+    }
+
+    /**
+     * @param iterable<array<string, int|string|null>> $normalisedRows Normaliser::row() output, in canonical order
+     * @param string[] $columns
+     * @param array<string, string> $floatPrecision
      * @return string lowercase hex digest
      */
     public static function hash(iterable $normalisedRows, array $columns, array $floatPrecision): string
     {
-        sort($columns, SORT_STRING);
-        $ctx = hash_init('sha256');
+        $h = new self($columns, $floatPrecision);
         foreach ($normalisedRows as $row) {
-            $projected = [];
-            foreach ($columns as $column) {
-                if (!array_key_exists($column, $row)) {
-                    throw new InvalidArgumentException('Row lacks a hashed column');
-                }
-                $value = $row[$column];
-                // Only numbers: text the Normaliser kept ('abc', Postgres 'Infinity') must not become "0".
-                if (is_string($value) && is_numeric($value) && isset($floatPrecision[$column])) {
-                    $value = Normaliser::float($value, $floatPrecision[$column]);
-                }
-                $projected[$column] = $value;
-            }
-            hash_update($ctx, Normaliser::line($projected)."\n");
+            $h->add($row);
         }
 
-        return hash_final($ctx);
+        return $h->digest();
+    }
+
+    /**
+     * Hashes one row and returns its line (no trailing newline): the row projected onto the columns, sorted by
+     * name, float precision re-applied. Invalid UTF-8 throws JsonException.
+     *
+     * @param array<string, int|string|null> $row
+     */
+    public function add(array $row): string
+    {
+        if ($this->digest !== null) {
+            throw new \LogicException('Hash already finished');
+        }
+        $projected = [];
+        foreach ($this->columns as $column) {
+            if (!array_key_exists($column, $row)) {
+                throw new InvalidArgumentException('Row lacks a hashed column');
+            }
+            $value = $row[$column];
+            // Only numbers: text the Normaliser kept ('abc', Postgres 'Infinity') must not become "0".
+            if (is_string($value) && is_numeric($value) && isset($this->floatPrecision[$column])) {
+                $value = Normaliser::float($value, $this->floatPrecision[$column]);
+            }
+            $projected[$column] = $value;
+        }
+        $line = Normaliser::line($projected);
+        hash_update($this->ctx, $line."\n");
+        $this->rows++;
+
+        return $line;
+    }
+
+    public function rows(): int
+    {
+        return $this->rows;
+    }
+
+    /** Lowercase hex digest; later calls return the same value. */
+    public function digest(): string
+    {
+        return $this->digest ??= hash_final($this->ctx);
     }
 }
