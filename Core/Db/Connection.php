@@ -89,6 +89,14 @@ final class Connection
         return self::DRIVERS[$name];
     }
 
+    /** An identifier quoted for $driver (Connection::driver() names): backticks on MySQL, double quotes elsewhere. */
+    public static function quoteIdentifier(string $driver, string $identifier): string
+    {
+        return $driver === 'mysql'
+            ? '`'.str_replace('`', '``', $identifier).'`'
+            : '"'.str_replace('"', '""', $identifier).'"';
+    }
+
     /**
      * host=, dbname= and port= for MySQL and Postgres, from values that can't add a key of their own. MySQL splits
      * its DSN on `;`; pdo_pgsql turns `;` into a space and hands the string to libpq as conninfo, where a space

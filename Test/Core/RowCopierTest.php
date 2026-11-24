@@ -1,0 +1,271 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Archive\ArchiveReader;
+use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
+use Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan;
+use Kanboard\Plugin\Lifeboat\Core\Copy\RowCopier;
+use Kanboard\Plugin\Lifeboat\Core\Copy\Verifier;
+use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Core\Policy;
+use Kanboard\Plugin\Lifeboat\Test\Engine\EngineFixture;
+use Kanboard\Plugin\Lifeboat\Test\Engine\RestoreFixture;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * The copy plan, the transactional row copier and the verifier on SQLite, on the host: archive A, replace B's
+ * rows with it, verify before commit; any failure leaves B exactly as it was.
+ */
+class RowCopierTest extends TestCase
+{
+    private string $dir;
+    private PDO $a;
+    private PDO $b;
+    private ?ArchiveReader $reader = null;
+
+    protected function setUp(): void
+    {
+        $this->dir = sys_get_temp_dir().'/lifeboat-copy-'.bin2hex(random_bytes(6));
+        mkdir($this->dir.'/tmp', 0700, true);
+        $this->a = EngineFixture::fresh('sqlite');
+        EngineFixture::seed($this->a, 'basic');
+        $this->b = EngineFixture::fresh('sqlite');
+        EngineFixture::seed($this->b, 'basic');
+        // B differs from A, so a copy that does nothing (or half) shows.
+        $this->b->exec("UPDATE tasks SET title = 'B only' WHERE id = 2");
+        $this->b->exec("INSERT INTO tasks (id, title, project_id, column_id, swimlane_id, is_active, date_creation) VALUES (40, 'B extra', 1, 1, 1, 1, 0)");
+        $this->a->exec("INSERT INTO tags (id, name, project_id, color_id) VALUES (3, 'A only', 1, '')");
+    }
+
+    protected function tearDown(): void
+    {
+        $this->reader?->close();
+        RestoreFixture::rmTree($this->dir);
+    }
+
+    public static function tearDownAfterClass(): void
+    {
+        EngineFixture::dropAll();
+    }
+
+    private function archive(): ArchiveReader
+    {
+        return $this->reader = RestoreFixture::archive($this->a, $this->dir);
+    }
+
+    private function plan(Manifest $m, array $skip = []): CopyPlan
+    {
+        return CopyPlan::forTarget(new Introspector($this->b), $m, $skip);
+    }
+
+    /** Replaces B with A's archive, verifying before commit; $tamper runs inside the transaction first. */
+    private function restore(?Closure $tamper = null): void
+    {
+        $reader = $this->archive();
+        $plan = $this->plan($reader->manifest());
+        (new RowCopier($this->b))->replace($plan, fn (string $t) => $reader->rows($t), function () use ($tamper, $plan, $reader): void {
+            if ($tamper !== null) {
+                $tamper();
+            }
+            (new Verifier())->verify($this->b, $plan, $reader->manifest(), fn (string $t) => $reader->rows($t));
+        });
+    }
+
+    /** B's dump without Lifeboat's own tables and the never-copied ones, which a restore leaves alone. */
+    private static function copied(array $dump): array
+    {
+        return array_filter($dump, fn (string $t) => !Policy::isOwnTable($t) && !in_array($t, Policy::NEVER_COPIED, true), ARRAY_FILTER_USE_KEY);
+    }
+
+    private function assertVerifyFailed(array $context, Closure $tamper): void
+    {
+        $before = RestoreFixture::dump($this->b);
+        try {
+            $this->restore($tamper);
+            $this->fail('verify_failed expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame('verify_failed', $e->code());
+            $this->assertSame($context, $e->context());
+        }
+        $this->assertFalse($this->b->inTransaction());
+        $this->assertSame($before, RestoreFixture::dump($this->b), 'a failed verify rolls everything back');
+    }
+
+    public function testReplaceMakesTargetEqualArchive(): void
+    {
+        $this->restore();
+
+        $this->assertSame(self::copied(RestoreFixture::dump($this->a)), self::copied(RestoreFixture::dump($this->b)));
+        $this->assertFalse($this->b->inTransaction());
+        $this->assertSame(0, (int) $this->b->query('PRAGMA defer_foreign_keys')->fetchColumn());
+        $this->b->exec("INSERT INTO tags (name, project_id, color_id) VALUES ('new', 1, '')");
+        $this->assertSame(4, (int) $this->b->lastInsertId());
+    }
+
+    public function testRollbackOnFailureLeavesTargetUntouched(): void
+    {
+        // Kills: no transaction (or a commit per table); the failure swallowed; the FK pragma left on.
+        $reader = $this->archive();
+        $plan = $this->plan($reader->manifest());
+        $before = RestoreFixture::dump($this->b);
+        $third = $plan->tables[2];
+        $seen = [];
+
+        try {
+            (new RowCopier($this->b))->replace($plan, function (string $t) use ($reader, $third, &$seen): Generator {
+                $seen[] = $t;
+                foreach ($reader->rows($t) as $row) {
+                    yield $row;
+                    if ($t === $third) {
+                        // ArchiveReader's late verify_failed: raised after rows were already yielded.
+                        throw new LifeboatException('verify_failed', ['table' => $t]);
+                    }
+                }
+                if ($t === $third) {
+                    throw new LifeboatException('verify_failed', ['table' => $t]);
+                }
+            });
+            $this->fail('the copy should fail');
+        } catch (LifeboatException $e) {
+            $this->assertSame(['table' => $third], $e->context());
+        }
+
+        $this->assertSame(array_slice($plan->tables, 0, 3), $seen);
+        $this->assertFalse($this->b->inTransaction());
+        $this->assertSame($before, RestoreFixture::dump($this->b));
+        $this->assertSame(0, (int) $this->b->query('PRAGMA defer_foreign_keys')->fetchColumn());
+    }
+
+    public function testDatabaseErrorRollsBack(): void
+    {
+        $before = RestoreFixture::dump($this->b);
+        $reader = $this->archive();
+        $plan = $this->plan($reader->manifest());
+        $this->expectException(PDOException::class);
+        try {
+            (new RowCopier($this->b))->replace($plan, function (string $t) use ($reader): Generator {
+                foreach ($reader->rows($t) as $row) {
+                    // NOT NULL column set to null: the engine refuses the insert.
+                    yield $t === 'tasks' ? ['title' => null] + $row : $row;
+                }
+            });
+        } finally {
+            $this->assertFalse($this->b->inTransaction());
+            $this->assertSame($before, RestoreFixture::dump($this->b));
+        }
+    }
+
+    public function testOwnTablesUntouched(): void
+    {
+        // Kills: Policy::isOwnTable ignored on restore (B's own rows deleted or replaced by A's).
+        foreach ([[$this->a, 'from A'], [$this->b, 'from B']] as [$pdo, $value]) {
+            $pdo->exec('CREATE TABLE lifeboat_log (id INTEGER PRIMARY KEY, message TEXT)');
+            $pdo->prepare('INSERT INTO lifeboat_log (id, message) VALUES (1, ?)')->execute([$value]);
+        }
+        $this->b->exec("INSERT INTO lifeboat_log (id, message) VALUES (2, 'B second')");
+
+        $reader = $this->archive();
+        $this->assertNotNull($reader->manifest()->table('lifeboat_log'), 'a backup holds Lifeboat\'s own tables');
+        $this->assertNotContains('lifeboat_log', $this->plan($reader->manifest())->tables);
+        $this->restore();
+
+        $this->assertSame([[1, 'from B'], [2, 'B second']], $this->b->query('SELECT id, message FROM lifeboat_log ORDER BY id')->fetchAll(PDO::FETCH_NUM));
+        $this->assertSame(self::copied(RestoreFixture::dump($this->a)), self::copied(RestoreFixture::dump($this->b)));
+    }
+
+    public function testPlanExcludesNeverCopiedSkippedAndOwnTables(): void
+    {
+        $m = $this->manifest(['tasks', 'projects', 'sessions', 'lifeboat_lease', 'gone_plugin_table', 'tags']);
+        try {
+            $this->plan($m);
+            $this->fail('table_unowned expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame('table_unowned', $e->code());
+            $this->assertSame(['table' => 'gone_plugin_table'], $e->context());
+        }
+
+        $plan = $this->plan($m, ['gone_plugin_table', 'tags']);
+        $this->assertSame(['projects', 'tasks'], $plan->tables, 'insert order: projects before tasks');
+        $this->assertSame([], $plan->droppedColumns);
+    }
+
+    public function testDroppedColumnsAreListedAndNotCopied(): void
+    {
+        $m = $this->manifest(['tasks'], ['tasks' => ['id', 'title', 'legacy_flag', 'time_spent']], ['tasks' => ['time_spent' => 'double']]);
+        $plan = $this->plan($m);
+
+        $this->assertSame(['tasks' => ['legacy_flag']], $plan->droppedColumns);
+        $this->assertSame(['id', 'title', 'time_spent'], $plan->columns['tasks']);
+        $this->assertSame(['time_spent' => 'double'], $plan->floatPrecision['tasks']);
+    }
+
+    public function testWideTableBatchesStayUnderThePlaceholderLimit(): void
+    {
+        // 600 columns × 500 rows = 300000 placeholders, past SQLite's limit (32766 upstream, 250000 in Debian's
+        // build): kills a fixed batch of 500.
+        $cols = array_map(fn (int $i) => "c$i", range(1, 599));
+        foreach ([$this->a, $this->b] as $pdo) {
+            $pdo->exec('CREATE TABLE wide_probe (id INTEGER PRIMARY KEY, '.implode(', ', array_map(fn ($c) => "$c TEXT", $cols)).')');
+        }
+        $insert = $this->a->prepare('INSERT INTO wide_probe (id, '.implode(', ', $cols).') VALUES ('.implode(', ', array_fill(0, 600, '?')).')');
+        $this->a->beginTransaction();
+        for ($id = 1; $id <= 1203; $id++) {
+            $insert->execute([$id, ...array_map(fn ($c) => "$c-$id", $cols)]);
+        }
+        $this->a->commit();
+
+        $this->restore();
+
+        $this->assertSame(1203, (int) $this->b->query('SELECT COUNT(*) FROM wide_probe')->fetchColumn());
+        $this->assertSame('c599-1203', $this->b->query('SELECT c599 FROM wide_probe WHERE id = 1203')->fetchColumn());
+    }
+
+    public function testVerifyNamesTheFirstChangedRow(): void
+    {
+        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 2, 'check' => 'hash'],
+            fn () => $this->b->exec("UPDATE tasks SET title = 'tampered' WHERE id IN (2, 3)"));
+    }
+
+    public function testVerifyCatchesAMissingRow(): void
+    {
+        $this->assertVerifyFailed(['table' => 'subtasks', 'id' => 1, 'check' => 'count'],
+            fn () => $this->b->exec('DELETE FROM subtasks WHERE id = 1'));
+    }
+
+    public function testVerifyCatchesAnOrphan(): void
+    {
+        // Deferred foreign keys let the orphan exist until COMMIT; the verifier must catch it first.
+        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 3, 'check' => 'orphan'],
+            fn () => $this->b->exec('UPDATE tasks SET project_id = 999 WHERE id = 3'));
+    }
+
+    public function testVerifyWithoutRowsReportsNoId(): void
+    {
+        $reader = $this->archive();
+        $plan = $this->plan($reader->manifest());
+        try {
+            (new RowCopier($this->b))->replace($plan, fn (string $t) => $reader->rows($t), function () use ($plan, $reader): void {
+                $this->b->exec('DELETE FROM comments');
+                (new Verifier())->verify($this->b, $plan, $reader->manifest());
+            });
+            $this->fail('verify_failed expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame(['table' => 'comments', 'id' => null, 'check' => 'count'], $e->context());
+        }
+    }
+
+    /**
+     * A manifest naming $tables, with B's own columns unless $columns says otherwise. Hashes are placeholders:
+     * the plan never reads them.
+     */
+    private function manifest(array $tables, array $columns = [], array $precision = []): Manifest
+    {
+        $introspector = new Introspector($this->b);
+        $list = [];
+        foreach ($tables as $t) {
+            $cols = $columns[$t] ?? (in_array($t, $introspector->tables(), true) ? array_keys($introspector->table($t)->columns) : ['id']);
+            $list[] = ['name' => $t, 'rows' => 0, 'sha256' => str_repeat('0', 64), 'columns' => $cols, 'float_precision' => $precision[$t] ?? []];
+        }
+
+        return new Manifest(str_repeat('a', 32), 0, '1.2.47', 'sqlite', [], $list, [], false);
+    }
+}

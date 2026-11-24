@@ -91,8 +91,6 @@ final class RowReader
 
     private function quote(string $identifier): string
     {
-        return $this->driver === 'mysql'
-            ? '`'.str_replace('`', '``', $identifier).'`'
-            : '"'.str_replace('"', '""', $identifier).'"';
+        return Connection::quoteIdentifier($this->driver, $identifier);
     }
 }
