@@ -95,6 +95,51 @@ class SchemaTest extends TestCase
         $pdo->exec("INSERT INTO lifeboat_lease (id, operation, holder_user_id, started_at, unlock_hash) VALUES (2, 'restore', 1, 1, 'x')");
     }
 
+    public function testVersion1IsRerunnable(): void
+    {
+        $pdo = $this->sqlite();
+        (self::loadDialect('Sqlite').'\\version_1')($pdo);
+        $indexes = $pdo->query("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'lifeboat_%_idx' ORDER BY name")->fetchAll(PDO::FETCH_COLUMN);
+        $this->assertSame(['lifeboat_archives_created_at_idx', 'lifeboat_log_created_at_idx'], $indexes);
+    }
+
+    // A deleted newest archive's id must never come back: logs and offsite copies name archives by id.
+    public function testIdsAreNotReusedAfterDeletingTheNewestRow(): void
+    {
+        $pdo = $this->sqlite();
+        foreach (['lifeboat_archives', 'lifeboat_log'] as $table) {
+            $row = self::ROWS[$table];
+            $insert = function (int $n) use ($pdo, $table, $row): int {
+                if ($table === 'lifeboat_archives') {
+                    $row['archive_id'] = str_pad((string) $n, 32, '0', STR_PAD_LEFT);
+                    $row['filename'] = "f$n.zip.lbx";
+                }
+                $pdo->prepare('INSERT INTO '.$table.' ('.implode(', ', array_keys($row)).') VALUES ('.implode(', ', array_fill(0, count($row), '?')).')')
+                    ->execute(array_values($row));
+                return (int) $pdo->lastInsertId();
+            };
+            $insert(1);
+            $second = $insert(2);
+            $pdo->exec("DELETE FROM $table WHERE id = $second");
+            $this->assertGreaterThan($second, $insert(3), "$table.id reused");
+        }
+    }
+
+    // MySQL and Postgres DDL runs on real engines in Test/Engine; here, every index is idempotent like the tables.
+    public function testIndexesAreIdempotentInEveryDialect(): void
+    {
+        foreach (['Sqlite', 'Postgres'] as $dialect) {
+            $src = file_get_contents(__DIR__."/../Schema/$dialect.php");
+            $this->assertSame(2, preg_match_all('/CREATE INDEX IF NOT EXISTS lifeboat_\w+_created_at_idx /', $src), $dialect);
+            $this->assertSame(0, preg_match('/CREATE INDEX (?!IF NOT EXISTS)/', $src), "$dialect has a bare CREATE INDEX");
+        }
+        $src = file_get_contents(__DIR__.'/../Schema/Mysql.php');
+        $this->assertStringNotContainsString('CREATE INDEX', $src, 'MySQL has no IF NOT EXISTS for indexes; declare them inline');
+        foreach (['lifeboat_archives', 'lifeboat_log'] as $table) {
+            $this->assertStringContainsString("INDEX {$table}_created_at_idx (created_at)", $src, $table);
+        }
+    }
+
     public function testAllThreeDialectsDeclareVersion1(): void
     {
         foreach (['Sqlite', 'Mysql', 'Postgres'] as $dialect) {

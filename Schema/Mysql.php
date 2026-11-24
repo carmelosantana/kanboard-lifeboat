@@ -26,9 +26,9 @@ function version_1(PDO $pdo)
         kanboard_version VARCHAR(32) NOT NULL,
         engine VARCHAR(16) NOT NULL,
         created_by INT NULL,
-        PRIMARY KEY(id)
+        PRIMARY KEY(id),
+        INDEX lifeboat_archives_created_at_idx (created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
-    $pdo->exec('CREATE INDEX lifeboat_archives_created_at_idx ON lifeboat_archives(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_log (
         id INT NOT NULL AUTO_INCREMENT,
@@ -37,9 +37,9 @@ function version_1(PDO $pdo)
         action VARCHAR(32) NOT NULL,
         outcome VARCHAR(16) NOT NULL,
         detail TEXT NOT NULL,
-        PRIMARY KEY(id)
+        PRIMARY KEY(id),
+        INDEX lifeboat_log_created_at_idx (created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
-    $pdo->exec('CREATE INDEX lifeboat_log_created_at_idx ON lifeboat_log(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_settings (
         name VARCHAR(64) NOT NULL,

@@ -26,7 +26,7 @@ function version_1(PDO $pdo)
         engine VARCHAR(16) NOT NULL,
         created_by INTEGER NULL
     )');
-    $pdo->exec('CREATE INDEX lifeboat_archives_created_at_idx ON lifeboat_archives(created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS lifeboat_archives_created_at_idx ON lifeboat_archives(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_log (
         id SERIAL PRIMARY KEY,
@@ -36,7 +36,7 @@ function version_1(PDO $pdo)
         outcome VARCHAR(16) NOT NULL,
         detail TEXT NOT NULL
     )');
-    $pdo->exec('CREATE INDEX lifeboat_log_created_at_idx ON lifeboat_log(created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS lifeboat_log_created_at_idx ON lifeboat_log(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_settings (
         name VARCHAR(64) NOT NULL PRIMARY KEY,

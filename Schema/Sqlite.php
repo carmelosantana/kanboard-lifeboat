@@ -13,7 +13,7 @@ const VERSION = 1;
 function version_1(PDO $pdo)
 {
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_archives (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         archive_id CHAR(32) NOT NULL UNIQUE,
         filename VARCHAR(255) NOT NULL UNIQUE,
         size BIGINT NOT NULL,
@@ -26,17 +26,17 @@ function version_1(PDO $pdo)
         engine VARCHAR(16) NOT NULL,
         created_by INTEGER NULL
     )');
-    $pdo->exec('CREATE INDEX lifeboat_archives_created_at_idx ON lifeboat_archives(created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS lifeboat_archives_created_at_idx ON lifeboat_archives(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_log (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at INTEGER NOT NULL,
         user_id INTEGER NULL,
         action VARCHAR(32) NOT NULL,
         outcome VARCHAR(16) NOT NULL,
         detail TEXT NOT NULL
     )');
-    $pdo->exec('CREATE INDEX lifeboat_log_created_at_idx ON lifeboat_log(created_at)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS lifeboat_log_created_at_idx ON lifeboat_log(created_at)');
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS lifeboat_settings (
         name VARCHAR(64) NOT NULL PRIMARY KEY,
