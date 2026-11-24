@@ -80,6 +80,25 @@ class IntrospectorEngineTest extends TestCase
         $this->assertFalse($introspector->isEmpty());
     }
 
+    // A foreign key to a table of the same name in another database (MySQL) or schema (Postgres) is not one of
+    // this database's references.
+    public function testForeignKeysOutsideTheDatabaseAreIgnored(): void
+    {
+        EngineFixture::skipUnlessEngine($this, 'mysql', 'postgres');
+        $engine = EngineFixture::engine();
+        $pdo = EngineFixture::fresh($engine);
+        if ($engine === 'mysql') {
+            $other = (string) EngineFixture::fresh('mysql')->query('SELECT DATABASE()')->fetchColumn();
+            $pdo->exec("CREATE TABLE lb_xref (id INT PRIMARY KEY, user_id INT, FOREIGN KEY (user_id) REFERENCES `$other`.users(id)) ENGINE=InnoDB");
+        } else {
+            $pdo->exec('CREATE SCHEMA lb_other');
+            $pdo->exec('CREATE TABLE lb_other.users (id INTEGER PRIMARY KEY)');
+            $pdo->exec('CREATE TABLE lb_xref (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES lb_other.users(id))');
+        }
+
+        $this->assertSame([], (new Introspector($pdo))->table('lb_xref')->foreignKeys);
+    }
+
     public function testConnectionAppliesLifeboatRules(): void
     {
         EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);

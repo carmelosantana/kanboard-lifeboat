@@ -21,21 +21,29 @@ final class Connection
      */
     public static function open(array $settings): PDO
     {
-        $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION];
+        $driver = (string) ($settings['driver'] ?? '');
+        if (!in_array($driver, self::DRIVERS, true)) {
+            throw new InvalidArgumentException('Unsupported database driver');
+        }
+        // Validated before options(): the MySQL constants exist only where pdo_mysql is loaded.
+        $dsn = match ($driver) {
+            'sqlite' => 'sqlite:'.self::filename($settings),
+            'mysql' => 'mysql:'.self::dsn($settings).';charset=utf8mb4',
+            'postgres' => 'pgsql:'.self::dsn($settings),
+        };
+        $options = self::options($driver);
         if (!empty($settings['timeout'])) {
             $options[PDO::ATTR_TIMEOUT] = (int) $settings['timeout'];
         }
 
-        switch ($settings['driver'] ?? '') {
+        switch ($driver) {
             case 'sqlite':
-                $pdo = new PDO('sqlite:'.self::part($settings, 'filename', true), null, null, $options);
+                $pdo = new PDO($dsn, null, null, $options);
                 $pdo->exec('PRAGMA foreign_keys = ON');
 
                 return $pdo;
 
             case 'mysql':
-                $dsn = 'mysql:'.self::dsn($settings).';charset=utf8mb4';
-                $options[PDO::MYSQL_ATTR_LOCAL_INFILE] = false;
                 foreach (['ssl_key' => PDO::MYSQL_ATTR_SSL_KEY, 'ssl_cert' => PDO::MYSQL_ATTR_SSL_CERT, 'ssl_ca' => PDO::MYSQL_ATTR_SSL_CA] as $key => $attr) {
                     if (!empty($settings[$key])) {
                         $options[$attr] = (string) $settings[$key];
@@ -47,13 +55,27 @@ final class Connection
                 return $pdo;
 
             case 'postgres':
-                $pdo = new PDO('pgsql:'.self::dsn($settings), $settings['username'] ?? null, $settings['password'] ?? null, $options);
+                $pdo = new PDO($dsn, $settings['username'] ?? null, $settings['password'] ?? null, $options);
                 $pdo->exec("SET client_encoding = 'UTF8'");
 
                 return $pdo;
         }
+    }
 
-        throw new InvalidArgumentException('Unsupported database driver');
+    /**
+     * The PDO options every Lifeboat connection on $driver starts from: exceptions on, and on MySQL no LOAD DATA
+     * LOCAL INFILE. pdo_mysql defaults that to off already; it is stated here so no build can turn it on.
+     *
+     * @return array<int, mixed>
+     */
+    public static function options(string $driver): array
+    {
+        $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION];
+        if ($driver === 'mysql') {
+            $options[PDO::MYSQL_ATTR_LOCAL_INFILE] = false;
+        }
+
+        return $options;
     }
 
     /** `sqlite`, `mysql` or `postgres`: Kanboard's name for the PDO's driver. */
@@ -67,12 +89,26 @@ final class Connection
         return self::DRIVERS[$name];
     }
 
+    /**
+     * host=, dbname= and port= for MySQL and Postgres, from values that can't add a key of their own. MySQL splits
+     * its DSN on `;`; pdo_pgsql turns `;` into a space and hands the string to libpq as conninfo, where a space
+     * starts a new keyword (sslmode=, options=-c…, passfile=, service=, sslrootcert=) and a comma a host list.
+     * So: the hostname is a name or an IP address (letters, digits, `.`, `-`, `:` and `[]`; no unix socket
+     * path), the port is digits, and the database and username hold no whitespace, `'`, `\`, `=` or `;`. The
+     * username is checked although pdo_pgsql quotes it; the password, which both drivers pass apart from the
+     * DSN, is not.
+     */
     private static function dsn(array $settings): string
     {
-        $dsn = 'host='.self::part($settings, 'hostname', true).';dbname='.self::part($settings, 'database', true);
-        $port = self::part($settings, 'port', false);
+        $host = self::part($settings, 'hostname', true);
+        if (!preg_match('/^[A-Za-z0-9.\-:\[\]]+$/D', $host)) {
+            throw new InvalidArgumentException('The database hostname is not a host name or IP address');
+        }
+        $dsn = 'host='.$host.';dbname='.self::part($settings, 'database', true);
+        self::part($settings, 'username', false);
+        $port = (string) ($settings['port'] ?? '');
         if ($port !== '') {
-            if (!ctype_digit($port)) {
+            if (!preg_match('/^\d{1,5}$/D', $port)) {
                 throw new InvalidArgumentException('The database port is not a number');
             }
             $dsn .= ';port='.$port;
@@ -81,15 +117,26 @@ final class Connection
         return $dsn;
     }
 
-    /** One DSN value. A `;` would start another DSN key (unix_socket=, sslmode=), and a NUL ends the string. */
+    /** A SQLite path is the whole DSN, so only a NUL (which would end it) is refused; spaces are fine. */
+    private static function filename(array $settings): string
+    {
+        $file = (string) ($settings['filename'] ?? '');
+        if ($file === '' || str_contains($file, "\0")) {
+            throw new InvalidArgumentException('The SQLite filename is missing or holds a NUL');
+        }
+
+        return $file;
+    }
+
+    /** One value inside a DSN: none of whitespace, `'`, `\`, `=`, `;` or NUL (see dsn()). */
     private static function part(array $settings, string $key, bool $required): string
     {
         $value = (string) ($settings[$key] ?? '');
         if ($required && $value === '') {
             throw new InvalidArgumentException("The database $key is missing");
         }
-        if (strpbrk($value, ";\0") !== false) {
-            throw new InvalidArgumentException("The database $key holds a character a DSN can't");
+        if (preg_match('/[\s\'\\\\=;\x00]/', $value)) {
+            throw new InvalidArgumentException("The database $key holds a character a connection string can't");
         }
 
         return $value;

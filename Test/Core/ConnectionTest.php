@@ -1,0 +1,85 @@
+<?php
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Connection on the host (SQLite only here): the options every connection carries, and the settings refused
+ * before any connection is tried. MySQL's options are asserted in EngineSmokeTest (the host has no pdo_mysql).
+ */
+class ConnectionTest extends TestCase
+{
+    private const OK = ['hostname' => 'db.example.test', 'port' => '5432', 'username' => 'kanboard', 'password' => 'p w=\'x\'', 'database' => 'kanboard'];
+
+    public function testSqliteConnection(): void
+    {
+        $pdo = Connection::open(['driver' => 'sqlite', 'filename' => ':memory:']);
+        $this->assertSame(PDO::ERRMODE_EXCEPTION, $pdo->getAttribute(PDO::ATTR_ERRMODE));
+        $this->assertSame('sqlite', Connection::driver($pdo));
+        $this->assertSame(1, (int) $pdo->query('PRAGMA foreign_keys')->fetchColumn());
+    }
+
+    public function testSqlitePathMayHoldSpaces(): void
+    {
+        $dir = sys_get_temp_dir().'/lb t='.bin2hex(random_bytes(4));
+        mkdir($dir);
+        try {
+            Connection::open(['driver' => 'sqlite', 'filename' => "$dir/a b.sqlite"])->exec('CREATE TABLE t (id INTEGER)');
+            $this->assertFileExists("$dir/a b.sqlite");
+        } finally {
+            @unlink("$dir/a b.sqlite");
+            rmdir($dir);
+        }
+    }
+
+    public function testOptionsTurnExceptionsOn(): void
+    {
+        foreach (['sqlite', 'postgres'] as $driver) {
+            $this->assertSame(PDO::ERRMODE_EXCEPTION, Connection::options($driver)[PDO::ATTR_ERRMODE] ?? null, $driver);
+        }
+    }
+
+    public function testUnknownDriverIsRefused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Connection::open(['driver' => 'mssql', 'database' => 'x']);
+    }
+
+    /**
+     * pdo_pgsql turns `;` into a space and hands the rest to libpq as conninfo, where a space starts a new
+     * keyword (sslmode=, options=-c…, passfile=, service=, host lists); MySQL splits on `;`.
+     */
+    public static function injections(): array
+    {
+        $cases = [];
+        foreach (['postgres', 'mysql'] as $driver) {
+            foreach ([
+                'database keyword' => ['database' => 'kanboard sslmode=disable'],
+                'database semicolon' => ['database' => 'kanboard;sslmode=disable'],
+                'database quote' => ['database' => "kanboard'"],
+                'database backslash' => ['database' => 'kanboard\\'],
+                'database equals' => ['database' => 'sslmode=disable'],
+                'database tab' => ['database' => "kanboard\tsslmode=disable"],
+                'hostname keyword' => ['hostname' => 'h sslmode=disable'],
+                'hostname list' => ['hostname' => 'a,b'],
+                'hostname socket' => ['hostname' => 'db;unix_socket=/tmp/x'],
+                'hostname path' => ['hostname' => '/var/run/postgresql'],
+                'port keyword' => ['port' => '5432 options=x'],
+                'port word' => ['port' => 'x'],
+                'username keyword' => ['username' => 'kb passfile=/etc/passwd'],
+                'username quote' => ['username' => "kb'"],
+                'nul' => ['database' => "kanboard\0x"],
+            ] as $name => $bad) {
+                $cases["$driver $name"] = [['driver' => $driver] + $bad + self::OK];
+            }
+        }
+
+        return $cases;
+    }
+
+    /** @dataProvider injections */
+    public function testDsnInjectionIsRefused(array $settings): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Connection::open($settings);
+    }
+}

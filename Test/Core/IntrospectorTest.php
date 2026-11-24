@@ -125,28 +125,4 @@ class IntrospectorTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         (new Introspector(self::memory('CREATE TABLE a (id INTEGER)')))->table('b');
     }
-
-    public function testSqliteConnection(): void
-    {
-        $pdo = self::memory();
-        $this->assertSame(PDO::ERRMODE_EXCEPTION, $pdo->getAttribute(PDO::ATTR_ERRMODE));
-        $this->assertSame('sqlite', Connection::driver($pdo));
-        $this->assertSame(1, (int) $pdo->query('PRAGMA foreign_keys')->fetchColumn());
-    }
-
-    public function testUnknownDriverAndDsnInjectionAreRefused(): void
-    {
-        foreach ([
-            ['driver' => 'mssql', 'database' => 'x'],
-            ['driver' => 'mysql', 'hostname' => 'db;unix_socket=/tmp/x', 'database' => 'kanboard', 'username' => 'u', 'password' => 'p'],
-            ['driver' => 'postgres', 'hostname' => 'db', 'database' => "kanboard;sslmode=disable", 'username' => 'u', 'password' => 'p'],
-        ] as $settings) {
-            try {
-                Connection::open($settings);
-                $this->fail('opened '.$settings['driver']);
-            } catch (InvalidArgumentException) {
-                $this->addToAssertionCount(1);
-            }
-        }
-    }
 }

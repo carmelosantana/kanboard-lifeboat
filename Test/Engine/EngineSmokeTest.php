@@ -1,4 +1,5 @@
 <?php
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
 use Kanboard\Plugin\Lifeboat\Test\Engine\EngineFixture;
 use PHPUnit\Framework\TestCase;
 
@@ -41,8 +42,10 @@ class EngineSmokeTest extends TestCase
     {
         EngineFixture::skipUnlessEngine($this, 'mysql');
         // The default is already off in pdo_mysql, so the option itself is asserted too: Lifeboat's connections
-        // state it rather than inherit it.
-        $this->assertFalse(EngineFixture::pdoOptions('mysql')[PDO::MYSQL_ATTR_LOCAL_INFILE] ?? null);
+        // (Connection::options(), which open() and fresh() use) state it rather than inherit it, with exceptions on.
+        $options = Connection::options('mysql');
+        $this->assertFalse($options[PDO::MYSQL_ATTR_LOCAL_INFILE] ?? null);
+        $this->assertSame(PDO::ERRMODE_EXCEPTION, $options[PDO::ATTR_ERRMODE] ?? null);
 
         $pdo = EngineFixture::fresh('mysql');
         $pdo->exec('CREATE TABLE lb_infile_probe (line TEXT)');

@@ -58,7 +58,7 @@ final class Introspector
             'mysql' => $this->groupKeys($this->rows(
                 'SELECT constraint_name AS k, column_name AS col, referenced_table_name AS ref, referenced_column_name AS refcol
                 FROM information_schema.key_column_usage
-                WHERE table_schema = DATABASE() AND table_name = ? AND referenced_table_name IS NOT NULL
+                WHERE table_schema = DATABASE() AND table_name = ? AND referenced_table_schema = DATABASE() AND referenced_table_name IS NOT NULL
                 ORDER BY constraint_name, ordinal_position', [$name])),
             'postgres' => $this->groupKeys($this->rows(
                 'SELECT c.conname AS k, a.attname AS col, rt.relname AS ref, ra.attname AS refcol
@@ -68,6 +68,7 @@ final class Introspector
                 JOIN pg_class rt ON rt.oid = c.confrelid
                 JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = key.refnum
                 WHERE c.contype = \'f\' AND c.conrelid = to_regclass(quote_ident(current_schema()) || \'.\' || quote_ident(?))
+                  AND rt.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
                 ORDER BY c.conname, key.ord', [$name])),
         };
         usort($foreignKeys, fn (array $a, array $b) => [$a['columns'], $a['refTable'], $a['refColumns']] <=> [$b['columns'], $b['refTable'], $b['refColumns']]);
