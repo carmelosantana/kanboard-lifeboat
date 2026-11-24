@@ -28,7 +28,8 @@ final class TableHasher
                     throw new InvalidArgumentException('Row lacks a hashed column');
                 }
                 $value = $row[$column];
-                if ($value !== null && isset($floatPrecision[$column])) {
+                // Only numbers: text the Normaliser kept ('abc', Postgres 'Infinity') must not become "0".
+                if (is_string($value) && is_numeric($value) && isset($floatPrecision[$column])) {
                     $value = Normaliser::float($value, $floatPrecision[$column]);
                 }
                 $projected[$column] = $value;

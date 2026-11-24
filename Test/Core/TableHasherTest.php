@@ -62,6 +62,27 @@ class TableHasherTest extends TestCase
         );
     }
 
+    public function testOverrideLeavesNonNumericTextAlone(): void
+    {
+        // Normaliser keeps a value that isn't a number as text ('abc' in SQLite NUMERIC, Postgres 'Infinity');
+        // the override must not turn it into "0" and make it hash like a real 0.
+        $columns = ['id', 'time_spent'];
+        $single = ['time_spent' => 'single'];
+
+        foreach (['abc', 'Infinity', 'NaN', '-Infinity'] as $text) {
+            $this->assertNotSame(
+                TableHasher::hash([['id' => 1, 'time_spent' => '0']], $columns, $single),
+                TableHasher::hash([['id' => 1, 'time_spent' => $text]], $columns, $single),
+                $text,
+            );
+            $this->assertSame(
+                TableHasher::hash([['id' => 1, 'time_spent' => $text]], $columns, []),
+                TableHasher::hash([['id' => 1, 'time_spent' => $text]], $columns, $single),
+                $text,
+            );
+        }
+    }
+
     public function testMissingColumnThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);

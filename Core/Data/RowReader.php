@@ -52,9 +52,26 @@ final class RowReader
                 return;
             }
             $stmt = $next;
-            $stmt->bindValue(1, (int) end($rows)[$key], PDO::PARAM_INT);
+            $stmt->bindValue(1, self::pageKey(end($rows)[$key]), PDO::PARAM_INT);
             $stmt->execute();
         }
+    }
+
+    /**
+     * The last key of a page as an int. A SQLite INT PRIMARY KEY that isn't a rowid alias holds whatever it was
+     * given (NULL, text, a float, a value past PHP_INT_MAX stored as REAL); paging on (int) of that would loop or
+     * skip rows, so it is refused.
+     */
+    private static function pageKey(mixed $value): int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^-?(0|[1-9][0-9]*)$/', $value) && (string) (int) $value === $value) {
+            return (int) $value;
+        }
+
+        throw new \UnexpectedValueException('Primary key value is not an integer');
     }
 
     private function sorted(): Generator

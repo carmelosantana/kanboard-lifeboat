@@ -79,6 +79,27 @@ class RowReaderTest extends TestCase
         $this->assertSame([], self::read($pdo, 'j', 2));
     }
 
+    /** @dataProvider unpageableKeys */
+    public function testKeysetThrowsOnKeyThatIsNoInt(string $insert): void
+    {
+        // A SQLite INT PRIMARY KEY that isn't a rowid alias stores what it's given: NULL, text, a float, or a value
+        // past PHP_INT_MAX (as REAL). Paging on (int) of it would loop or skip rows, so the reader refuses.
+        $pdo = self::memory('CREATE TABLE t (n INT PRIMARY KEY, label TEXT)', "INSERT INTO t VALUES (1, 'a'), (2, 'b')", $insert);
+
+        $this->expectException(UnexpectedValueException::class);
+        self::read($pdo, 't', 1);
+    }
+
+    public static function unpageableKeys(): array
+    {
+        return [
+            'null' => ["INSERT INTO t VALUES (NULL, 'n')"],
+            'text' => ["INSERT INTO t VALUES ('zz', 't')"],
+            'float' => ["INSERT INTO t VALUES (3.5, 'f')"],
+            'past PHP_INT_MAX' => ["INSERT INTO t VALUES (99999999999999999999, 'big')"],
+        ];
+    }
+
     public function testBatchMustBePositive(): void
     {
         $pdo = self::memory('CREATE TABLE t (id INTEGER PRIMARY KEY)');

@@ -37,6 +37,29 @@ class IntrospectorTest extends TestCase
         $this->assertLessThan(array_search('columns', $order, true), array_search('projects', $order, true));
     }
 
+    public function testSqliteIntegerAffinityMarksIntColumns(): void
+    {
+        // SQLite's rule: a declared type containing INT has INTEGER affinity, whatever else it says. BOOLEAN
+        // (NUMERIC affinity) holds 0/1 and is written as an int, like a Postgres boolean.
+        $introspector = new Introspector(self::memory(
+            'CREATE TABLE t (a UNSIGNED BIG INT, b BIG INT, c MEDIUM INT, d INT8, e INTEGER, f TINYINT, g BOOLEAN, h TEXT, i REAL, j VARCHAR(5), k NUMERIC)',
+        ));
+        $columns = $introspector->table('t')->columns;
+
+        $this->assertSame(
+            ['a' => true, 'b' => true, 'c' => true, 'd' => true, 'e' => true, 'f' => true, 'g' => true, 'h' => false, 'i' => false, 'j' => false, 'k' => false],
+            array_map(fn (array $c) => $c['int'], $columns),
+        );
+    }
+
+    public function testIntPrimaryKeyFollowsTheSameRule(): void
+    {
+        $introspector = new Introspector(self::memory('CREATE TABLE t (id UNSIGNED BIG INT PRIMARY KEY)', 'CREATE TABLE u (id TEXT PRIMARY KEY)'));
+
+        $this->assertTrue($introspector->table('t')->intPrimaryKey);
+        $this->assertFalse($introspector->table('u')->intPrimaryKey);
+    }
+
     public function testCycleThrows(): void
     {
         $introspector = new Introspector(self::memory(
@@ -101,8 +124,10 @@ class IntrospectorTest extends TestCase
         $this->assertInstanceOf(TableInfo::class, $things);
         $this->assertSame('things', $things->name);
         $this->assertSame(['id', 'owner_code', 'name', 'body', 'ratio', 'hours', 'project', 'slot'], array_keys($things->columns));
-        $this->assertSame(['type' => 'varchar', 'length' => 255, 'nullable' => false, 'float' => null], $things->columns['name']);
-        $this->assertSame(['type' => 'text', 'length' => null, 'nullable' => true, 'float' => null], $things->columns['body']);
+        $this->assertSame(['type' => 'varchar', 'length' => 255, 'nullable' => false, 'float' => null, 'int' => false], $things->columns['name']);
+        $this->assertSame(['type' => 'text', 'length' => null, 'nullable' => true, 'float' => null, 'int' => false], $things->columns['body']);
+        $this->assertTrue($things->columns['id']['int']);
+        $this->assertFalse($things->columns['ratio']['int']);
         $this->assertSame('double', $things->columns['ratio']['float']);
         $this->assertSame('double', $things->columns['hours']['float']);
         $this->assertNull($things->columns['id']['float']);

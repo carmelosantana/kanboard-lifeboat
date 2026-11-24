@@ -16,6 +16,7 @@ use PDO;
  */
 final class Introspector
 {
+    // MySQL's data_type and Postgres's information_schema names for integer columns. SQLite goes by affinity.
     private const INT_TYPES = ['tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint'];
 
     private readonly string $driver;
@@ -73,6 +74,11 @@ final class Introspector
         };
         usort($foreignKeys, fn (array $a, array $b) => [$a['columns'], $a['refTable'], $a['refColumns']] <=> [$b['columns'], $b['refTable'], $b['refColumns']]);
 
+        foreach ($columns as &$column) {
+            // A boolean is written as 0/1 too: Postgres boolean, and SQLite BOOLEAN (NUMERIC affinity, stores 0/1).
+            $column['int'] = $this->isInteger($column['type']) || in_array($column['type'], ['boolean', 'bool'], true);
+        }
+        unset($column);
         $intPrimaryKey = count($primaryKey) === 1 && $this->isInteger($columns[$primaryKey[0]]['type']);
         $sequence = null;
         if ($this->driver === 'postgres' && $intPrimaryKey) {
@@ -268,6 +274,11 @@ final class Introspector
         return array_values($keys);
     }
 
+    /**
+     * The one integer-type rule. SQLite: a declared type containing INT has INTEGER affinity (UNSIGNED BIG INT,
+     * MEDIUM INT, INT8 …). MySQL and Postgres: the catalog's own names only, so Postgres `interval` and `point`
+     * don't count. MySQL BOOLEAN is reported as tinyint already.
+     */
     private function isInteger(string $type): bool
     {
         return $this->driver === 'sqlite' ? str_contains($type, 'int') : in_array($type, self::INT_TYPES, true);

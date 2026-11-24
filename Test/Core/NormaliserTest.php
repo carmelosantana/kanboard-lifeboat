@@ -12,7 +12,9 @@ class NormaliserTest extends TestCase
     {
         $columns = [];
         foreach ($types as $name => [$type, $float]) {
-            $columns[$name] = ['type' => $type, 'length' => null, 'nullable' => true, 'float' => $float];
+            // The Introspector's classification, for the types used here.
+            $int = in_array($type, ['bigint', 'boolean', 'tinyint', 'integer', 'int', 'smallint', 'unsigned big int'], true);
+            $columns[$name] = ['type' => $type, 'length' => null, 'nullable' => true, 'float' => $float, 'int' => $int];
         }
 
         return new TableInfo('t', $columns, ['id'], [], [], true, null);
@@ -70,6 +72,18 @@ class NormaliserTest extends TestCase
         $t = self::table(['a' => ['int', null], 'b' => ['smallint', null], 'c' => ['numeric', 'double'], 'd' => ['float', 'single']]);
 
         $this->assertSame(['a' => -3, 'b' => 0, 'c' => '0', 'd' => '0.1'], Normaliser::row(['d' => '0.1', 'c' => 0, 'b' => '0', 'a' => '-3'], $t));
+    }
+
+    public function testIntFlagDecidesNotTheTypeName(): void
+    {
+        // Normaliser has no type rules of its own: a SQLite UNSIGNED BIG INT is an int because TableInfo says so,
+        // and a column named like an int type but flagged otherwise stays text.
+        $t = new TableInfo('t', [
+            'a' => ['type' => 'unsigned big int', 'length' => null, 'nullable' => true, 'float' => null, 'int' => true],
+            'b' => ['type' => 'interval', 'length' => null, 'nullable' => true, 'float' => null, 'int' => false],
+        ], [], [], [], false, null);
+
+        $this->assertSame(['a' => 5, 'b' => '5'], Normaliser::row(['a' => '5', 'b' => '5'], $t));
     }
 
     public function testValueThatDoesNotFitItsColumnStaysAString(): void

@@ -60,6 +60,32 @@ class IntrospectorEngineTest extends TestCase
         $this->assertNull($tasks->columns['title']['float']);
     }
 
+    public function testIntColumnsOnEveryEngine(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $engine = EngineFixture::engine();
+        $pdo = EngineFixture::fresh($engine);
+        $introspector = new Introspector($pdo);
+        $projects = $introspector->table('projects');
+
+        // projects.is_active is BOOLEAN on Postgres, TINYINT on MySQL, INTEGER on SQLite: an int everywhere.
+        $this->assertTrue($projects->columns['is_active']['int']);
+        $this->assertTrue($projects->columns['id']['int']);
+        $this->assertFalse($projects->columns['name']['int']);
+        $this->assertFalse($introspector->table('tasks')->columns['time_spent']['int']);
+        if ($engine === 'postgres') {
+            // interval and point contain "int" but hold no integer.
+            $pdo->exec('CREATE TABLE lb_int_probe (id BIGINT PRIMARY KEY, span INTERVAL, spot POINT, flag BOOLEAN)');
+            $probe = $introspector->table('lb_int_probe');
+            $this->assertSame(['id' => true, 'span' => false, 'spot' => false, 'flag' => true], array_map(fn (array $c) => $c['int'], $probe->columns));
+            $this->assertTrue($probe->intPrimaryKey);
+        } elseif ($engine === 'mysql') {
+            $pdo->exec('CREATE TABLE lb_int_probe (id BIGINT UNSIGNED PRIMARY KEY, spot POINT, n MEDIUMINT, flag BOOLEAN) ENGINE=InnoDB');
+            $probe = $introspector->table('lb_int_probe');
+            $this->assertSame(['id' => true, 'spot' => false, 'n' => true, 'flag' => true], array_map(fn (array $c) => $c['int'], $probe->columns));
+        }
+    }
+
     public function testKanboardTasksTable(): void
     {
         EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);

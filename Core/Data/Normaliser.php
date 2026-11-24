@@ -8,8 +8,9 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  * One row as the archive stores it and the per-table hash reads it, the same whichever engine and PDO driver
  * produced it: pdo_mysql hands back strings, pdo_pgsql native ints and bools, pdo_sqlite whatever was stored.
  *
- * - integer and boolean columns: int (true/false → 1/0, '12' → 12; BIGINT fits PHP's 64-bit int, so ids past
- *   2^53 stay exact, and json_encode writes them as digits)
+ * - integer and boolean columns (TableInfo's `int` flag; the Introspector holds the one type rule): int
+ *   (true/false → 1/0, '12' → 12; BIGINT fits PHP's 64-bit int, so ids past 2^53 stay exact, and json_encode
+ *   writes them as digits)
  * - NULL: null
  * - float columns: a string, Normaliser::float() at the column's precision
  * - everything else: a string
@@ -19,9 +20,6 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  */
 final class Normaliser
 {
-    private const INT_TYPES = ['tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint'];
-    private const BOOL_TYPES = ['boolean', 'bool'];
-
     /**
      * @param array<string, mixed> $row as PDO::FETCH_ASSOC returned it
      * @return array<string, int|string|null> sorted by column name
@@ -63,7 +61,7 @@ final class Normaliser
         return $s === '-0' ? '0' : $s;
     }
 
-    /** @param array{type: string, float: ?string} $column */
+    /** @param array{float: ?string, int: bool} $column */
     private static function value(mixed $v, array $column): int|string|null
     {
         if ($v === null) {
@@ -72,7 +70,7 @@ final class Normaliser
         if ($column['float'] !== null) {
             return is_int($v) || is_float($v) || (is_string($v) && is_numeric($v)) ? self::float($v, $column['float']) : self::text($v);
         }
-        if (self::isInteger($column['type']) || in_array($column['type'], self::BOOL_TYPES, true)) {
+        if ($column['int']) {
             if (is_int($v) || is_bool($v)) {
                 return (int) $v;
             }
@@ -82,12 +80,6 @@ final class Normaliser
         }
 
         return self::text($v);
-    }
-
-    /** MySQL and Postgres name their integer types; SQLite gives INTEGER affinity to any declared type with INT in it. */
-    private static function isInteger(string $type): bool
-    {
-        return in_array($type, self::INT_TYPES, true) || (bool) preg_match('/^(unsigned )?(tiny|small|medium|big)?int(eger)?( unsigned)?$|^int[248]$/', $type);
     }
 
     private static function text(mixed $v): string
