@@ -50,6 +50,9 @@ class EngineSmokeTest extends TestCase
             $pdo->exec("LOAD DATA LOCAL INFILE '/etc/hostname' INTO TABLE lb_infile_probe");
             $this->fail('LOAD DATA LOCAL INFILE was accepted');
         } catch (PDOException $e) {
+            // The client refusing the server's file request (mysqlnd 2068), or the server refusing LOCAL (1148);
+            // any other error (a typo, a missing table) would not prove the option.
+            $this->assertContains((int) ($e->errorInfo[1] ?? 0), [2068, 1148], $e->getMessage());
             $this->assertSame(0, (int) $pdo->query('SELECT COUNT(*) FROM lb_infile_probe')->fetchColumn());
         }
     }

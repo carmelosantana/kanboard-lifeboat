@@ -166,22 +166,34 @@ final class EngineFixture
         }
     }
 
-    /** Drops every database fresh() made in this process. Call it from tearDownAfterClass(). */
+    /**
+     * Drops every database fresh() made in this process. Call it from tearDownAfterClass(). A failed drop doesn't
+     * stop the others; the failures are thrown together at the end.
+     */
     public static function dropAll(): void
     {
-        foreach (self::$created as [$engine, $name]) {
-            if ($engine === 'sqlite') {
-                foreach (['', '-wal', '-shm', '-journal'] as $suffix) {
-                    @unlink($name.$suffix);
-                }
-            } elseif ($engine === 'mysql') {
-                self::admin($engine)->exec('DROP DATABASE IF EXISTS '.self::mysqlId($name));
-            } else {
-                self::admin($engine)->exec("DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)");
-            }
-        }
+        $created = self::$created;
         self::$created = [];
         self::$templates = [];
+        $errors = [];
+        foreach ($created as [$engine, $name]) {
+            try {
+                if ($engine === 'sqlite') {
+                    foreach (['', '-wal', '-shm', '-journal'] as $suffix) {
+                        @unlink($name.$suffix);
+                    }
+                } elseif ($engine === 'mysql') {
+                    self::admin($engine)->exec('DROP DATABASE IF EXISTS '.self::mysqlId($name));
+                } else {
+                    self::admin($engine)->exec("DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)");
+                }
+            } catch (\Throwable $e) {
+                $errors[] = "$engine $name: ".$e->getMessage();
+            }
+        }
+        if ($errors !== []) {
+            throw new RuntimeException('dropAll() could not drop: '.implode('; ', $errors));
+        }
     }
 
     private static function connect(string $engine, string $name): PDO
