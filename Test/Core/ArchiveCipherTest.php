@@ -119,6 +119,31 @@ class ArchiveCipherTest extends TestCase
         $this->assertSame($a->bytes(), $seen->bytes());
     }
 
+    public function testCallerChosenArchiveIdKeepsAFreshNoncePrefix(): void
+    {
+        // Kills: the id ignored (manifest and header disagree); the prefix derived from or fixed with the id
+        // (two encryptions under one id would then reuse (subkey, nonce) pairs).
+        $id = random_bytes(16);
+        $key = Key::instance(self::raw());
+        ArchiveCipher::encrypt($this->dir.'/plain', $this->dir.'/a.lbx', $key, $id);
+        ArchiveCipher::encrypt($this->dir.'/plain', $this->dir.'/b.lbx', $key, $id);
+
+        $a = Header::parse(file_get_contents($this->dir.'/a.lbx', false, null, 0, Header::SIZE));
+        $b = Header::parse(file_get_contents($this->dir.'/b.lbx', false, null, 0, Header::SIZE));
+        $this->assertSame($id, $a->archiveId);
+        $this->assertSame($id, $b->archiveId);
+        $this->assertNotSame($a->noncePrefix, $b->noncePrefix);
+
+        ArchiveCipher::decrypt($this->dir.'/a.lbx', $this->dir.'/out', $this->instanceKeyFor(self::raw()));
+        $this->assertSame(self::$plain, file_get_contents($this->dir.'/out'));
+    }
+
+    public function testCallerChosenArchiveIdIsSixteenBytes(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        ArchiveCipher::encrypt($this->dir.'/plain', $this->dir.'/a.lbx', Key::instance(self::raw()), bin2hex(random_bytes(16)));
+    }
+
     public function testEmptyFileRoundTrips(): void
     {
         // Kills: an empty plaintext producing no final chunk (it must still carry one, empty).

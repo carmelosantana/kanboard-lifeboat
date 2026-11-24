@@ -58,10 +58,17 @@ final class Header
     /**
      * The same kind and KDF parameters (so the same derived key) with a fresh archive id and nonce prefix.
      * Every archive gets one, so one Key can encrypt many archives without ever repeating a (key, nonce) pair.
+     *
+     * $archiveId lets the caller fix the id (the Exporter writes it into the manifest before encrypting). The
+     * nonce prefix is always fresh random and never caller-chosen, so even a reused id (same subkey) gets a new
+     * prefix: no (subkey, nonce) pair repeats beyond the 2^-64 chance of a random prefix collision.
      */
-    public function renewed(): self
+    public function renewed(?string $archiveId = null): self
     {
-        return new self($this->kind, random_bytes(16), $this->iterations, $this->salt, random_bytes(8));
+        if ($archiveId !== null && strlen($archiveId) !== 16) {
+            throw new \InvalidArgumentException('An archive id is 16 raw bytes');
+        }
+        return new self($this->kind, $archiveId ?? random_bytes(16), $this->iterations, $this->salt, random_bytes(8));
     }
 
     public static function parse(string $bytes): self

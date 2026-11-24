@@ -135,6 +135,20 @@ final class ArchiveWriter
         $this->fileCrc[$key] = $crc;
     }
 
+    /**
+     * @return list<array{name: string, rows: int, sha256: string, columns: list<string>, float_precision: array<string, string>}>
+     *     the manifest's `tables`, in add order
+     */
+    public function tables(): array
+    {
+        $tables = [];
+        foreach ($this->tables as $name => $t) {
+            $tables[] = ['name' => (string) $name] + $t;
+        }
+
+        return $tables;
+    }
+
     /** @return list<array{path: string, size: int, sha256: string}> the manifest's `files`, in add order */
     public function files(): array
     {

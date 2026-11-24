@@ -26,12 +26,16 @@ final class ArchiveCipher
     private const TAG = 16;
     private const MAX_INDEX = 0xFFFFFFFE; // 2^32 - 1 chunks: indices 0 .. 2^32 - 2
 
-    public static function encrypt(string $plainPath, string $outPath, Key $key): void
+    /**
+     * @param ?string $archiveId 16 raw bytes to use as the header's archive id (the manifest's archive_id, so
+     *     the two agree); null for a fresh random one. The nonce prefix is fresh random either way.
+     */
+    public static function encrypt(string $plainPath, string $outPath, Key $key, ?string $archiveId = null): void
     {
         if ($key->purpose() !== Key::PURPOSE_ARCHIVE) {
             throw new \InvalidArgumentException('Only an archive key encrypts archives');
         }
-        $header = $key->header()->renewed();
+        $header = $key->header()->renewed($archiveId);
         $hb = $header->bytes();
         $subkey = $key->archiveSubkey($header);
 
