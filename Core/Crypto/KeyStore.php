@@ -14,13 +14,27 @@ final class KeyStore
 {
     private const SIZE = 32;
 
-    public function __construct(private readonly string $dir, private readonly ?string $envKey)
+    public function __construct(private readonly string $dir, #[\SensitiveParameter] private readonly ?string $envKey)
     {
     }
 
+    /** True when instanceKey() can answer without creating anything; a malformed LIFEBOAT_KEY is false. */
     public function exists(): bool
     {
-        return $this->envKey !== null || file_exists($this->path()) || is_link($this->path());
+        if ($this->envKey !== null) {
+            try {
+                self::decodeEnv($this->envKey);
+                return true;
+            } catch (LifeboatException) {
+                return false;
+            }
+        }
+        return file_exists($this->path()) || is_link($this->path());
+    }
+
+    public function __debugInfo(): array
+    {
+        return ['dir' => '[set]', 'envKey' => $this->envKey === null ? null : '[redacted]'];
     }
 
     public function instanceKey(): string
@@ -46,7 +60,7 @@ final class KeyStore
         return rtrim($this->dir, '/').'/key';
     }
 
-    private static function decodeEnv(string $value): string
+    private static function decodeEnv(#[\SensitiveParameter] string $value): string
     {
         if (preg_match('/\A[0-9a-fA-F]{64}\z/', $value)) {
             return hex2bin($value);
@@ -73,28 +87,57 @@ final class KeyStore
     }
 
     /**
-     * Writes the new key to a private temp file, then link()s it into place: link never replaces, so two
-     * processes racing on a fresh install agree on one key, and no reader ever sees a half-written file.
+     * Writes the new key to a private temp file, fsyncs it, then link()s it into place: link never replaces,
+     * so two processes racing on a fresh install agree on one key, and no reader sees a half-written file.
+     * Where link() is unsupported it falls back to an exclusive (O_EXCL) create of the key itself: one creator
+     * wins, and a reader catching it mid-write sees a short file, which read() refuses (fail closed). Any
+     * failure here is key_missing.
      */
     private function create(string $path): void
     {
-        PrivateFile::directory($this->dir);
-        $tmp = $path.'.'.bin2hex(random_bytes(8)).'.tmp';
-        $fh = PrivateFile::create($tmp);
         try {
-            PrivateFile::writeAll($fh, random_bytes(self::SIZE));
-            fflush($fh);
+            PrivateFile::directory($this->dir);
+            $raw = random_bytes(self::SIZE);
+            $tmp = $path.'.'.bin2hex(random_bytes(8)).'.tmp';
+            try {
+                self::writeSynced($tmp, $raw);
+                // link() fails when another process won the race; read() then takes its key.
+                $linked = @link($tmp, $path);
+            } finally {
+                @unlink($tmp);
+            }
+            if (!$linked && !file_exists($path) && !is_link($path)) {
+                try {
+                    self::writeSynced($path, $raw);
+                } catch (\RuntimeException $e) {
+                    if (!file_exists($path)) {
+                        throw $e;
+                    }
+                }
+            }
+        } catch (\RuntimeException $e) {
+            throw new LifeboatException('key_missing', ['source' => 'key file'], $e);
+        }
+    }
+
+    /** Exclusive 0600 create, write, fsync. */
+    private static function writeSynced(string $path, #[\SensitiveParameter] string $raw): void
+    {
+        $fh = PrivateFile::create($path);
+        try {
+            PrivateFile::writeAll($fh, $raw);
+            if (!fflush($fh) || !fsync($fh)) {
+                throw new \RuntimeException('Cannot sync the key file');
+            }
+        } catch (\RuntimeException $e) {
             fclose($fh);
             $fh = null;
-            // link() fails when another process won the race; read() then takes its key.
-            if (!@link($tmp, $path) && !file_exists($path)) {
-                throw new \RuntimeException('Cannot create the instance key file');
-            }
+            @unlink($path); // ours (exclusive create): never leave a short key behind
+            throw $e;
         } finally {
             if ($fh !== null) {
                 fclose($fh);
             }
-            unlink($tmp);
         }
     }
 }

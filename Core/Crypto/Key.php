@@ -4,12 +4,17 @@ namespace Kanboard\Plugin\Lifeboat\Core\Crypto;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 
 /**
- * A derived 32-byte subkey and what it is for. Immutable; the bytes never print (no __toString, __debugInfo
- * redacts, serialize refuses).
+ * Key material and what it is for. Immutable.
  *
- * Archive keys carry the Header they were derived for: an instance key a template instance header, a
- * passphrase key the header whose salt and iterations it came from. ArchiveCipher::encrypt renews that header
- * (fresh archive id and nonce prefix) for every archive.
+ * An archive key holds the IKM (the raw instance key, or the PBKDF2 output of a passphrase) and the Header it
+ * belongs to; each archive's subkey is HKDF(ikm, 32, 'lifeboat/archive/v1', salt = that archive's 16-byte id),
+ * so no two archives share a GCM key. ArchiveCipher::encrypt renews the header (fresh archive id and nonce
+ * prefix) for every archive. A destination key holds the subkey HKDF(instance key, 32, 'lifeboat/destination/v1').
+ *
+ * The bytes never print through the hooks PHP offers: no __toString, __debugInfo redacts (var_dump, print_r),
+ * json_encode sees no public properties, serialize refuses, and secret parameters are #[\SensitiveParameter]
+ * so stack traces show a placeholder. PHP has no hook for var_export(), (array) casts or
+ * get_mangled_object_vars(); never call them on a Key.
  */
 final class Key
 {
@@ -20,20 +25,20 @@ final class Key
     private const LABEL_DESTINATION = 'lifeboat/destination/v1';
 
     private function __construct(
-        private readonly string $subkey,
+        private readonly string $material,
         private readonly string $purpose,
         private readonly ?Header $header,
     ) {
     }
 
-    /** The archive subkey from the 32-byte instance key. */
-    public static function instance(string $raw32): self
+    /** An archive key from the 32-byte instance key. */
+    public static function instance(#[\SensitiveParameter] string $raw32): self
     {
-        return new self(self::hkdf(self::checkedRaw($raw32), self::LABEL_ARCHIVE), self::PURPOSE_ARCHIVE, Header::forInstance());
+        return new self(self::checkedRaw($raw32), self::PURPOSE_ARCHIVE, Header::forInstance());
     }
 
-    /** The archive subkey from a passphrase: PBKDF2-SHA256 with the header's salt and iterations, then HKDF. */
-    public static function passphrase(string $pass, Header $h): self
+    /** An archive key from a passphrase: PBKDF2-SHA256 with the header's salt and iterations. */
+    public static function passphrase(#[\SensitiveParameter] string $pass, Header $h): self
     {
         if ($pass === '') {
             throw new LifeboatException('key_missing');
@@ -41,14 +46,14 @@ final class Key
         if ($h->kind !== Header::KIND_PASSPHRASE) {
             throw new LifeboatException('decrypt_failed');
         }
-        $ikm = hash_pbkdf2('sha256', $pass, $h->salt, $h->iterations, 32, true);
-        return new self(self::hkdf($ikm, self::LABEL_ARCHIVE), self::PURPOSE_ARCHIVE, $h);
+        return new self(hash_pbkdf2('sha256', $pass, $h->salt, $h->iterations, 32, true), self::PURPOSE_ARCHIVE, $h);
     }
 
-    /** The subkey that seals destination secrets, separate from the archive subkey by its HKDF label. */
-    public static function destinationSecrets(string $instanceRaw): self
+    /** The subkey that seals destination secrets, separate from archive subkeys by its HKDF label. */
+    public static function destinationSecrets(#[\SensitiveParameter] string $instanceRaw): self
     {
-        return new self(self::hkdf(self::checkedRaw($instanceRaw), self::LABEL_DESTINATION), self::PURPOSE_DESTINATION, null);
+        $subkey = hash_hkdf('sha256', self::checkedRaw($instanceRaw), 32, self::LABEL_DESTINATION);
+        return new self($subkey, self::PURPOSE_DESTINATION, null);
     }
 
     public function purpose(): string
@@ -68,15 +73,27 @@ final class Key
         return $this->header;
     }
 
-    /** The raw 32-byte subkey. For the cipher code only: never log, print or store it. */
+    /** The 32-byte subkey for the archive $h describes. Cipher code only: never log, print or store it. */
+    public function archiveSubkey(Header $h): string
+    {
+        if ($this->purpose !== self::PURPOSE_ARCHIVE) {
+            throw new \LogicException('Not an archive key');
+        }
+        return hash_hkdf('sha256', $this->material, 32, self::LABEL_ARCHIVE, $h->archiveId);
+    }
+
+    /** The 32-byte destination-secrets subkey. Never log, print or store it. */
     public function secret(): string
     {
-        return $this->subkey;
+        if ($this->purpose !== self::PURPOSE_DESTINATION) {
+            throw new \LogicException('Archive keys derive a subkey per archive: use archiveSubkey()');
+        }
+        return $this->material;
     }
 
     public function __debugInfo(): array
     {
-        return ['purpose' => $this->purpose, 'kind' => $this->kind(), 'subkey' => '[redacted]'];
+        return ['purpose' => $this->purpose, 'kind' => $this->kind(), 'material' => '[redacted]'];
     }
 
     public function __serialize(): array
@@ -89,16 +106,11 @@ final class Key
         throw new \LogicException('A Lifeboat key cannot be unserialized');
     }
 
-    private static function checkedRaw(string $raw): string
+    private static function checkedRaw(#[\SensitiveParameter] string $raw): string
     {
         if (strlen($raw) !== 32) {
             throw new LifeboatException('key_missing');
         }
         return $raw;
-    }
-
-    private static function hkdf(string $ikm, string $label): string
-    {
-        return hash_hkdf('sha256', $ikm, 32, $label);
     }
 }

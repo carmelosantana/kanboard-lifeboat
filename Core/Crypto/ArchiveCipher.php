@@ -14,8 +14,9 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * 8-byte prefix || u32be index. AD = header || u32be index || u8 final. Decrypt demands contiguous indices,
  * one final chunk and then EOF: reordering, truncation and appended bytes all fail the tag or the EOF check.
  *
- * Output goes to "<out>.part" (0600) and is renamed over <out> only after the final tag verifies; on any
- * failure the part file is removed and <out> is untouched.
+ * Output goes to "<out>.<12 hex>.part" (0600) and is renamed over <out> only after the final tag verifies; on
+ * any failure that part file is removed and <out> is untouched. Each archive's subkey is HKDF-salted with its
+ * archive id (Key::archiveSubkey).
  */
 final class ArchiveCipher
 {
@@ -32,13 +33,14 @@ final class ArchiveCipher
         }
         $header = $key->header()->renewed();
         $hb = $header->bytes();
+        $subkey = $key->archiveSubkey($header);
 
         $in = @fopen($plainPath, 'rb');
         if ($in === false) {
             throw new \RuntimeException('Cannot read the plaintext');
         }
         try {
-            self::writeVia($outPath, function ($out) use ($in, $hb, $header, $key): void {
+            self::writeVia($outPath, function ($out) use ($in, $hb, $header, $subkey): void {
                 PrivateFile::writeAll($out, $hb);
                 for ($index = 0; ; $index++) {
                     if ($index > self::MAX_INDEX) {
@@ -48,7 +50,7 @@ final class ArchiveCipher
                     $final = strlen($plain) < self::CHUNK;
                     $tag = '';
                     $ct = openssl_encrypt(
-                        $plain, self::CIPHER, $key->secret(), OPENSSL_RAW_DATA,
+                        $plain, self::CIPHER, $subkey, OPENSSL_RAW_DATA,
                         self::nonce($header, $index), $tag, self::ad($hb, $index, $final), self::TAG
                     );
                     if ($ct === false || strlen($tag) !== self::TAG) {
@@ -81,9 +83,10 @@ final class ArchiveCipher
             if (!$key instanceof Key || $key->purpose() !== Key::PURPOSE_ARCHIVE || $key->kind() !== $header->kind) {
                 throw new LifeboatException('decrypt_failed');
             }
+            $subkey = $key->archiveSubkey($header);
 
             try {
-                self::writeVia($outPath, function ($out) use ($in, $hb, $header, $key): void {
+                self::writeVia($outPath, function ($out) use ($in, $hb, $header, $subkey): void {
                     for ($index = 0; ; $index++) {
                         if ($index > self::MAX_INDEX) {
                             throw new LifeboatException('archive_invalid', ['part' => 'chunks']);
@@ -94,6 +97,8 @@ final class ArchiveCipher
                         }
                         $len = unpack('N', $len)[1];
                         if ($len > self::CHUNK) {
+                            // Before any read: fread() allocates the requested length up front, so an
+                            // unchecked length is a memory-exhaustion fatal that skips every finally.
                             throw new LifeboatException('decrypt_failed');
                         }
                         $body = PrivateFile::readFull($in, $len + self::TAG);
@@ -102,7 +107,7 @@ final class ArchiveCipher
                         }
                         $final = $len < self::CHUNK;
                         $plain = openssl_decrypt(
-                            substr($body, 0, $len), self::CIPHER, $key->secret(), OPENSSL_RAW_DATA,
+                            substr($body, 0, $len), self::CIPHER, $subkey, OPENSSL_RAW_DATA,
                             self::nonce($header, $index), substr($body, $len), self::ad($hb, $index, $final)
                         );
                         if ($plain === false) {
@@ -128,19 +133,17 @@ final class ArchiveCipher
     }
 
     /**
-     * Runs $write against a fresh 0600 "<path>.part" and renames it to $path only when $write returns. Any
-     * throw removes the part file and leaves $path as it was.
+     * Runs $write against a fresh 0600 "<path>.<12 hex>.part", unique per run so concurrent runs never publish
+     * each other's unverified bytes, then fsyncs and renames it to $path only when $write returns. Any throw
+     * removes this run's part file and leaves $path as it was.
      */
     private static function writeVia(string $path, callable $write): void
     {
-        $part = $path.'.part';
-        if (file_exists($part) || is_link($part)) {
-            unlink($part);
-        }
+        $part = $path.'.'.bin2hex(random_bytes(6)).'.part';
         $out = PrivateFile::create($part);
         try {
             $write($out);
-            if (!fflush($out)) {
+            if (!fflush($out) || !fsync($out)) {
                 throw new \RuntimeException('Flush failed');
             }
             fclose($out);
@@ -152,9 +155,7 @@ final class ArchiveCipher
             if ($out !== null) {
                 fclose($out);
             }
-            if (file_exists($part)) {
-                unlink($part);
-            }
+            @unlink($part);
             throw $e;
         }
     }

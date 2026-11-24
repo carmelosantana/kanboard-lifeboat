@@ -85,6 +85,7 @@ class KeyStoreTest extends TestCase
             strtr(base64_encode(random_bytes(30)."\xfb\xff"), '+/', '-_'),
         ];
         foreach ($bad as $env) {
+            $this->assertFalse((new KeyStore($this->root, $env))->exists(), "exists() for LIFEBOAT_KEY '$env'");
             try {
                 (new KeyStore($this->root, $env))->instanceKey();
                 $this->fail("accepted LIFEBOAT_KEY '$env'");
@@ -93,6 +94,19 @@ class KeyStoreTest extends TestCase
             }
         }
         $this->assertFileDoesNotExist($this->root.'/key');
+    }
+
+    public function testEnvKeyNeverPrints(): void
+    {
+        // Kills: LIFEBOAT_KEY text showing in a var_dump / print_r of the store.
+        $hex = bin2hex(random_bytes(32));
+        $store = new KeyStore($this->root, $hex);
+        ob_start();
+        var_dump($store);
+        $dumped = ob_get_clean().print_r($store, true);
+
+        $this->assertStringNotContainsString($hex, $dumped);
+        $this->assertStringContainsString('[redacted]', $dumped);
     }
 
     public function testCorruptKeyFileRejected(): void

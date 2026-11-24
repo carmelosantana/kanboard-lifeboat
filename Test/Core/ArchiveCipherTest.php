@@ -2,6 +2,7 @@
 use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Header;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use PHPUnit\Framework\TestCase;
 
@@ -72,7 +73,7 @@ class ArchiveCipherTest extends TestCase
             $this->assertSame($code, $e->code());
         }
         $this->assertFileDoesNotExist($this->dir.'/out');
-        $this->assertFileDoesNotExist($this->dir.'/out.part');
+        $this->assertSame([], glob($this->dir.'/out.*.part'));
     }
 
     public function testRoundTripInstance(): void
@@ -85,7 +86,7 @@ class ArchiveCipherTest extends TestCase
         $this->assertSame(Header::SIZE + 3 * (4 + 16) + strlen(self::$plain), strlen($bytes));
         $this->assertStringNotContainsString(substr(self::$plain, 0, 64), $bytes);
         $this->assertSame(0600, fileperms($in) & 0777);
-        $this->assertFileDoesNotExist($in.'.part');
+        $this->assertSame([], glob($in.'.*.part'));
 
         ArchiveCipher::decrypt($in, $this->dir.'/out', $this->instanceKeyFor(self::raw()));
 
@@ -324,9 +325,11 @@ class ArchiveCipherTest extends TestCase
         $bytes[$tagEnd] = chr(ord($bytes[$tagEnd]) ^ 0x01);
         file_put_contents($in, $bytes);
 
+        // Another run's part file is not ours to remove (part names are unique per run).
         file_put_contents($this->dir.'/out.part', 'stale');
         $this->assertDecryptFails($in, $this->instanceKeyFor(self::raw()), 'decrypt_failed');
-        $this->assertSame(['a.lbx', 'plain'], array_values(array_diff(scandir($this->dir), ['.', '..'])));
+        $this->assertSame(['a.lbx', 'out.part', 'plain'], array_values(array_diff(scandir($this->dir), ['.', '..'])));
+        $this->assertSame('stale', file_get_contents($this->dir.'/out.part'));
     }
 
     public function testExistingOutputKeptOnFailure(): void
@@ -343,36 +346,133 @@ class ArchiveCipherTest extends TestCase
             $this->assertSame('decrypt_failed', $e->code());
         }
         $this->assertSame('previous', file_get_contents($this->dir.'/out'));
-        $this->assertFileDoesNotExist($this->dir.'/out.part');
+        $this->assertSame([], glob($this->dir.'/out.*.part'));
     }
 
     public function testDestinationKeyCannotEncryptArchives(): void
     {
         // Kills: key separation by label only on paper: the destination subkey differs and is refused here.
         $dest = Key::destinationSecrets(self::raw());
-        $this->assertNotSame(Key::instance(self::raw())->secret(), $dest->secret());
+        $h = Header::forInstance();
         $this->assertSame(hash_hkdf('sha256', self::raw(), 32, 'lifeboat/destination/v1'), $dest->secret());
-        $this->assertSame(hash_hkdf('sha256', self::raw(), 32, 'lifeboat/archive/v1'), Key::instance(self::raw())->secret());
+        $this->assertNotSame(Key::instance(self::raw())->archiveSubkey($h), $dest->secret());
 
         $this->expectException(\InvalidArgumentException::class);
         ArchiveCipher::encrypt($this->dir.'/plain', $this->dir.'/a.lbx', $dest);
     }
 
-    public function testKeyNeverPrintsItsBytes(): void
+    /** One chunk sealed with the archive's real subkey, nonce and AD: valid in every way but its length. */
+    private static function sealedChunk(Key $key, Header $h, int $index, string $plain, bool $final): string
     {
-        // Kills: a stray var_dump / print_r / log line leaking the subkey.
+        $tag = '';
+        $ct = openssl_encrypt(
+            $plain, 'aes-256-gcm', $key->archiveSubkey($h), OPENSSL_RAW_DATA,
+            $h->noncePrefix.pack('N', $index), $tag, $h->bytes().pack('N', $index).($final ? "\x01" : "\x00"), 16
+        );
+        return pack('N', strlen($ct)).$ct.$tag;
+    }
+
+    public function testOversizedChunkLengthRejected(): void
+    {
+        // Kills: dropping or loosening the chunk-length bound. A chunk of CHUNK + 1 bytes, correctly sealed and
+        // followed by a valid empty final chunk, decrypts without the bound; with it, decrypt_failed.
         $key = Key::instance(self::raw());
-        $dumped = print_r($key, true).var_export($key->__debugInfo(), true);
+        $h = $key->header()->renewed();
+        $in = $this->dir.'/a.lbx';
+        file_put_contents($in, $h->bytes()
+            .self::sealedChunk($key, $h, 0, random_bytes(self::CHUNK + 1), false)
+            .self::sealedChunk($key, $h, 1, '', true));
+        $this->assertDecryptFails($in, fn (Header $parsed): Key => $key, 'decrypt_failed');
+
+        // And the bound comes before the read: fread() allocates the requested length up front, so 0xFFFFFFFF
+        // would be a 4 GiB allocation (a fatal under any memory_limit, skipping every finally).
+        file_put_contents($in, $h->bytes().pack('N', 0xFFFFFFFF).random_bytes(40));
+        memory_reset_peak_usage();
+        $before = memory_get_peak_usage();
+        $this->assertDecryptFails($in, fn (Header $parsed): Key => $key, 'decrypt_failed');
+        $this->assertLessThan(8 * self::CHUNK, memory_get_peak_usage() - $before);
+
+        $this->assertSame(['a.lbx', 'plain'], array_values(array_diff(scandir($this->dir), ['.', '..'])));
+    }
+
+    public function testSubkeyIsPerArchive(): void
+    {
+        // Kills: the archive id left out of the HKDF salt (one subkey for every archive of a key). Chunk 0 must
+        // open under HKDF(ikm, 32, label, archive id) and not under the unsalted subkey.
+        file_put_contents($this->dir.'/plain', 'hello');
+        $key = Key::instance(self::raw());
+        ArchiveCipher::encrypt($this->dir.'/plain', $this->dir.'/a.lbx', $key);
+        $bytes = file_get_contents($this->dir.'/a.lbx');
+        $h = Header::parse(substr($bytes, 0, Header::SIZE));
+        $body = substr($bytes, Header::SIZE + 4);
+        $open = fn (string $subkey) => openssl_decrypt(
+            substr($body, 0, 5), 'aes-256-gcm', $subkey, OPENSSL_RAW_DATA,
+            $h->noncePrefix.pack('N', 0), substr($body, 5, 16), $h->bytes().pack('N', 0)."\x01"
+        );
+
+        $this->assertSame('hello', $open(hash_hkdf('sha256', self::raw(), 32, 'lifeboat/archive/v1', $h->archiveId)));
+        $this->assertFalse($open(hash_hkdf('sha256', self::raw(), 32, 'lifeboat/archive/v1')));
+        $this->assertSame($key->archiveSubkey($h), hash_hkdf('sha256', self::raw(), 32, 'lifeboat/archive/v1', $h->archiveId));
+        $this->assertNotSame($key->archiveSubkey($h), $key->archiveSubkey($h->renewed()));
+    }
+
+    public function testKeyDebugOutputIsRedacted(): void
+    {
+        // Kills: a stray var_dump / print_r leaking key material. Both go through __debugInfo. PHP offers no hook
+        // for var_export(), (array) casts or get_mangled_object_vars(); those stay off-limits by convention (the
+        // class docblock says so), and serialize() is refused outright.
+        $key = Key::instance(self::raw());
+        $h = Header::forInstance();
         ob_start();
         var_dump($key);
-        $dumped .= ob_get_clean();
+        $dumped = ob_get_clean().print_r($key, true).json_encode($key);
 
-        $this->assertStringNotContainsString($key->secret(), $dumped);
-        $this->assertStringNotContainsString(bin2hex($key->secret()), $dumped);
-        $this->assertStringContainsString('redacted', $dumped);
+        foreach ([self::raw(), bin2hex(self::raw()), $key->archiveSubkey($h), bin2hex($key->archiveSubkey($h))] as $secret) {
+            $this->assertStringNotContainsString($secret, $dumped);
+        }
+        $this->assertSame(['purpose' => 'archive', 'kind' => Header::KIND_INSTANCE, 'material' => '[redacted]'], $key->__debugInfo());
         $this->assertFalse(method_exists($key, '__toString'));
 
         $this->expectException(\LogicException::class);
         serialize($key);
+    }
+
+    public function testSecretParametersAreSensitive(): void
+    {
+        // Kills: a key or passphrase showing up in a stack trace (logs, error pages).
+        $sensitive = [
+            [Key::class, 'instance', 'raw32'],
+            [Key::class, 'passphrase', 'pass'],
+            [Key::class, 'destinationSecrets', 'instanceRaw'],
+            [KeyStore::class, '__construct', 'envKey'],
+            [KeyStore::class, 'decodeEnv', 'value'],
+        ];
+        foreach ($sensitive as [$class, $method, $param]) {
+            $p = array_values(array_filter(
+                (new \ReflectionMethod($class, $method))->getParameters(),
+                fn (\ReflectionParameter $p) => $p->getName() === $param
+            ))[0];
+            $this->assertNotEmpty($p->getAttributes(\SensitiveParameter::class), "$class::$method(\$$param)");
+        }
+
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            foreach ([
+                fn () => Key::instance('short'),
+                fn () => Key::passphrase('', Header::forPassphrase()),
+                fn () => Key::destinationSecrets('short'),
+                fn () => (new KeyStore($this->dir, 'not-a-key'))->instanceKey(),
+            ] as $call) {
+                try {
+                    $call();
+                    $this->fail('expected key_missing');
+                } catch (LifeboatException $e) {
+                    $frame = array_values(array_filter($e->getTrace(), fn ($f) => ($f['args'] ?? []) !== []))[0];
+                    $this->assertInstanceOf(\SensitiveParameterValue::class, $frame['args'][0], $frame['function']);
+                }
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', $previous);
+        }
     }
 }
