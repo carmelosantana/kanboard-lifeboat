@@ -51,7 +51,7 @@ class LogModelTest extends LifeboatTestCase
 
     public function testSecurityActionsAlsoGoToTheSystemLogger(): void
     {
-        foreach (['restore', 'migrate', 'unlock', 'destination', 'key', 'reauth', 'download'] as $action) {
+        foreach (['restore', 'migrate', 'unlock', 'destination', 'key', 'reauth', 'download', 'delete'] as $action) {
             $this->logModel()->add($action, 'ok', ['secretish' => 'never in the system log line'], 1);
         }
         $this->logModel()->add('backup', 'ok', [], 1);
@@ -65,8 +65,9 @@ class LogModelTest extends LifeboatTestCase
             ['info', 'Lifeboat: key ok'],
             ['info', 'Lifeboat: reauth ok'],
             ['info', 'Lifeboat: download ok'],
+            ['info', 'Lifeboat: delete ok'],
         ], $lines);
-        $this->assertCount(8, $this->logRows());
+        $this->assertCount(9, $this->logRows());
     }
 
     public function testPendingRowSettlesLater(): void
