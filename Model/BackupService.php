@@ -34,6 +34,9 @@ use Pimple\Container;
  * archive_invalid {reason: files_dir} before anything is written. After sweep(), part files in archives/ left by
  * a killed run (no shutdown function ran) are removed. Retention runs inside the lock; log writes never fail
  * the run or mask its exception.
+ *
+ * createWithHeldLock() runs the same backup under a run lock its caller already holds (the restore's safety
+ * backup, ruling R25): no second flock, no sweep of tmp/ before or after, since tmp/ holds the caller's files.
  */
 class BackupService extends Base
 {
@@ -49,7 +52,7 @@ class BackupService extends Base
      * Runs in flight, by run id. The lock handle is kept here too, so after a fatal the shutdown function still
      * sweeps tmp/ while this process holds the run lock.
      *
-     * @var array<string, array{tmp: TempFiles, part: string, final?: string, lock: resource}>
+     * @var array<string, array{tmp: TempFiles, part: string, final?: string, lock: resource, sweep: bool}>
      */
     private static array $inFlight = [];
     private static bool $shutdownRegistered = false;
@@ -74,6 +77,28 @@ class BackupService extends Base
     /** Runs one backup and answers the new archive's row id. */
     public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId): int
     {
+        return $this->run($includeFiles, $passphrase, $kind, $userId, null);
+    }
+
+    /**
+     * A backup under a run lock the caller already holds (ruling R25: the restore's safety backup). No second
+     * flock, and tmp/ is neither swept first nor emptied on failure: it holds the caller's own files (the
+     * decrypted archive). The Exporter still removes its own temp files.
+     *
+     * @param resource $lock the caller's held RunLock
+     */
+    public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock): int
+    {
+        if (!is_resource($lock)) {
+            throw new \LogicException('A held run lock is required');
+        }
+
+        return $this->run($includeFiles, $passphrase, $kind, $userId, $lock);
+    }
+
+    /** @param ?resource $heldLock null: take (and release) the run lock here */
+    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock): int
+    {
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
         }
@@ -84,16 +109,19 @@ class BackupService extends Base
         $lock = null;
         $run = null;
         try {
-            $lock = $this->lock();
+            $lock = $heldLock ?? RunLock::acquire($this->paths()->runLock(), 'backup');
             $tmp = $this->tempFiles();
-            $tmp->sweep();
+            $own = $heldLock === null;
+            if ($own) {
+                $tmp->sweep();
+            }
             $archives = $this->paths()->archives();
             self::removeStaleParts($archives);
 
             $final = $archives.'/lifeboat-'.gmdate('Ymd\THis\Z').'-'.bin2hex(random_bytes(8)).'.zip.lbx';
             $part = $final.'.part';
             $run = bin2hex(random_bytes(8));
-            self::$inFlight[$run] = ['tmp' => $tmp, 'part' => $part, 'final' => $final, 'lock' => $lock];
+            self::$inFlight[$run] = ['tmp' => $tmp, 'part' => $part, 'final' => $final, 'lock' => $lock, 'sweep' => $own];
             self::registerShutdown();
 
             [$key, $keyKind] = $this->key($passphrase);
@@ -135,9 +163,8 @@ class BackupService extends Base
             $this->safeLog('backup', 'fail', ['code' => self::errorCode($e)], $userId);
             throw $e;
         } finally {
-            if ($lock !== null) {
-                flock($lock, LOCK_UN);
-                fclose($lock);
+            if ($lock !== null && $heldLock === null) {
+                RunLock::release($lock);
             }
         }
 
@@ -192,7 +219,7 @@ class BackupService extends Base
         }
     }
 
-    /** @param array{tmp: TempFiles, part: string, final?: string, lock: resource} $state */
+    /** @param array{tmp: TempFiles, part: string, final?: string, lock: resource, sweep: bool} $state */
     private static function discard(array $state): void
     {
         $part = $state['part'];
@@ -209,33 +236,11 @@ class BackupService extends Base
                 @unlink($path);
             }
         }
-        $state['tmp']->sweep();
+        if ($state['sweep']) {
+            $state['tmp']->sweep();
+        }
     }
 
-    /** @return resource the held run lock */
-    private function lock()
-    {
-        $path = $this->paths()->runLock();
-        if (is_link($path)) {
-            throw new \RuntimeException('The run lock is a symlink');
-        }
-        $old = umask(0077);
-        try {
-            $fh = @fopen($path, 'c');
-        } finally {
-            umask($old);
-        }
-        if ($fh === false) {
-            throw new \RuntimeException('Cannot open the run lock');
-        }
-        @chmod($path, 0600);
-        if (!flock($fh, LOCK_EX | LOCK_NB)) {
-            fclose($fh);
-            throw new LifeboatException('lease_held', ['operation' => 'backup']);
-        }
-
-        return $fh;
-    }
 
     /** TempFiles on DATA_DIR/lifeboat/tmp, which must resolve inside the Lifeboat root (the Exporter excludes its parent). */
     private function tempFiles(): TempFiles

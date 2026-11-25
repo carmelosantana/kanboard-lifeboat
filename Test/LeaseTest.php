@@ -359,6 +359,65 @@ class LeaseTest extends LifeboatTestCase
         $this->assertSame('{"via":"cli","row":true,"file":true}', $this->logRows()[0]['detail']);
     }
 
+    public function testUnlockRefusedWhileARunHoldsTheRunLock(): void
+    {
+        // Ruling R25: a restore still running holds run.lock; unlocking under it would open a half-copied database.
+        $code = $this->lease()->acquire('restore', 1);
+        $run = fopen($this->container['lifeboatPaths']->runLock(), 'c');
+        $this->assertTrue(flock($run, LOCK_EX | LOCK_NB));
+        try {
+            foreach ([fn () => $this->lease()->unlockWithCode($code, null, '203.0.113.9'), fn () => $this->lease()->forceUnlock(null)] as $unlock) {
+                try {
+                    $unlock();
+                    $this->fail('unlock while a run holds run.lock');
+                } catch (LifeboatException $e) {
+                    $this->assertSame('lease_held', $e->code());
+                    $this->assertSame(['operation' => 'restore', 'reason' => 'running'], $e->context());
+                }
+            }
+            $this->assertTrue($this->lease()->held());
+            $this->assertSame([], $this->actions(), 'no attempt is counted or logged');
+
+            $app = new Application();
+            $app->setAutoExit(false);
+            $app->add(new UnlockCommand($this->container));
+            $tester = new CommandTester($app->find('lifeboat:unlock'));
+            $this->assertSame(75, $tester->execute([], ['capture_stderr_separately' => true]));
+            $this->assertSame("error: lease_held\n", $tester->getErrorOutput());
+            $this->assertTrue($this->lease()->held());
+
+            // The web unlock form: the code is right, but a run is still copying.
+            $this->gate();
+            $this->request(['controller' => 'LifeboatStatusController', 'action' => 'unlock', 'plugin' => 'Lifeboat'], ['code' => $code], ['REMOTE_ADDR' => '203.0.113.9']);
+            $page = $this->bootstrap();
+            $this->assertSame(503, $this->sent()['status']);
+            $this->assertStringContainsString('still running', $page);
+            $this->assertTrue($this->lease()->held());
+        } finally {
+            flock($run, LOCK_UN);
+            fclose($run);
+        }
+
+        $this->assertTrue($this->lease()->unlockWithCode($code, null, '203.0.113.9'), 'the run ended: the code works');
+    }
+
+    public function testGateLetsTheRestoringProcessThrough(): void
+    {
+        // Ruling R25: the process holding the lease (a synchronous job dispatching app.bootstrap) is not 503'd.
+        $this->gate();
+        $this->request(['controller' => 'DashboardController', 'action' => 'show']);
+        $this->lease()->acquire('restore', 1);
+        Lease::own();
+        try {
+            $this->assertSame('', $this->bootstrap());
+            $this->assertSame([], $this->exits);
+        } finally {
+            Lease::disown();
+        }
+        $this->bootstrap();
+        $this->assertSame([[0, '']], $this->exits, 'any other process still gets 503');
+    }
+
     public function testForceUnlockRemovesTheFileWhenTheRowCannotBeDeleted(): void
     {
         $this->lease()->acquire('restore', 1);

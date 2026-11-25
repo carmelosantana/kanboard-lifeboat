@@ -1,0 +1,490 @@
+<?php
+namespace Kanboard\Plugin\Lifeboat\Model;
+
+use Kanboard\Core\Base;
+use Kanboard\Plugin\Lifeboat\Core\Archive\ArchiveReader;
+use Kanboard\Plugin\Lifeboat\Core\Archive\EntryPolicy;
+use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
+use Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles;
+use Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan;
+use Kanboard\Plugin\Lifeboat\Core\Copy\RowCopier;
+use Kanboard\Plugin\Lifeboat\Core\Copy\Verifier;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\Header;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
+use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use PDO;
+use Pimple\Container;
+
+/**
+ * Container key `lifeboatRestore`: restore an archive into the current database, same engine (spec: Flows →
+ * Restore, steps 1–8; Decisions 6, 14, 17; ruling R25).
+ *
+ * An archive is a lifeboat_archives id, or the bare file name of an archive dropped into DATA_DIR/lifeboat/import/
+ * (the archive-name pattern, a regular file directly in that directory, never a symlink or a path).
+ *
+ * restore() holds run.lock from start to end, so no backup sweeps its tmp/ files and the unlock code cannot open
+ * the lease while it runs. In order:
+ *  1. pre-flight: free disk for twice the archive, decrypt into tmp/ (0600), open with the EntryPolicy, check
+ *     that the manifest's archive_id is the header's, run Preflight, check every attachment destination. Refuses
+ *     unless the unowned tables equal $ackSkippedTables (as a set) and nothing else blocks. Nothing is written
+ *     before this succeeds: a wrong key is decrypt_failed, no key at all key_missing (a restore never creates an
+ *     instance key), with no safety backup and no lease (Review Focus 3).
+ *  2. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists);
+ *  3. the maintenance lease; this process marks itself the owner (the gate never 503s it) and hands the one-time
+ *     unlock code to $onLeaseCode (shown to the admin; never stored or logged);
+ *  4. attachments staged under tmp/files-<id>/ and checked against the manifest;
+ *  5. RowCopier::replace in one transaction with the Verifier inside it (a verify failure rolls back, so there
+ *     is no verified-then-failed commit); application_url is put back to the target's value after verifying;
+ *  6. staged files renamed into FILES_DIR. If that fails after the commit, the swapped files are put back
+ *     (AttachmentSwap::rollback) and the safety archive's database is restored through RowCopier too;
+ *  7. SessionPurge;
+ *  8. lease released, `restore ok` logged (ids and codes only), the report returned.
+ *
+ * Lifeboat's own tables (archives, log, settings, lease) are never touched; schema_version and
+ * plugin_schema_versions never either. Lease, log and settings writes happen outside the copy transaction.
+ *
+ * On a failure the lease is released when the live database is known to be as it was (nothing copied, a clean
+ * rollback, or the safety backup restored); otherwise it stays held for an explicit unlock. Every failure is
+ * logged `restore fail {code, phase, …}`. A fatal (the host's time limit) leaves the lease set; a shutdown
+ * function empties tmp/ (the plaintext and the staging).
+ */
+class RestoreService extends Base
+{
+    /** @var array<string, TempFiles> runs in flight: their tmp/ is emptied by the shutdown function */
+    private static array $inFlight = [];
+    private static bool $shutdownRegistered = false;
+
+    /** @var ?\Closure(): bool */
+    private readonly ?\Closure $exposed;
+    /** @var ?\Closure(string): (int|float|false) */
+    private readonly ?\Closure $freeBytes;
+
+    /**
+     * @param ?callable(): bool $exposed the exposure probe for the files_in_webroot warning (ruling R4, Task 13)
+     * @param ?\Closure(string): (int|float|false) $freeBytes free bytes under a directory; disk_free_space()
+     */
+    public function __construct(Container $container, ?callable $exposed = null, ?\Closure $freeBytes = null)
+    {
+        parent::__construct($container);
+        $this->exposed = $exposed === null ? null : \Closure::fromCallable($exposed);
+        $this->freeBytes = $freeBytes;
+    }
+
+    /** Pre-flight only: decrypts and checks the archive, writes nothing outside tmp/ (emptied again), takes no lease. */
+    public function preflight(int|string $archiveRef, ?Key $key): PreflightReport
+    {
+        $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
+        $tmp = null;
+        $open = null;
+        try {
+            $tmp = $this->tempFiles();
+            $tmp->sweep();
+            $open = $this->open($archiveRef, $key, $tmp);
+
+            return $open['report'];
+        } finally {
+            if ($open !== null) {
+                $open['reader']->close();
+            }
+            $tmp?->sweep();
+            RunLock::release($lock);
+        }
+    }
+
+    /** The key for a passphrase archive: PBKDF2 over the salt and iterations in that archive's header. */
+    public function passphraseKey(int|string $archiveRef, #[\SensitiveParameter] string $passphrase): Key
+    {
+        $fh = @fopen($this->resolve($archiveRef), 'rb');
+        if ($fh === false) {
+            throw new LifeboatException('archive_invalid', ['archive' => self::label($archiveRef)]);
+        }
+        try {
+            $header = Header::parse(PrivateFile::readFull($fh, Header::SIZE));
+        } finally {
+            fclose($fh);
+        }
+
+        return Key::passphrase($passphrase, $header);
+    }
+
+    /**
+     * @param list<string> $ackSkippedTables the unowned tables the admin agreed to skip; must equal the pre-flight's
+     * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
+     */
+    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null): RestoreReport
+    {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        $phase = 'preflight';
+        $lock = null;
+        $tmp = null;
+        $open = null;
+        $run = null;
+        $safety = null;
+        $leased = false;
+        $committing = false;
+        $undo = [];
+        try {
+            $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
+            $tmp = $this->tempFiles();
+            $tmp->sweep();
+            $run = self::track($tmp);
+            $open = $this->open($archiveRef, $key, $tmp);
+            /** @var Manifest $m */
+            $m = $open['manifest'];
+            /** @var PreflightReport $preflight */
+            $preflight = $open['report'];
+            $blocking = $preflight->firstBlocking($ackSkippedTables);
+            if ($blocking !== null) {
+                throw new LifeboatException($blocking['id'], $blocking['detail']);
+            }
+
+            $phase = 'safety';
+            $filesDir = $this->env()->filesDir();
+            $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock);
+
+            $phase = 'lease';
+            $code = $this->lease()->acquire('restore', $userId);
+            $leased = true;
+            Lease::own();
+            if ($onLeaseCode !== null) {
+                $onLeaseCode($code);
+            }
+            unset($code);
+
+            $phase = 'stage';
+            $swap = new AttachmentSwap($open['reader'], $tmp->dir().'/files-'.substr($m->archiveId, 0, 16), $filesDir);
+            $swap->stage(array_column($m->files, 'path'));
+
+            $phase = 'copy';
+            $pdo = $this->env()->pdo();
+            $plan = CopyPlan::forTarget(new Introspector($pdo), $m, $ackSkippedTables);
+            $warnings = $this->copy($pdo, $plan, $m, $open['reader'], $committing);
+
+            $phase = 'files';
+            try {
+                $restored = $swap->swap();
+            } catch (\Throwable $e) {
+                $undo = ['files' => $swap->rollback()];
+                $undo['database'] = $this->restoreSafety($safety, $tmp) ? 'restored' : 'not_restored';
+                throw $e instanceof LifeboatException ? $e : new LifeboatException('archive_invalid', ['reason' => 'io'], $e);
+            }
+
+            $phase = 'sessions';
+            (new SessionPurge($pdo))->run();
+
+            try {
+                $this->lease()->release();
+                $leased = false;
+            } catch (\Throwable) {
+                $warnings[] = 'lease_not_released';
+            }
+            $report = new RestoreReport(self::label($archiveRef), $safety, $plan->tables, array_values($ackSkippedTables), $restored, $warnings, $preflight);
+            $this->safeLog('ok', [
+                'archive' => self::label($archiveRef),
+                'archive_id' => $m->archiveId,
+                'safety' => $safety,
+                'tables' => count($plan->tables),
+                'skipped_tables' => $report->skippedTables,
+                'files' => $restored,
+                'warnings' => $warnings,
+            ], $userId);
+
+            return $report;
+        } catch (\Throwable $e) {
+            $detail = ['code' => self::errorCode($e), 'phase' => $phase];
+            if ($safety !== null) {
+                $detail['safety'] = $safety;
+            }
+            if ($leased) {
+                $detail['lease'] = $this->settleLease($phase, $committing, $undo) ? 'released' : 'held';
+            }
+            $this->safeLog('fail', $detail + $undo, $userId);
+            throw $e;
+        } finally {
+            Lease::disown();
+            if ($open !== null) {
+                try {
+                    $open['reader']->close();
+                } catch (\Throwable) {
+                }
+            }
+            $tmp?->sweep();
+            if ($run !== null) {
+                unset(self::$inFlight[$run]);
+            }
+            if ($lock !== null) {
+                RunLock::release($lock);
+            }
+        }
+    }
+
+    /**
+     * After a failure while the lease is held: releases it when the live database is known to be as it was, and
+     * answers whether it did. A commit that may have happened, an incomplete undo, or a session purge that
+     * failed (pre-restore sessions could still be valid) keep it held for an explicit unlock.
+     */
+    private function settleLease(string $phase, bool $committing, array $undo): bool
+    {
+        $clean = match ($phase) {
+            'lease', 'stage' => true,
+            'copy' => !$committing,
+            'files' => ($undo['database'] ?? null) === 'restored' && ($undo['files']['failed'] ?? 1) === 0,
+            default => false,
+        };
+        if (!$clean) {
+            return false;
+        }
+        try {
+            $this->lease()->release();
+
+            return true;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * RowCopier + Verifier in one transaction, then application_url put back to the target's value (still inside
+     * the transaction, after verifying). $committing turns true once verify passed: from then on a failure may
+     * come from the COMMIT itself, so the outcome is no longer known to be a rollback.
+     *
+     * @return list<string> warnings
+     */
+    private function copy(PDO $pdo, CopyPlan $plan, Manifest $m, ArchiveReader $reader, bool &$committing): array
+    {
+        $rowsFor = fn (string $t) => $reader->rows($t);
+        $url = in_array('settings', $plan->tables, true) ? $this->applicationUrl($pdo) : null;
+
+        return (new RowCopier($pdo))->replace($plan, $rowsFor, function () use ($pdo, $plan, $m, $rowsFor, $url, &$committing): void {
+            (new Verifier())->verify($pdo, $plan, $m, $rowsFor);
+            if ($url !== null) {
+                $this->keepApplicationUrl($pdo, $url);
+            }
+            $committing = true;
+        });
+    }
+
+    /**
+     * Restores the safety archive's database (after the attachment swap failed past the commit), through the same
+     * RowCopier and Verifier. Answers false (and keeps going) when that fails too.
+     */
+    private function restoreSafety(int $safety, TempFiles $tmp): bool
+    {
+        $reader = null;
+        $plain = null;
+        try {
+            $store = new KeyStore($this->paths()->root(), $this->env()->envKey());
+            $plain = $tmp->create('.zip');
+            ArchiveCipher::decrypt($this->archives()->pathOf($safety), $plain, fn () => Key::instance($store->instanceKey()));
+            $reader = ArchiveReader::open($plain, new EntryPolicy(freeBytes: $this->freeBytes));
+            $pdo = $this->env()->pdo();
+            $committing = false;
+            $this->copy($pdo, CopyPlan::forTarget(new Introspector($pdo), $reader->manifest(), []), $reader->manifest(), $reader, $committing);
+
+            return true;
+        } catch (\Throwable) {
+            return false;
+        } finally {
+            $reader?->close();
+            if ($plain !== null) {
+                $tmp->release($plain);
+            }
+        }
+    }
+
+    /**
+     * Decrypts and opens the archive in tmp/ and runs the pre-flight. The caller closes the reader and empties
+     * tmp/; on a throw the reader is already closed.
+     *
+     * @return array{reader: ArchiveReader, manifest: Manifest, report: PreflightReport}
+     */
+    private function open(int|string $archiveRef, ?Key $key, TempFiles $tmp): array
+    {
+        $path = $this->resolve($archiveRef);
+        clearstatcache(true, $path);
+        $disk = Preflight::diskSpace((int) filesize($path), $tmp->dir(), $this->freeBytes);
+        $plain = $tmp->create('.zip');
+        $header = null;
+        ArchiveCipher::decrypt($path, $plain, function (Header $h) use ($key, &$header): Key {
+            $header = $h;
+
+            return $key ?? $this->instanceKey($h);
+        });
+        $reader = ArchiveReader::open($plain, new EntryPolicy(freeBytes: $this->freeBytes));
+        try {
+            $m = $reader->manifest();
+            if (!$header instanceof Header || !hash_equals(bin2hex($header->archiveId), $m->archiveId)) {
+                throw new LifeboatException('archive_invalid', ['rule' => 'archive_id']);
+            }
+            $env = $this->env();
+            $preflight = new Preflight(fn (string $t) => $reader->rows($t), $this->exposed, $disk);
+            $report = $preflight->run($m, new Introspector($env->pdo()), $env, $m->sourceEngine !== $env->driver());
+            (new AttachmentSwap($reader, $tmp->dir().'/unused', $env->filesDir()))->check(array_column($m->files, 'path'));
+        } catch (\Throwable $e) {
+            $reader->close();
+            throw $e;
+        }
+
+        return ['reader' => $reader, 'manifest' => $m, 'report' => $report];
+    }
+
+    /** The instance key for an archive with no key given: key_missing for a passphrase archive or a fresh install. */
+    private function instanceKey(Header $h): Key
+    {
+        if ($h->kind !== Header::KIND_INSTANCE) {
+            throw new LifeboatException('key_missing');
+        }
+        $store = new KeyStore($this->paths()->root(), $this->env()->envKey());
+        if (!$store->exists()) {
+            // Never instanceKey() here: on a fresh install it would create a new key, which opens nothing.
+            throw new LifeboatException('key_missing');
+        }
+
+        return Key::instance($store->instanceKey());
+    }
+
+    /**
+     * An archive id goes through ArchiveModel::pathOf. A string is the bare name of a file in import/: it must
+     * match the archive-name pattern and be a regular file directly in realpath(import/), not a symlink.
+     */
+    private function resolve(int|string $archiveRef): string
+    {
+        if (is_int($archiveRef)) {
+            return $this->archives()->pathOf($archiveRef);
+        }
+        $dir = realpath($this->paths()->import());
+        if ($dir === false || !preg_match(ArchiveModel::NAME_REGEX, $archiveRef)) {
+            throw new LifeboatException('archive_invalid', ['archive' => 'import']);
+        }
+        $path = $dir.'/'.$archiveRef;
+        clearstatcache(true, $path);
+        $real = realpath($path);
+        if (is_link($path) || $real !== $path || dirname($real) !== $dir || !is_file($real)) {
+            throw new LifeboatException('archive_invalid', ['archive' => 'import']);
+        }
+
+        return $real;
+    }
+
+    private function applicationUrl(PDO $pdo): ?string
+    {
+        $q = fn (string $id) => Connection::quoteIdentifier(Connection::driver($pdo), $id);
+        $stmt = $pdo->prepare('SELECT '.$q('value').' FROM '.$q('settings').' WHERE '.$q('option').' = ?');
+        $stmt->execute(['application_url']);
+        $value = $stmt->fetchColumn();
+
+        return $value === false ? null : (string) $value;
+    }
+
+    private function keepApplicationUrl(PDO $pdo, string $url): void
+    {
+        $q = fn (string $id) => Connection::quoteIdentifier(Connection::driver($pdo), $id);
+        $count = $pdo->prepare('SELECT COUNT(*) FROM '.$q('settings').' WHERE '.$q('option').' = ?');
+        $count->execute(['application_url']);
+        if ((int) $count->fetchColumn() > 0) {
+            $pdo->prepare('UPDATE '.$q('settings').' SET '.$q('value').' = ? WHERE '.$q('option').' = ?')->execute([$url, 'application_url']);
+        } else {
+            $pdo->prepare('INSERT INTO '.$q('settings').' ('.$q('option').', '.$q('value').') VALUES (?, ?)')->execute(['application_url', $url]);
+        }
+    }
+
+    /** TempFiles on DATA_DIR/lifeboat/tmp, which must resolve inside the Lifeboat root. */
+    private function tempFiles(): TempFiles
+    {
+        $tmp = new TempFiles($this->paths()->tmp());
+        $root = realpath($this->paths()->root());
+        if ($root === false || !str_starts_with($tmp->dir(), $root.'/')) {
+            throw new \LogicException('The temp directory is outside the Lifeboat directory');
+        }
+
+        return $tmp;
+    }
+
+    /** Registers this run's tmp/ for the shutdown function (a fatal skips every finally). */
+    private static function track(TempFiles $tmp): string
+    {
+        $run = bin2hex(random_bytes(8));
+        self::$inFlight[$run] = $tmp;
+        if (!self::$shutdownRegistered) {
+            register_shutdown_function([self::class, 'onShutdown']);
+            self::$shutdownRegistered = true;
+        }
+
+        return $run;
+    }
+
+    /** Empties tmp/ of every restore still in flight (this process still holds their run lock). */
+    public static function onShutdown(): void
+    {
+        foreach (self::$inFlight as $run => $tmp) {
+            unset(self::$inFlight[$run]);
+            try {
+                $tmp->sweep();
+            } catch (\Throwable) {
+            }
+        }
+    }
+
+    private static function label(int|string $archiveRef): int|string
+    {
+        return is_int($archiveRef) ? $archiveRef : 'import';
+    }
+
+    private function safeLog(string $outcome, array $detail, ?int $userId): void
+    {
+        try {
+            $this->log()->add('restore', $outcome, $detail, $userId);
+        } catch (\Throwable) {
+            try {
+                $this->logger->error('Lifeboat: cannot write the log row for restore '.$outcome);
+            } catch (\Throwable) {
+            }
+        }
+    }
+
+    private static function errorCode(\Throwable $e): string
+    {
+        return match (true) {
+            $e instanceof LifeboatException => $e->code(),
+            $e instanceof \PDOException => 'database',
+            default => 'error',
+        };
+    }
+
+    private function paths(): Paths
+    {
+        return $this->container['lifeboatPaths'];
+    }
+
+    private function env(): Environment
+    {
+        return $this->container['lifeboatEnv'];
+    }
+
+    private function archives(): ArchiveModel
+    {
+        return $this->container['lifeboatArchives'];
+    }
+
+    private function backup(): BackupService
+    {
+        return $this->container['lifeboatBackup'];
+    }
+
+    private function lease(): Lease
+    {
+        return $this->container['lifeboatLease'];
+    }
+
+    private function log(): LogModel
+    {
+        return $this->container['lifeboatLog'];
+    }
+}

@@ -19,7 +19,7 @@ class EnvironmentTest extends LifeboatTestCase
             $fresh[$key] = $this->container[$key];
         }
         (new Plugin($fresh))->initialize();
-        foreach (['lifeboatPaths', 'lifeboatArchives', 'lifeboatLog', 'lifeboatSettings', 'lifeboatBackup', 'lifeboatEnv', 'lifeboatLease', 'lifeboatGate'] as $key) {
+        foreach (['lifeboatPaths', 'lifeboatArchives', 'lifeboatLog', 'lifeboatSettings', 'lifeboatBackup', 'lifeboatEnv', 'lifeboatLease', 'lifeboatGate', 'lifeboatRestore'] as $key) {
             $this->assertTrue(isset($fresh[$key]), $key);
         }
         $this->assertSame(DATA_DIR.'/lifeboat', $fresh['lifeboatPaths']->root());

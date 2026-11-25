@@ -25,7 +25,8 @@ use PDOStatement;
  * orphan its rows.
  *
  * Anything thrown (by $rowsFor mid-stream, the database or $beforeCommit) rolls the whole copy back and is
- * rethrown unchanged.
+ * rethrown unchanged. A failure to put MySQL's session settings back after a successful COMMIT is not a failure
+ * of the copy: replace() returns it as the warning `foreign_key_settings`.
  */
 final class RowCopier
 {
@@ -46,11 +47,15 @@ final class RowCopier
      *     at least the plan's columns for it
      * @param callable(): void $beforeCommit runs inside the transaction after the inserts: the Verifier, so a failed
      *     verify rolls back (there is no unverified commit)
+     * @return list<string> warnings after a successful commit: `foreign_key_settings` when MySQL's
+     *     FOREIGN_KEY_CHECKS / sql_mode could not be put back on this session (the copy itself committed and was
+     *     verified; the caller reports it rather than failing)
      * @throws LifeboatException table_unowned {table, side: target}: a guarded table
      *     (CopyPlan::$guarded) holds rows, checked inside the transaction before any delete
      */
-    public function replace(CopyPlan $plan, callable $rowsFor, callable $beforeCommit): void
+    public function replace(CopyPlan $plan, callable $rowsFor, callable $beforeCommit): array
     {
+        $warnings = [];
         $restore = static function (): void {
         };
         $sequencesSet = false;
@@ -98,12 +103,15 @@ final class RowCopier
         } finally {
             try {
                 $restore();
-            } catch (\PDOException $e) {
+            } catch (\PDOException) {
+                // After a failure the copy's own exception is the one to report; after a commit, a warning.
                 if (!$failed) {
-                    throw $e;
+                    $warnings[] = 'foreign_key_settings';
                 }
             }
         }
+
+        return $warnings;
     }
 
     /**

@@ -2,6 +2,7 @@
 namespace Kanboard\Plugin\Lifeboat\Controller;
 
 use Kanboard\Controller\BaseController;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
@@ -76,7 +77,18 @@ class LifeboatStatusController extends BaseController
         }
         $code = $this->request->getRawValue('code');
         $client = $this->request->getServerVariable('REMOTE_ADDR');
-        if (is_string($code) && $this->lease()->unlockWithCode($code, $this->session()['user_id'], is_string($client) ? $client : null)) {
+        try {
+            $unlocked = is_string($code) && $this->lease()->unlockWithCode($code, $this->session()['user_id'], is_string($client) ? $client : null);
+        } catch (LifeboatException $e) {
+            if ($e->code() !== 'lease_held') {
+                throw $e;
+            }
+            // A run still holds run.lock (ruling R25): the restore is copying; the lease stays.
+            $this->gate()->respond(t('A restore is still running. Try again when it has finished.'));
+
+            return;
+        }
+        if ($unlocked) {
             $this->gate()->respond(t('The maintenance lease is cleared.'), 200, true);
 
             return;

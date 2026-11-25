@@ -29,6 +29,8 @@ use Symfony\Component\Console\Input\ArgvInput;
  *   exits, so no session check, login redirect or role lookup (all database reads) runs first. What they need
  *   from the session (admin role, user id, CSRF check) is read from $_SESSION before the session is aborted.
  *   status needs an admin session, cancel an admin session plus POST and CSRF; unlock is anonymous (R23, R24).
+ * - The process running the restore that holds the lease (Lease::ownedHere()) passes: its own app.bootstrap
+ *   re-dispatch (a synchronous queue job) must not stop it mid-restore.
  * - CLI: any command that does not resolve to a `lifeboat:*` command exits 75 with `error: lease_held` on stderr
  *   (ruling R22). Lifeboat's own commands make their own check (Console\BaseCommand); lifeboat:unlock is exempt.
  */
@@ -73,7 +75,8 @@ class MaintenanceGate extends Base
 
     public function onBootstrap(): void
     {
-        if (!$this->lease()->held()) {
+        // The restoring process itself (ruling R25): a synchronous job it dispatches must not 503 the restore.
+        if (Lease::ownedHere() || !$this->lease()->held()) {
             return;
         }
         if ($this->sapi === 'cli') {

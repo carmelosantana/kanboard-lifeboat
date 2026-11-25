@@ -1,7 +1,9 @@
 <?php
 namespace Kanboard\Plugin\Lifeboat\Console;
 
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Output\ConsoleOutputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /** `./cli lifeboat:unlock`: clears a maintenance lease left by a failed run, for hosts with a shell. Logged. */
@@ -26,7 +28,18 @@ class UnlockCommand extends BaseCommand
 
             return 0;
         }
-        $result = $lease->forceUnlock(null);
+        try {
+            $result = $lease->forceUnlock(null);
+        } catch (LifeboatException $e) {
+            if ($e->code() !== 'lease_held') {
+                throw $e;
+            }
+            // A run still holds run.lock (ruling R25): unlocking now would open a half-copied database.
+            ($output instanceof ConsoleOutputInterface ? $output->getErrorOutput() : $output)->writeln(self::LEASE_HELD_MESSAGE);
+            $output->writeln('A Lifeboat run is still in progress; wait for it to finish.');
+
+            return self::EXIT_LEASE_HELD;
+        }
         foreach (['row' => 'lease row', 'file' => 'lease file'] as $part => $label) {
             $output->writeln($label.': '.($result[$part] ? 'cleared' : 'not cleared'));
         }

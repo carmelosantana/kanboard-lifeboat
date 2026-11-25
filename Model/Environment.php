@@ -31,6 +31,12 @@ class Environment extends Base
         return DATA_DIR;
     }
 
+    /** Kanboard's install directory (the web root's parent on a stock install). */
+    public function rootDir(): string
+    {
+        return ROOT_DIR;
+    }
+
     public function pdo(): PDO
     {
         return $this->db->getConnection();

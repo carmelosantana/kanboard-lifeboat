@@ -21,14 +21,42 @@ class LifeboatLogCollector extends \Kanboard\Core\Log\Base
     }
 }
 
-/** An Environment with a test files directory instead of FILES_DIR and a fixed plugin list. */
+/**
+ * An Environment with a test files directory instead of FILES_DIR, and optional stand-ins for the Kanboard
+ * version, the engine, the Kanboard root and the plugin list.
+ */
 class LifeboatTestEnvironment extends Environment
 {
     public ?string $files = null;
+    public ?string $version = null;
+    public ?string $driverName = null;
+    public ?string $root = null;
+    /** @var ?list<array{name: string, version: string, has_tables: bool}> */
+    public ?array $pluginList = null;
 
     public function filesDir(): string
     {
         return $this->files ?? parent::filesDir();
+    }
+
+    public function kanboardVersion(): string
+    {
+        return $this->version ?? parent::kanboardVersion();
+    }
+
+    public function driver(): string
+    {
+        return $this->driverName ?? parent::driver();
+    }
+
+    public function rootDir(): string
+    {
+        return $this->root ?? parent::rootDir();
+    }
+
+    public function plugins(): array
+    {
+        return $this->pluginList ?? parent::plugins();
     }
 
     public function envKey(): ?string

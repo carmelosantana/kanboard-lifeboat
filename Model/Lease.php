@@ -29,6 +29,11 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * checked at all, so a database that refuses writes mid-restore never grants uncounted guesses. Count-then-insert
  * is not atomic: concurrent requests from one client can each pass the count, a few attempts over the limit at
  * most (the code has 96 bits).
+ *
+ * Ruling R25: neither unlock path opens the lease while a live run holds run.lock (a restore still copying);
+ * both throw lease_held {reason: running} before counting or checking anything. The process that holds the lease
+ * for a restore marks itself with own(), so MaintenanceGate never answers 503 to that process's own app.bootstrap
+ * (a synchronous queue job); the flag is in-process only and never touches the lease records.
  */
 class Lease extends Base
 {
@@ -41,6 +46,26 @@ class Lease extends Base
     private const CODE_LENGTH = 20;
     /** A lease file larger than this is not ours; it still holds the lease, it is just not read. */
     private const MAX_FILE = 4096;
+
+    private static bool $owned = false;
+
+    /** Marks this process as the one holding the lease (RestoreService, right after acquire()). */
+    public static function own(): void
+    {
+        self::$owned = true;
+    }
+
+    /** Clears the in-process owner mark (RestoreService's finally, whatever became of the lease). */
+    public static function disown(): void
+    {
+        self::$owned = false;
+    }
+
+    /** True in the process that holds the lease for a running restore. */
+    public static function ownedHere(): bool
+    {
+        return self::$owned;
+    }
 
     /**
      * Takes the lease for $operation and answers the one-time unlock code (20 Crockford base32 characters from
@@ -155,6 +180,7 @@ class Lease extends Base
         if ($record === null) {
             return false;
         }
+        $this->refuseWhileRunning($record['operation']);
         $tag = ['client' => self::clientTag($client, $record['unlock_hash'])];
         $since = max(time() - self::THROTTLE_WINDOW, $record['started_at']);
         try {
@@ -205,6 +231,7 @@ class Lease extends Base
      */
     public function forceUnlock(?int $userId): array
     {
+        $this->refuseWhileRunning($this->record()['operation'] ?? 'unknown');
         try {
             $this->db->table(self::TABLE)->eq('id', 1)->remove();
             $row = $this->readRow() === [];
@@ -215,6 +242,14 @@ class Lease extends Base
         $this->safeLog($row && $result['file'] ? 'ok' : 'fail', ['via' => 'cli'] + $result, $userId);
 
         return $result;
+    }
+
+    /** @throws LifeboatException lease_held {operation, reason: running} while a live run holds run.lock */
+    private function refuseWhileRunning(string $operation): void
+    {
+        if (RunLock::heldByARun($this->paths()->runLock())) {
+            throw new LifeboatException('lease_held', ['operation' => $operation, 'reason' => 'running']);
+        }
     }
 
     private function path(): string
