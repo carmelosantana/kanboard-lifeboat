@@ -67,13 +67,6 @@ Exit codes: 0 done, 1 failed, 2 refused before anything changed, 75 a maintenanc
 is active. Errors go to stderr as `error: <code>`, followed by `table: <name>` when the error is about one table,
 or by a worded line when `data/lifeboat/` cannot be created or written.
 
-## The log
-
-Every backup, restore, download, delete, unlock and re-authentication is recorded in the `lifeboat_log` table
-(codes and ids only, never paths, keys or codes). Version 0.1.0 has no log viewer: read the table with your
-database client. When a page shows "error code: …", that is the code its row has. Restores, unlocks, downloads,
-deletes, key display and re-authentication also reach Kanboard's own log as one line each.
-
 ### Passphrases and keys on stdin
 
 Secrets are never accepted as arguments, where `ps` and shell history would see them. `--passphrase-stdin` and
@@ -88,6 +81,13 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
 # an archive made by another Kanboard, with that Kanboard's instance key (64 hex)
 ./cli lifeboat:restore lifeboat-20261125T120000Z-00112233445566ff.zip.lbx --key-stdin --yes < keyfile
 ```
+
+## The log
+
+Every backup, restore, download, delete, unlock and re-authentication is recorded in the `lifeboat_log` table
+(codes and ids only, never paths, keys or codes). Version 0.1.0 has no log viewer: read the table with your
+database client. When a page shows "error code: …", that is the code its row has. Restores, unlocks, downloads,
+deletes, key display and re-authentication also reach Kanboard's own log as one line each.
 
 ## Keys
 
@@ -186,6 +186,7 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 - **Restoring an old manual archive.** The archive being restored is never deleted by the safety backup's
   retention, but it still counts towards the 5 manual archives kept. Restoring an old one can therefore retire the
   oldest of the newer manual archives.
+
 ## Layout
 
 - `Core/` is plain PHP that depends on PDO and PHP extensions only, never on Kanboard, so a standalone tool
