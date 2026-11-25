@@ -25,16 +25,18 @@ are created with mode 0700 and files with mode 0600.
 
 ## Using it
 
-Every Lifeboat page needs an application administrator. The **Backups**, **Restore** and **Key** tabs live
-under Settings → Lifeboat.
+Every Lifeboat page needs an application administrator, except the unlock form on the maintenance page (see
+[The maintenance lease](#the-maintenance-lease-and-the-unlock-code)), which takes the one-time code instead. The
+**Backups**, **Restore** and **Key** tabs live under Settings → Lifeboat.
 
 - **Backups:** create a backup (with or without attachments, with an optional passphrase), download or delete
-  an archive. Archives are named `lifeboat-<UTC timestamp>-<16 hex>.zip.lbx`. The last 5 manual backups are kept
-  by default, and the last 3 safety backups.
+  an archive. Archives are named `lifeboat-<UTC timestamp>-<16 hex>.zip.lbx`. The last 5 manual backups and the
+  last 3 safety backups are kept. In 0.1.0 these numbers are fixed; there is no setting for them.
 - **Restore:** pick an archive, upload one, or use a file placed in `data/lifeboat/import/`. A pre-flight
   checklist runs first (free disk, same Kanboard version, plugins with tables at the same versions, a table
-  owner for every table, an admin with a local password). Before it copies anything, a restore takes a safety
-  backup, then a maintenance lease that shuts every other request out until it ends.
+  owner for every table, an admin with a local password). It also lists archive columns this Kanboard lacks:
+  their values are not restored. Before it copies anything, a restore takes a safety backup, then a maintenance
+  lease that shuts every other request out until it ends.
 - **Key:** shows the instance key after re-authentication.
 
 A restore, and showing the key, ask for your password again (or a 2FA code when you sign in without a local
@@ -62,7 +64,15 @@ sudo -u www-data ./cli lifeboat:backup
 | `./cli lifeboat:unlock` | Clears a maintenance lease left by a failed restore. |
 
 Exit codes: 0 done, 1 failed, 2 refused before anything changed, 75 a maintenance lease or another Lifeboat run
-is active. Errors go to stderr as `error: <code>`, followed by `table: <name>` when the error is about one table.
+is active. Errors go to stderr as `error: <code>`, followed by `table: <name>` when the error is about one table,
+or by a worded line when `data/lifeboat/` cannot be created or written.
+
+## The log
+
+Every backup, restore, download, delete, unlock and re-authentication is recorded in the `lifeboat_log` table
+(codes and ids only, never paths, keys or codes). Version 0.1.0 has no log viewer: read the table with your
+database client. When a page shows "error code: …", that is the code its row has. Restores, unlocks, downloads,
+deletes, key display and re-authentication also reach Kanboard's own log as one line each.
 
 ### Passphrases and keys on stdin
 
@@ -86,7 +96,8 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
   Kanboard, or on this one after `data/` is lost. Open **Settings → Lifeboat → Key** once and store the key
   somewhere else, such as a password manager.
 - **`LIFEBOAT_KEY`.** When this environment variable is set (64 hex or 44 base64 characters, 32 bytes), it is
-  used instead of the key file. An empty value counts as unset. A malformed value is refused with `key_missing`.
+  used instead of the key file. An empty value counts as unset. The value must have no spaces or line breaks,
+  not even a trailing newline. A malformed value is refused with `key_missing`.
   It is never silently ignored. With PHP-FPM, make sure the pool passes the variable on (`clear_env`, or an
   `env[LIFEBOAT_KEY]` line).
 - **Passphrase.** A backup made with a passphrase opens with that passphrase anywhere. Lifeboat does not store
@@ -100,6 +111,9 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
   That needs `fastcgi_finish_request` (PHP-FPM) or `litespeed_finish_request` (LiteSpeed). On other setups
   (mod_php, the CLI server) the code cannot be delivered before the copy starts, so the Restore tab says so and
   you restore with `./cli lifeboat:restore`.
+- When it finishes, every session has ended, yours included, so the web restore shows no final report and no
+  reminder about tokens. Log in with the archive's credentials, then regenerate the API and webhook tokens in
+  Settings: the archive's are active now. `./cli lifeboat:restore` prints the report and that reminder.
 - To turn the web restore off entirely, add `define('LIFEBOAT_WEB_RESTORE', false);` to `config.php`. The Restore
   tab then points to the command line. Backups and downloads still work.
 
@@ -151,12 +165,27 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
   after the progress lines.
 - **Exposure check.** The Backups tab checks that the web server does not serve `data/lifeboat/` and shows one of
   three states:
-  - **served:** a red warning, and the restore pre-flight fails;
-  - **not served;**
+  - **served:** the newest archive came back (HTTP 200 starting with the archive's `LBX1` header). A red warning,
+    and a warning in the restore pre-flight; it does not stop a restore;
+  - **not served:** any other answer, including a page that answers every URL with a login page;
   - **could not check:** no application URL, no answer, or no curl extension.
 
   The result is kept for an hour and checked again after each backup or with **Check now**.
-
+- **A hung PHP-FPM worker.** A web backup or restore holds `data/lifeboat/run.lock` while it runs. If its worker
+  hangs instead of dying, the lock stays held, and both the unlock code and `./cli lifeboat:unlock` refuse
+  (exit 75) because a run still looks active. Restart PHP-FPM (or the container) to free the lock, then unlock.
+- **The unlock code in container logs.** `./cli lifeboat:restore` writes the code to stderr. `docker logs`,
+  journald or a log collector may keep it. It works once only, but treat such logs accordingly.
+- **Queue workers.** A Kanboard queue worker that runs a job during a maintenance lease exits 75 like other
+  `./cli` commands, and the job it had reserved may be lost. Restart the worker after the lease ends.
+- **Killed runs.** If a backup or restore is killed outright (SIGKILL, the out-of-memory killer), its shutdown
+  handler does not run, and a 0600 plaintext copy of the archive stays in `data/lifeboat/tmp/` until the next
+  Lifeboat run empties it.
+- **MySQL/MariaDB snapshots.** A consistent backup needs InnoDB tables (Kanboard's default). A MyISAM table is not
+  covered by the snapshot and may change while it is read.
+- **Restoring an old manual archive.** The archive being restored is never deleted by the safety backup's
+  retention, but it still counts towards the 5 manual archives kept. Restoring an old one can therefore retire the
+  oldest of the newer manual archives.
 ## Layout
 
 - `Core/` is plain PHP that depends on PDO and PHP extensions only, never on Kanboard, so a standalone tool
