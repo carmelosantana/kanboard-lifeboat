@@ -331,6 +331,22 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertSame('import', $this->lastDetail()['archive']);
     }
 
+    /** Ruling R36: data/lifeboat/ cannot be created: the code, then one worded line naming the directory. */
+    public function testUnwritableLifeboatDirectoryIsWorded(): void
+    {
+        $id = $this->backup();
+        self::rmTree($this->root);
+        file_put_contents($this->root, 'a file where data/lifeboat/ should be');
+
+        foreach ([['lifeboat:backup', [], 1], ['lifeboat:restore', ['archive' => (string) $id, '--yes' => true], 2]] as [$name, $args, $exit]) {
+            $t = $this->cli($name, $args);
+            $this->assertSame($exit, $t->getStatusCode(), $name);
+            $this->assertStringStartsWith("error: archive_invalid\n", $t->getErrorOutput(), $name);
+            $this->assertStringContainsString('data/lifeboat/', $t->getErrorOutput(), $name);
+            $this->assertStringNotContainsString($this->base, $t->getErrorOutput(), $name);
+        }
+    }
+
     public function testUnencryptedRefusedWithoutFlag(): void
     {
         $name = $this->plainImport($this->backup());

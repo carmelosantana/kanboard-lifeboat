@@ -8,6 +8,10 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * PDOException can carry row values) or its context, only this text. Plain text (Kanboard's e(), not t(), which
  * HTML-escapes): templates and flash messages escape it, and lifeboat.js shows the progress copy as textContent. Re-auth gets one message for every reason,
  * plus at most a "try again in 15 minutes" hint when throttled (Task 12 carry, ruling R27).
+ *
+ * Ruling R36: 0.1.0 has no log viewer, so a failure without its own wording shows the code its lifeboat_log row
+ * carries (`database`, `error` or a code), and a setup I/O failure (archive_invalid {reason: io}) names
+ * data/lifeboat/.
  */
 final class ErrorText
 {
@@ -15,8 +19,8 @@ final class ErrorText
     {
         if (!$e instanceof LifeboatException) {
             return $e instanceof \PDOException
-                ? e('The database refused the operation. Nothing about the error is shown here; the Lifeboat log has its code.')
-                : e('The operation failed. The Lifeboat log has its code.');
+                ? e('The database refused the operation (error code: database). Nothing else about the error is shown here.')
+                : self::fallback('error');
         }
 
         return self::code($e->code(), $e->context());
@@ -25,7 +29,11 @@ final class ErrorText
     public static function code(string $code, array $context = []): string
     {
         return match ($code) {
-            'archive_invalid' => e('The archive is damaged, incomplete or not a Lifeboat archive.'),
+            'archive_invalid' => match (true) {
+                in_array($context['where'] ?? null, ['lifeboat', 'tmp'], true) => e('Lifeboat cannot create or write its directory, data/lifeboat/. Check that it exists and that the web server\'s user owns it and can write to it.'),
+                ($context['reason'] ?? null) === 'io' => e('A file could not be read or written. Check the free disk space, and that the web server\'s user can write to data/lifeboat/ and to the attachments directory.'),
+                default => e('The archive is damaged, incomplete or not a Lifeboat archive.'),
+            },
             'decrypt_failed' => e('The archive could not be decrypted with that key or passphrase.'),
             'key_missing' => e('This archive needs its key: enter the passphrase it was made with, or the instance key of the Kanboard that made it.'),
             'version_mismatch' => e('The archive was made by another Kanboard version or database engine, so it cannot be restored here.'),
@@ -52,8 +60,13 @@ final class ErrorText
             'destination_refused' => e('That destination address is not allowed.'),
             'protocol_unavailable' => e('This server\'s curl cannot use that protocol.'),
             'unencrypted_untrusted' => e('That file is not an encrypted Lifeboat archive (.lbx). An unencrypted archive can only be restored from the command line.'),
-            default => e('The operation failed. The Lifeboat log has its code.'),
+            default => self::fallback($code),
         };
+    }
+
+    private static function fallback(string $code): string
+    {
+        return e('The operation failed (error code: %s).', preg_match('/^[a-z_]{1,40}$/D', $code) ? $code : 'error');
     }
 
     /** The CLI-only hint for a user with no password or 2FA to re-authenticate with (spec Decision 15). */

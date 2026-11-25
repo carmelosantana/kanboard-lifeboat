@@ -3,11 +3,13 @@ namespace Kanboard\Plugin\Lifeboat\Core\Archive;
 
 use InvalidArgumentException;
 use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 
 /**
  * lifeboat/tmp/ under the data directory (the glue passes the path): the plaintext zip, table temp files and staging live here
  * for one run only. Callers release() what they create in a `finally`; sweep() at the start of every run
- * removes whatever a crash left behind.
+ * removes whatever a crash left behind. A tmp/ that cannot be made or written is archive_invalid
+ * {reason: io, where: tmp}, so callers word it as a setup problem.
  */
 final class TempFiles
 {
@@ -15,10 +17,14 @@ final class TempFiles
 
     public function __construct(string $tmpDir)
     {
-        PrivateFile::directory($tmpDir);
+        try {
+            PrivateFile::directory($tmpDir);
+        } catch (\RuntimeException $e) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'tmp'], $e);
+        }
         $real = realpath($tmpDir);
         if ($real === false) {
-            throw new \RuntimeException('Temp directory unavailable');
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'tmp']);
         }
         $this->dir = $real;
     }
@@ -35,7 +41,11 @@ final class TempFiles
             throw new InvalidArgumentException('Suffix is a short plain extension');
         }
         $path = $this->dir.'/lifeboat-'.bin2hex(random_bytes(12)).$suffix;
-        fclose(PrivateFile::create($path));
+        try {
+            fclose(PrivateFile::create($path));
+        } catch (\RuntimeException $e) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'tmp'], $e);
+        }
 
         return $path;
     }

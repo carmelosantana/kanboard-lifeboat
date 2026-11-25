@@ -34,4 +34,4 @@ $labels = [
     <?php endforeach ?>
 </ol>
 <p class="lifeboat-progress-message" hidden></p>
-<p class="lifeboat-session-ended" hidden><?= $this->text->e(t('Your session has ended: a restore ends every session. Log in with the archive\'s credentials; the restore\'s outcome is in the Lifeboat log.')) ?></p>
+<p class="lifeboat-session-ended" hidden><?= $this->text->e(t('Your session has ended: a restore ends every session. Log in with the archive\'s credentials; the restore\'s outcome is recorded in the lifeboat_log table.')) ?></p>

@@ -20,12 +20,13 @@ final class RunLock
      *
      * @param ?callable(int): void $sleep waits that many microseconds; usleep() unless a test says otherwise
      * @return resource the held lock
-     * @throws LifeboatException lease_held {operation} when another run still holds it after the retries
+     * @throws LifeboatException lease_held {operation} when another run still holds it after the retries;
+     *     archive_invalid {reason: io, where: lifeboat} when the lock file cannot be opened or is a symlink
      */
     public static function acquire(string $path, string $operation, ?callable $sleep = null)
     {
         if (is_link($path)) {
-            throw new \RuntimeException('The run lock is a symlink');
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'lifeboat']);
         }
         $old = umask(0077);
         try {
@@ -34,7 +35,8 @@ final class RunLock
             umask($old);
         }
         if ($fh === false) {
-            throw new \RuntimeException('Cannot open the run lock');
+            // Ruling R36: data/lifeboat/ is not writable; worded as a setup problem, not an internal error.
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'lifeboat']);
         }
         @chmod($path, 0600);
         for ($try = 0; !flock($fh, LOCK_EX | LOCK_NB); $try++) {

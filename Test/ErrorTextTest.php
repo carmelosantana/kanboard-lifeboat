@@ -41,6 +41,29 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringContainsString('archives', ErrorText::code('disk_space', ['where' => 'out']));
     }
 
+    /** Ruling R36: data/lifeboat/ (or its tmp/) cannot be created or written: worded, naming the directory. */
+    public function testSetupIoNamesTheLifeboatDirectory(): void
+    {
+        foreach (['lifeboat', 'tmp'] as $where) {
+            $text = ErrorText::of(new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => $where]));
+            $this->assertStringContainsString('data/lifeboat/', $text, $where);
+            $this->assertStringNotContainsString('damaged', $text, $where);
+        }
+        $this->assertStringContainsString('data/lifeboat/', ErrorText::code('archive_invalid', ['reason' => 'io']));
+        $this->assertStringContainsString('damaged', ErrorText::code('archive_invalid'));
+    }
+
+    /** Ruling R36: 0.1.0 has no log viewer, so the fallback wording carries the code the log row has. */
+    public function testFallbackShowsTheLoggedCode(): void
+    {
+        $this->assertStringContainsString('(error code: database)', ErrorText::of(new \PDOException('x')));
+        $this->assertStringContainsString('(error code: error)', ErrorText::of(new \RuntimeException('x')));
+        $this->assertStringContainsString('(error code: no_such_code)', ErrorText::code('no_such_code'));
+        foreach ([ErrorText::of(new \PDOException('x')), ErrorText::of(new \RuntimeException('x')), ErrorText::code('no_such_code')] as $text) {
+            $this->assertStringNotContainsString('Lifeboat log', $text);
+        }
+    }
+
     public function testOtherExceptionsShowNoMessage(): void
     {
         $pdo = new \PDOException("SQLSTATE[23000]: duplicate 'alice@example.com'");

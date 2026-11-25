@@ -38,6 +38,29 @@ class TempFilesTest extends TestCase
         rmdir($dir);
     }
 
+    /** Ruling R36: a tmp/ that cannot be made or written is a worded setup error, not a bare RuntimeException. */
+    public function testUnusableTmpIsASetupError(): void
+    {
+        file_put_contents($this->tmp, 'a file where tmp/ should be');
+        try {
+            new TempFiles($this->tmp);
+            $this->fail('expected archive_invalid');
+        } catch (\Kanboard\Plugin\Lifeboat\Core\LifeboatException $e) {
+            $this->assertSame(['archive_invalid', ['reason' => 'io', 'where' => 'tmp']], [$e->code(), $e->context()]);
+        }
+        unlink($this->tmp);
+        $tmp = new TempFiles($this->tmp);
+        chmod($this->tmp, 0500);
+        try {
+            $tmp->create('.zip');
+            $this->fail('expected archive_invalid');
+        } catch (\Kanboard\Plugin\Lifeboat\Core\LifeboatException $e) {
+            $this->assertSame(['archive_invalid', ['reason' => 'io', 'where' => 'tmp']], [$e->code(), $e->context()]);
+        } finally {
+            chmod($this->tmp, 0700);
+        }
+    }
+
     public function testCreateIsPrivateAndUnique(): void
     {
         $t = new TempFiles($this->tmp);

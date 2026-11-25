@@ -2,11 +2,13 @@
 namespace Kanboard\Plugin\Lifeboat\Model;
 
 use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 
 /**
  * Container key `lifeboatPaths`: the layout under DATA_DIR/lifeboat/ (the glue passes that root). Each directory
  * is created 0700 on first use; root() and leaseFile() create nothing, the other file paths only their parent. No path here is ever
- * built from request input.
+ * built from request input. A directory that cannot be created is archive_invalid {reason: io, where: lifeboat}
+ * (ruling R36): worded as a setup problem with data/lifeboat/, never Kanboard's bare internal error.
  */
 final class Paths
 {
@@ -47,7 +49,7 @@ final class Paths
     /** The directory holding the instance key file (`key`): the root itself. */
     public function keyDir(): string
     {
-        PrivateFile::directory($this->root);
+        self::directory($this->root);
 
         return $this->root;
     }
@@ -61,17 +63,29 @@ final class Paths
     /** The flock that serialises Lifeboat runs using tmp/ (ruling R21). */
     public function runLock(): string
     {
-        PrivateFile::directory($this->root);
+        self::directory($this->root);
 
         return $this->root.'/run.lock';
     }
 
     private function dir(string $name): string
     {
-        PrivateFile::directory($this->root);
+        self::directory($this->root);
         $dir = $this->root.'/'.$name;
-        PrivateFile::directory($dir);
+        self::directory($dir);
 
         return $dir;
+    }
+
+    /** @throws LifeboatException archive_invalid {reason: io, where: lifeboat} */
+    private static function directory(string $dir): void
+    {
+        try {
+            PrivateFile::directory($dir);
+        } catch (LifeboatException $e) {
+            throw $e;
+        } catch (\RuntimeException $e) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'lifeboat'], $e);
+        }
     }
 }

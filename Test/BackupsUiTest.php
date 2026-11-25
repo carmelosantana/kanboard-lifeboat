@@ -90,6 +90,20 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertNull($this->container['lifeboatProgress']->read('backup'), 'a run that lost the lock writes no progress (R29)');
     }
 
+    /** Ruling R36: data/lifeboat/ cannot be created: a worded flash naming it, never Kanboard's internal error. */
+    public function testUnwritableLifeboatDirectoryIsWorded(): void
+    {
+        self::rmTree($this->root);
+        file_put_contents($this->root, 'a file where data/lifeboat/ should be');
+
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+
+        $failure = (string) ($this->flash()['failure'] ?? '');
+        $this->assertStringContainsString('data/lifeboat/', $failure);
+        $this->assertStringNotContainsString($this->base, $failure);
+        $this->assertSame([], $this->archiveRows());
+    }
+
     /** Ruling R19: files the export skipped (executable names) are shown, not lost silently. */
     public function testSkippedFilesAreShown(): void
     {

@@ -24,6 +24,17 @@ class RunLockTest extends LifeboatTestCase
         return $fh;
     }
 
+    /** Ruling R36: a run lock that cannot be opened (data/lifeboat/ not writable) is a worded setup error. */
+    public function testUnopenableLockIsASetupError(): void
+    {
+        try {
+            RunLock::acquire($this->base.'/no-such-dir/run.lock', 'backup');
+            $this->fail('expected archive_invalid');
+        } catch (LifeboatException $e) {
+            $this->assertSame(['archive_invalid', ['reason' => 'io', 'where' => 'lifeboat']], [$e->code(), $e->context()]);
+        }
+    }
+
     public function testBriefContentionIsWaitedOut(): void
     {
         $probe = $this->holdElsewhere();
