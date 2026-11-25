@@ -2,12 +2,16 @@
 namespace Kanboard\Plugin\Lifeboat;
 
 use Kanboard\Core\Plugin\Base;
+use Kanboard\Core\Security\Role;
+use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\Environment;
+use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
 use Kanboard\Plugin\Lifeboat\Model\SettingsModel;
+use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
 class Plugin extends Base
 {
@@ -20,6 +24,21 @@ class Plugin extends Base
         $this->container['lifeboatLog'] = fn ($c) => new LogModel($c);
         $this->container['lifeboatSettings'] = fn ($c) => new SettingsModel($c);
         $this->container['lifeboatBackup'] = fn ($c) => new BackupService($c);
+        $this->container['lifeboatLease'] = fn ($c) => new Lease($c);
+        $this->container['lifeboatGate'] = fn ($c) => new MaintenanceGate($c);
+
+        // The 503 gate runs before every other app.bootstrap listener (other plugins' onStartup included), on
+        // index.php, jsonrpc.php, ./cli and the queue worker alike. The gate is looked up per dispatch.
+        $container = $this->container;
+        $this->dispatcher->addListener('app.bootstrap', static fn () => $container['lifeboatGate']->onBootstrap(), PHP_INT_MAX);
+
+        // Exempt from the gate while a lease is held (served by the gate itself, without a session); otherwise
+        // ordinary admin-only routes.
+        $this->route->addRoute('lifeboat/status', 'LifeboatStatusController', 'status', 'Lifeboat');
+        $this->route->addRoute('lifeboat/unlock', 'LifeboatStatusController', 'unlock', 'Lifeboat');
+        $this->applicationAccessMap->add('LifeboatStatusController', MaintenanceGate::EXEMPT_ACTIONS, Role::APP_ADMIN);
+
+        $this->container['cli']->add(new UnlockCommand($this->container));
     }
 
     public function getPluginName(): string        { return 'Lifeboat'; }

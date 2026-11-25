@@ -15,9 +15,11 @@ class EnvironmentTest extends LifeboatTestCase
     public function testContainerKeysAreRegistered(): void
     {
         $fresh = new \Pimple\Container();
-        $fresh['db'] = $this->container['db'];
+        foreach (['db', 'dispatcher', 'route', 'applicationAccessMap', 'cli'] as $key) {
+            $fresh[$key] = $this->container[$key];
+        }
         (new Plugin($fresh))->initialize();
-        foreach (['lifeboatPaths', 'lifeboatArchives', 'lifeboatLog', 'lifeboatSettings', 'lifeboatBackup', 'lifeboatEnv'] as $key) {
+        foreach (['lifeboatPaths', 'lifeboatArchives', 'lifeboatLog', 'lifeboatSettings', 'lifeboatBackup', 'lifeboatEnv', 'lifeboatLease', 'lifeboatGate'] as $key) {
             $this->assertTrue(isset($fresh[$key]), $key);
         }
         $this->assertSame(DATA_DIR.'/lifeboat', $fresh['lifeboatPaths']->root());

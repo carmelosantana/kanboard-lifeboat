@@ -9,7 +9,8 @@ use Kanboard\Core\Base;
  * A detail value that looks like an absolute path (starts with "/") or is longer than MAX_VALUE bytes is
  * dropped, at any depth; callers still never pass secrets, keys, tokens or presigned URLs. Security actions
  * also reach Kanboard's system logger, as "Lifeboat: <action> <outcome>" only (no detail), so a restore cannot
- * erase its own trail.
+ * erase its own trail. A row that cannot be written throws, so a caller that must count rows (the unlock
+ * throttle) can fail closed.
  */
 class LogModel extends Base
 {
@@ -23,13 +24,17 @@ class LogModel extends Base
             throw new \InvalidArgumentException('Malformed log action or outcome');
         }
         $clean = self::clean($detail);
-        $this->db->table(self::TABLE)->insert([
+        $inserted = $this->db->table(self::TABLE)->insert([
             'created_at' => time(),
             'user_id' => $userId,
             'action' => $action,
             'outcome' => $outcome,
             'detail' => $clean === [] ? '{}' : json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
         ]);
+        if (!$inserted) {
+            // PicoDb answers false instead of throwing on a constraint error (SQLSTATE 23000).
+            throw new \RuntimeException('Cannot write the log row');
+        }
         if (in_array($action, self::SECURITY_ACTIONS, true)) {
             $this->logger->info('Lifeboat: '.$action.' '.$outcome);
         }

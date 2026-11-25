@@ -5,7 +5,7 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
 
 /**
  * Container key `lifeboatPaths`: the layout under DATA_DIR/lifeboat/ (the glue passes that root). Each directory
- * is created 0700 on first use; root() and the file paths create nothing but their parent. No path here is ever
+ * is created 0700 on first use; root() and leaseFile() create nothing, the other file paths only their parent. No path here is ever
  * built from request input.
  */
 final class Paths
@@ -52,10 +52,9 @@ final class Paths
         return $this->root;
     }
 
+    /** Creates nothing: the gate asks for it on every request, and the lease creates the root when it writes. */
     public function leaseFile(): string
     {
-        PrivateFile::directory($this->root);
-
         return $this->root.'/lease.lock';
     }
 

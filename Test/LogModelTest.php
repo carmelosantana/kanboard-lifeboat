@@ -67,6 +67,16 @@ class LogModelTest extends LifeboatTestCase
         $this->assertCount(6, $this->logRows());
     }
 
+    public function testARowThatCannotBeWrittenThrows(): void
+    {
+        // PicoDb turns a constraint failure (SQLSTATE 23000) into a false return, not an exception.
+        $this->container['db']->getConnection()->exec(
+            "CREATE TRIGGER lb_no_log BEFORE INSERT ON lifeboat_log BEGIN SELECT RAISE(ABORT, 'read only'); END"
+        );
+        $this->expectException(\RuntimeException::class);
+        $this->logModel()->add('unlock', 'attempt', [], null);
+    }
+
     public function testMalformedActionOrOutcomeRefused(): void
     {
         foreach ([['Backup now', 'ok'], ['backup', 'ok; rm'], [str_repeat('a', 33), 'ok']] as [$action, $outcome]) {
