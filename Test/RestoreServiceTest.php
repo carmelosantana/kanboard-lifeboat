@@ -210,6 +210,38 @@ class RestoreServiceTest extends LifeboatTestCase
         $this->assertUntouched('changed title', 1);
     }
 
+    /**
+     * A long pre-flight (the whole archive decrypts, attachments too) must not die at the host's time limit or when
+     * the tab closes, and a fatal part-way must not leave the plaintext in tmp/. PHPUnit cannot survive a real
+     * fatal, so the exposure probe (it runs while the plaintext sits in tmp/) calls the shutdown handler itself,
+     * as PHP would after a max_execution_time fatal, then throws only to unwind the test.
+     */
+    public function testPreflightSurvivesLongArchivesAndShutdownSweepsPlaintext(): void
+    {
+        $id = $this->backup();
+        $this->container['lifeboatEnv']->root = $this->base;
+        $seen = null;
+        $probe = function () use (&$seen): never {
+            $during = [ini_get('max_execution_time'), ignore_user_abort(), self::names($this->root.'/tmp') !== []];
+            RestoreService::onShutdown();
+            $seen = [...$during, self::names($this->root.'/tmp')];
+            throw new \Error('unwind');
+        };
+        set_time_limit(300);
+        $abort = ignore_user_abort(false);
+        try {
+            (new RestoreService($this->container, $probe))->preflight($id, null);
+            $this->fail('expected the probe to unwind');
+        } catch (\Error $e) {
+            $this->assertSame('unwind', $e->getMessage());
+        } finally {
+            set_time_limit(0);
+            ignore_user_abort((bool) $abort);
+        }
+
+        $this->assertSame(['0', 1, true, []], $seen, 'no time limit, user abort ignored, plaintext present then swept');
+    }
+
     public function testSafetyBackupTakenFirst(): void
     {
         $id = $this->backup();

@@ -89,15 +89,22 @@ class RestoreService extends Base
         $this->freeBytes = $freeBytes;
     }
 
-    /** Pre-flight only: decrypts and checks the archive, writes nothing outside tmp/ (emptied again), takes no lease. */
+    /**
+     * Pre-flight only: decrypts and checks the archive, writes nothing outside tmp/ (emptied again), takes no lease.
+     * The whole archive decrypts (attachments too), so it runs without a time limit and past a closed tab, and its
+     * tmp/ is registered for the shutdown function: a fatal part-way leaves no plaintext behind.
+     */
     public function preflight(int|string $archiveRef, ?Key $key, bool $trustUnencrypted = false): PreflightReport
     {
+        self::longRunning();
         $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
         $tmp = null;
         $open = null;
+        $run = null;
         try {
             $tmp = $this->tempFiles();
             $tmp->sweep();
+            $run = self::track($tmp);
             $encrypted = null;
             $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted, $encrypted);
 
@@ -107,8 +114,20 @@ class RestoreService extends Base
                 $open['reader']->close();
             }
             $tmp?->sweep();
+            if ($run !== null) {
+                unset(self::$inFlight[$run]);
+            }
             RunLock::release($lock);
         }
+    }
+
+    /** No time limit, and a closed browser tab does not stop the run (a restore between commit and purge above all). */
+    private static function longRunning(): void
+    {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        ignore_user_abort(true);
     }
 
     /** True when the archive starts with the LBX1 header (Decision 17); a plain zip or anything else is false. */
@@ -182,11 +201,7 @@ class RestoreService extends Base
                 }
             }
         };
-        if (function_exists('set_time_limit')) {
-            @set_time_limit(0);
-        }
-        // A closed browser tab must not stop a restore between the commit and the session purge.
-        ignore_user_abort(true);
+        self::longRunning();
         // The phase is preflight from the start; $onPhase hears it only once the run lock is held (ruling R29).
         $phase = 'preflight';
         $lock = null;
