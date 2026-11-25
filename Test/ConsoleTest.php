@@ -7,30 +7,56 @@ use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
-use Kanboard\Plugin\Lifeboat\Model\RestoreReport;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
 
-/** RestoreCommand and BackupCommand with the process uid seam set by the test (Task 11 M4). */
-final class ConsoleTestRestoreCommand extends RestoreCommand
+/** The process seams a test sets: the uid (Task 11 M4), directory owners (R34) and whether stdin is a terminal (R33). */
+trait ConsoleTestSeams
 {
     public ?int $uid = null;
+    /** @var array<string, int> directory => the owner the test pretends it has */
+    public array $owners = [];
+    public bool $tty = false;
 
     protected function processUid(): ?int
     {
         return $this->uid ?? parent::processUid();
     }
+
+    protected function ownerOf(string $dir): int|false
+    {
+        return $this->owners[$dir] ?? parent::ownerOf($dir);
+    }
+
+    protected function stdinIsTty(InputInterface $input): bool
+    {
+        return $this->tty;
+    }
+}
+
+final class ConsoleTestRestoreCommand extends RestoreCommand
+{
+    use ConsoleTestSeams;
 }
 
 final class ConsoleTestBackupCommand extends BackupCommand
 {
-    public ?int $uid = null;
+    use ConsoleTestSeams;
+}
 
-    protected function processUid(): ?int
+/** A log whose `restore fail` insert fails, as on a full disk (SQLite inserts fail while selects work). */
+final class ConsoleTestFullDiskLog extends LogModel
+{
+    public function add(string $action, string $outcome, array $detail = [], ?int $userId = null): void
     {
-        return $this->uid ?? parent::processUid();
+        if ($action === 'restore' && $outcome === 'fail') {
+            throw new \PDOException('SQLSTATE[HY000]: database or disk is full');
+        }
+        parent::add($action, $outcome, $detail, $userId);
     }
 }
 
@@ -172,6 +198,24 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertMatchesRegularExpression(self::ARCHIVE_LINE, $t->getDisplay());
         $this->assertStringContainsString('database only', $t->getErrorOutput());
         $this->assertSame(0, (int) $this->archiveRows()[2]['includes_files']);
+
+        // ... but not when the database references attachments: their directory is missing, which is an error.
+        $db = $this->container['db'];
+        foreach ([
+            fn () => $db->table('task_has_files')->insert(['name' => 'a.txt', 'path' => 'tasks/1/x', 'task_id' => 1]),
+            fn () => $db->table('project_has_files')->insert(['name' => 'b.txt', 'path' => 'projects/1/y', 'project_id' => 1]),
+            fn () => $db->table('users')->eq('id', 1)->update(['avatar_path' => 'avatars/1/z']),
+        ] as $n => $reference) {
+            $db->table('task_has_files')->remove();
+            $db->table('project_has_files')->remove();
+            $db->table('users')->eq('id', 1)->update(['avatar_path' => null]);
+            $reference();
+            $t = $this->cli('lifeboat:backup');
+            $this->assertSame(2, $t->getStatusCode(), "reference $n");
+            $this->assertStringContainsString($this->files, $t->getErrorOutput());
+            $this->assertStringContainsString('--no-files', $t->getErrorOutput());
+            $this->assertCount(3, $this->archiveRows());
+        }
     }
 
     public function testBackupPassphraseFromStdin(): void
@@ -294,7 +338,9 @@ class ConsoleTest extends LifeboatTestCase
 
         $t = $this->cli('lifeboat:restore', ['archive' => $name, '--yes' => true]);
         $this->assertSame(2, $t->getStatusCode());
-        $this->assertSame("error: unencrypted_untrusted\n", $t->getErrorOutput());
+        $this->assertStringStartsWith("error: unencrypted_untrusted\n", $t->getErrorOutput());
+        $this->assertStringContainsString('restore it with --trust-unencrypted only if you built it yourself', $t->getErrorOutput());
+        $this->assertSame(2, substr_count($t->getErrorOutput(), "\n"), 'one hint line');
         $this->assertStringNotContainsString(self::WARNING, $t->getDisplay());
         $this->assertStringNotContainsString('Same Kanboard version', $t->getDisplay(), 'refused before any pre-flight');
         $this->assertUntouched(1);
@@ -413,12 +459,69 @@ class ConsoleTest extends LifeboatTestCase
             $command->uid = $owner + 1;
             $t = $this->cli($command->getName(), $args, [], false, $command);
             $this->assertSame(2, $t->getStatusCode(), $command->getName());
-            $this->assertStringContainsString("user $owner owns the data directory", $t->getErrorOutput());
+            $this->assertStringContainsString("data/lifeboat belongs to user $owner, the web server's user", $t->getErrorOutput());
             $this->assertStringContainsString('runs as user '.($owner + 1), $t->getErrorOutput());
             $this->assertUntouched(1);
         }
 
         $restore->uid = $owner;
+        $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true], [], false, $restore);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+    }
+
+    /** R34: the owner of data/lifeboat (and FILES_DIR) decides; DATA_DIR only when neither exists yet. */
+    public function testOwnerAnchorsOnTheLifeboatDirectory(): void
+    {
+        $uid = fileowner($this->files);
+        $backup = new ConsoleTestBackupCommand($this->container);
+        // DATA_DIR owned by root, say, with data/files the web server's (ours): allowed before Lifeboat ever ran.
+        $this->assertDirectoryDoesNotExist($this->root);
+        $backup->owners = [$this->base => $uid + 1];
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        // ... and once data/lifeboat exists (ours), still allowed.
+        $this->assertDirectoryExists($this->root);
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+
+        // A data/lifeboat of another user refuses even when DATA_DIR is ours.
+        $backup->owners = [$this->root => $uid + 1];
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('data/lifeboat belongs to user '.($uid + 1), $t->getErrorOutput());
+
+        // Neither data/lifeboat nor data/files yet: DATA_DIR's owner decides.
+        self::rmTree($this->root);
+        self::rmTree($this->files);
+        $backup->owners = [$this->base => $uid + 1];
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('data/ belongs to user '.($uid + 1).", the web server's user", $t->getErrorOutput());
+        $this->assertDirectoryDoesNotExist($this->root, 'nothing written');
+    }
+
+    /** R33: a secret flag with a terminal on stdin refuses (typed text would echo); nothing is read. */
+    public function testSecretFlagsRefuseATerminal(): void
+    {
+        $id = $this->backup();
+        $restore = new ConsoleTestRestoreCommand($this->container);
+        $backup = new ConsoleTestBackupCommand($this->container);
+        $restore->tty = $backup->tty = true;
+        $cases = [
+            [$backup, ['--passphrase-stdin' => true]],
+            [$restore, ['archive' => (string) $id, '--passphrase-stdin' => true, '--yes' => true]],
+            [$restore, ['archive' => (string) $id, '--key-stdin' => true, '--yes' => true]],
+        ];
+        foreach ($cases as [$command, $args]) {
+            $t = $this->cli($command->getName(), $args, ['typed secret'], false, $command);
+            $this->assertSame(2, $t->getStatusCode(), $command->getName());
+            $this->assertStringContainsString('< passfile', $t->getErrorOutput());
+            $this->assertStringContainsString('read -rs P', $t->getErrorOutput());
+        }
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertSame(['backup ok'], $this->actions());
+
+        // A terminal without a secret flag is fine (the interactive yes).
         $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true], [], false, $restore);
         $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
     }
@@ -437,34 +540,75 @@ class ConsoleTest extends LifeboatTestCase
         $this->container['lifeboatEnv']->files = '/';
         $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true], [], false, $restore);
         $this->assertSame(2, $t->getStatusCode());
-        $this->assertStringContainsString('user '.fileowner('/').' owns the attachments directory (data/files)', $t->getErrorOutput());
+        $this->assertStringContainsString('data/files belongs to user '.fileowner('/').", the web server's user", $t->getErrorOutput());
         $this->assertUntouched(1);
     }
 
-    public function testFailureAfterTheLeaseShowsCodesAndDetailOnly(): void
+    public function testFailureAfterTheLeaseShowsThisRunsDetailOnly(): void
     {
+        $this->container['configModel']->save(['application_url' => 'https://old.example.test/']);
         $id = $this->backup();
-        $failing = new class ($this->container) extends RestoreService {
-            public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, bool $trustUnencrypted = false): RestoreReport
-            {
-                $onLeaseCode('ABCDEFGHJKMNPQRSTVWX');
-                $this->container['lifeboatLog']->add('restore', 'fail', ['code' => 'database', 'phase' => 'files', 'safety' => 7, 'files' => ['failed' => 1], 'database' => 'not_restored', 'database_code' => 'disk_space', 'lease' => 'held'], null);
-                throw new \PDOException("SQLSTATE[23000]: UNIQUE constraint failed: users.username 'row-secret-value'");
-            }
-        };
-        unset($this->container['lifeboatRestore']);
-        $this->container['lifeboatRestore'] = $failing;
+        $this->setTitle('changed title');
+        // Another run's row says the lease was released: it must never stand in for this run's outcome.
+        $this->container['lifeboatLog']->add('restore', 'fail', ['code' => 'verify_failed', 'phase' => 'copy', 'lease' => 'released', 'database' => 'restored'], null);
+        // This run's own fail row cannot be written (full disk) ...
+        unset($this->container['lifeboatLog']);
+        $this->container['lifeboatLog'] = new ConsoleTestFullDiskLog($this->container);
+        // ... and its COMMIT fails (a foreign key SQLite checks only then): an ambiguous failure, the lease stays held.
+        $this->container['db']->getConnection()->exec("CREATE TRIGGER lb_late AFTER UPDATE ON settings WHEN NEW.option = 'application_url'
+            BEGIN INSERT INTO subtasks (title, task_id) VALUES ('orphan-row-value', 99999); END");
 
         $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true]);
         $this->assertSame(1, $t->getStatusCode());
         $this->assertStringContainsString("error: database\n", $t->getErrorOutput());
-        $this->assertStringContainsString('ABCDEFGHJKMNPQRSTVWX', $t->getErrorOutput(), 'the code is shown as soon as it exists');
+        $this->assertMatchesRegularExpression('/unlock code[^\n]*: [0-9A-Z]{20}\n/', $t->getErrorOutput(), 'the code is shown as soon as it exists');
         $out = $t->getDisplay();
-        $this->assertStringContainsString('database: not_restored', $out);
+        $this->assertStringContainsString('phase: copy', $out);
         $this->assertStringContainsString('lease: held', $out);
+        $this->assertStringNotContainsString('lease: released', $out);
+        $this->assertStringNotContainsString('database: restored', $out);
         $this->assertStringContainsString('lifeboat:unlock', $out);
-        $this->assertStringNotContainsString('row-secret-value', $out.$t->getErrorOutput());
-        $this->assertStringNotContainsString('SQLSTATE', $out.$t->getErrorOutput());
+        $this->assertTrue($this->container['lifeboatLease']->held());
+        foreach (['FOREIGN KEY', 'SQLSTATE', 'orphan-row-value', 'disk is full'] as $leak) {
+            $this->assertStringNotContainsString($leak, $out.$t->getErrorOutput());
+        }
+    }
+
+    /** Archive-derived names are shown as text: no console markup, no control characters. */
+    public function testArchiveStringsAreEscaped(): void
+    {
+        $this->container['db']->table('users')->insert(['username' => "<error>evil</error>\x1b[31m\x07", 'password' => 'x', 'role' => 'app-admin', 'is_active' => 1]);
+        $id = $this->backup();
+        $t = $this->cli('lifeboat:restore', ['archive' => (string) $id]);
+        $this->assertStringContainsString('<error>evil</error>[31m', $t->getDisplay());
+        $this->assertStringNotContainsString("\x1b", $t->getDisplay());
+        $this->assertStringNotContainsString("\x07", $t->getDisplay());
+    }
+
+    /** R32: the spec's inner name (`.zip`) is also addressable in import/; the content still decides. */
+    public function testImportAcceptsThePlainZipName(): void
+    {
+        $id = $this->backup();
+        $lbx = $this->plainImport($id);
+        $import = $this->container['lifeboatPaths']->import();
+        rename($import.'/'.$lbx, $import.'/lifeboat-20261125T120000Z-00112233445566ff.zip');
+        $this->setTitle('changed title');
+
+        $t = $this->cli('lifeboat:restore', ['archive' => 'lifeboat-20261125T120000Z-00112233445566ff.zip', '--yes' => true]);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringStartsWith("error: unencrypted_untrusted\n", $t->getErrorOutput(), 'a .zip name is no trust');
+        $t = $this->cli('lifeboat:restore', ['archive' => 'lifeboat-20261125T120000Z-00112233445566ff.zip', '--trust-unencrypted' => true, '--yes' => true]);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertSame('archived title', $this->title());
+
+        // An encrypted archive under a .zip name opens as encrypted (no warning), by its content.
+        $name = basename($this->container['lifeboatArchives']->pathOf($id));
+        copy($this->root.'/archives/'.$name, $import.'/lifeboat-20261125T120000Z-aaaaaaaaaaaaaaaa.zip');
+        $this->setTitle('changed title');
+        $t = $this->cli('lifeboat:restore', ['archive' => 'lifeboat-20261125T120000Z-aaaaaaaaaaaaaaaa.zip', '--yes' => true]);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertStringNotContainsString(self::WARNING, $t->getDisplay());
+        $this->assertSame('archived title', $this->title());
     }
 
     public function testUnknownExposureWarnsInTheCliPreflight(): void

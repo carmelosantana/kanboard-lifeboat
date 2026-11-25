@@ -337,6 +337,7 @@ class LifeboatController extends BaseController
         $ack = array_values(array_filter((array) $this->request->getRawValue('skip'), 'is_string'));
 
         $sent = false;
+        $failure = [];
         // Progress starts at the first phase, which RestoreService reports only once it holds the run lock (R29).
         $started = false;
         try {
@@ -356,19 +357,17 @@ class LifeboatController extends BaseController
                     }
                     $this->track(fn (Progress $p) => $p->step('restore', $phase));
                 },
+                false,
+                function (array $detail) use (&$failure): void {
+                    $failure = $detail;
+                },
             );
             $this->track(fn (Progress $p) => $p->finish('restore', 'done'));
         } catch (\Throwable $e) {
             $message = ErrorText::of($e);
-            $detail = [];
-            if ($sent) {
-                // After the lease: say whether the database was put back and whether the lease is still held.
-                try {
-                    $row = $this->container['lifeboatLog']->latest('restore', $userId);
-                    $detail = is_array($row['detail'] ?? null) ? $row['detail'] : [];
-                } catch (\Throwable) {
-                }
-            }
+            // After the lease: whether the database was put back and whether the lease is still held, as this run's
+            // RestoreService reported it (never the log's latest row, which may be another run's).
+            $detail = $sent ? $failure : [];
             if ($started) {
                 $this->track(fn (Progress $p) => $p->finish('restore', 'failed', $message, $detail));
             }

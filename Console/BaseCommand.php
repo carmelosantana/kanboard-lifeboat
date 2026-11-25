@@ -43,10 +43,12 @@ abstract class BaseCommand extends KanboardCommand
     abstract protected function handle(InputInterface $input, OutputInterface $output): int;
 
     /**
-     * Task 11 M4: true when this process runs as the user owning DATA_DIR (the Lifeboat root's parent) and
-     * FILES_DIR, where those exist. Otherwise prints a worded refusal: a backup or restore run as root (as
-     * `docker exec` does by default) would leave the key, archives and restored attachments owned by root,
-     * unreadable by the web server. An unknown uid does not refuse.
+     * Task 11 M4, ruling R34: true when this process runs as the web server's user, told by who owns data/lifeboat
+     * and FILES_DIR (each where it exists), or DATA_DIR when neither exists yet. Otherwise prints a worded refusal:
+     * a backup or restore run as root (as `docker exec` does by default) would leave the key, archives, run.lock
+     * and restored attachments owned by root, unreadable by the web server. DATA_DIR alone is never the anchor
+     * once Lifeboat or Kanboard wrote anything: a root-owned data/ beside a www-data data/files must not lock
+     * everyone out. An unknown uid does not refuse. lifeboat:unlock never asks.
      */
     protected function ownerMatches(OutputInterface $output): bool
     {
@@ -54,17 +56,21 @@ abstract class BaseCommand extends KanboardCommand
         if ($uid === null) {
             return true;
         }
-        $dirs = [
-            'data directory (data/)' => dirname($this->container['lifeboatPaths']->root()),
-            'attachments directory (data/files)' => $this->container['lifeboatEnv']->filesDir(),
-        ];
+        $root = $this->container['lifeboatPaths']->root();
+        $dirs = array_filter(
+            ['data/lifeboat' => $root, 'data/files' => $this->container['lifeboatEnv']->filesDir()],
+            static fn (string $dir): bool => is_dir($dir),
+        );
+        if ($dirs === []) {
+            $dirs = ['data/' => dirname($root)];
+        }
         foreach ($dirs as $label => $dir) {
             clearstatcache(true, $dir);
-            $owner = is_dir($dir) ? @fileowner($dir) : false;
+            $owner = $this->ownerOf($dir);
             if ($owner !== false && $owner !== $uid) {
                 self::stderr($output)->writeln(sprintf(
-                    'Refused: user %d owns the %s but this command runs as user %d, so the files it writes would get the wrong owner. Run it as user %d (for example: docker compose exec --user %d … or sudo -u \'#%d\' ./cli …). Nothing was changed.',
-                    $owner, $label, $uid, $owner, $owner, $owner,
+                    'Refused: this command runs as user %d, but %s belongs to user %d, the web server\'s user, so the files it writes would get the wrong owner. Run it as user %d (for example: docker compose exec --user %d … or sudo -u \'#%d\' ./cli …). Nothing was changed.',
+                    $uid, $label, $owner, $owner, $owner, $owner,
                 ));
 
                 return false;
@@ -72,6 +78,38 @@ abstract class BaseCommand extends KanboardCommand
         }
 
         return true;
+    }
+
+    /** The owner uid of a directory, false when unknown. A test seam. */
+    protected function ownerOf(string $dir): int|false
+    {
+        return @fileowner($dir);
+    }
+
+    /** True when stdin is a terminal. A test seam. */
+    protected function stdinIsTty(InputInterface $input): bool
+    {
+        $stream = ($input instanceof StreamableInputInterface ? $input->getStream() : null) ?? STDIN;
+
+        return @stream_isatty($stream);
+    }
+
+    /**
+     * Ruling R33: the secret for a `--*-stdin` flag, as one stdin line (null at end of input). A terminal on stdin
+     * is refused (false, hint printed): what is typed there would echo, and no stty or hidden prompt is used.
+     */
+    protected function secretFromStdin(InputInterface $input, OutputInterface $output, string $flag): string|null|false
+    {
+        if ($this->stdinIsTty($input)) {
+            self::stderr($output)->writeln(sprintf(
+                'Refused: %s reads the secret from a pipe, not a terminal (it would echo). Pipe it from a 0600 file: ./cli … %s < passfile, or type it unseen: read -rs P; printf \'%%s\\n\' "$P" | ./cli … %s. Nothing was changed.',
+                $flag, $flag, $flag,
+            ));
+
+            return false;
+        }
+
+        return self::stdinLine($input);
     }
 
     /** This process's effective uid: posix_geteuid(), else the owner of a fresh temp file; null when unknown. A test seam. */

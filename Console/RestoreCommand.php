@@ -4,6 +4,7 @@ namespace Kanboard\Plugin\Lifeboat\Console;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Model\PreflightReport;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -17,13 +18,15 @@ use Symfony\Component\Console\Output\OutputInterface;
  *
  * <archive> is an archive id, or the bare name of a file in DATA_DIR/lifeboat/import/ (RestoreService checks it
  * with the web import's rules: archive-name pattern, regular file, no symlink, no path). The command:
- *  1. refuses when this process's user does not own DATA_DIR and FILES_DIR (BaseCommand::ownerMatches);
- *  2. reads the passphrase or the instance key (64 hex) from stdin, never argv;
+ *  1. refuses unless this process runs as the web server's user (BaseCommand::ownerMatches, ruling R34);
+ *  2. reads the passphrase or the instance key (64 hex) from a piped stdin, never argv or a terminal (R33);
  *  3. prints the pre-flight report the web shows; a plain zip refuses with unencrypted_untrusted unless
- *     --trust-unencrypted, which prints the full-control warning (and the restore logs it);
+ *     --trust-unencrypted, which prints the full-control warning (and the restore logs it); archive-derived
+ *     names are printed as text (no console markup, no control characters);
  *  4. needs --yes, or `yes` typed at a terminal; with neither it refuses (no terminal: never asks);
  *  5. restores, printing the one-time unlock code to stderr the moment the lease is taken (never stored or
- *     logged), then the report; on a failure, the code and what the log says about the database and the lease.
+ *     logged), then the report; on a failure, the code and this run's own detail (database, lease) as
+ *     RestoreService hands it back.
  */
 class RestoreCommand extends BaseCommand
 {
@@ -56,7 +59,16 @@ class RestoreCommand extends BaseCommand
 
             return self::EXIT_REFUSED;
         }
-        $secret = $input->getOption('passphrase-stdin') || $input->getOption('key-stdin') ? (self::stdinLine($input) ?? '') : null;
+        $secret = null;
+        foreach (['passphrase-stdin', 'key-stdin'] as $flag) {
+            if ($input->getOption($flag)) {
+                $secret = $this->secretFromStdin($input, $output, '--'.$flag);
+                if ($secret === false) {
+                    return self::EXIT_REFUSED;
+                }
+                $secret ??= '';
+            }
+        }
 
         $service = $this->service();
         try {
@@ -68,7 +80,12 @@ class RestoreCommand extends BaseCommand
             unset($secret);
             $report = $service->preflight($ref, $key, $trust);
         } catch (\Throwable $e) {
-            return self::fail($output, $e, self::EXIT_REFUSED);
+            $exit = self::fail($output, $e, self::EXIT_REFUSED);
+            if (RestoreService::errorCode($e) === 'unencrypted_untrusted') {
+                self::stderr($output)->writeln('This file is not an encrypted Lifeboat archive: restore it with --trust-unencrypted only if you built it yourself.');
+            }
+
+            return $exit;
         }
 
         $this->printReport($output, $report);
@@ -83,6 +100,7 @@ class RestoreCommand extends BaseCommand
         }
 
         $leased = false;
+        $failure = [];
         try {
             $result = $service->restore(
                 $ref,
@@ -95,10 +113,13 @@ class RestoreCommand extends BaseCommand
                 },
                 fn (string $phase) => $output->writeln('… '.$phase),
                 $trust,
+                function (array $detail) use (&$failure): void {
+                    $failure = $detail;
+                },
             );
         } catch (\Throwable $e) {
             $exit = self::fail($output, $e, self::EXIT_FAILED);
-            $this->printFailure($output, $leased);
+            $this->printFailure($output, $leased, $failure);
 
             return $exit;
         }
@@ -134,8 +155,8 @@ class RestoreCommand extends BaseCommand
         $output->writeln(sprintf(
             'Archive made %s with Kanboard %s on %s. %s',
             gmdate('Y-m-d H:i \U\T\C', (int) $r['archive']['created_at']),
-            $r['archive']['kanboard_version'],
-            $r['archive']['source_engine'],
+            self::text((string) $r['archive']['kanboard_version']),
+            self::text((string) $r['archive']['source_engine']),
             $r['archive']['includes_files'] ? sprintf('It holds %d attachment file(s).', (int) $r['archive']['files']) : 'It holds no attachments.',
         ));
         foreach ($r['checks'] as $check) {
@@ -147,15 +168,15 @@ class RestoreCommand extends BaseCommand
             $output->writeln(e('The archive has no active admin with a local password. After the restore you may not be able to log in with a password.'));
         }
         $output->writeln(e('Restoring this archive gives whoever made it full control of this Kanboard.').' '.e('Its users, passwords, 2FA secrets and API tokens replace the current ones, and every session ends, yours included. Log in afterwards with the archive\'s credentials.'));
-        $output->writeln(e('Admins in the archive:').' '.($r['admins'] === [] ? e('none') : implode(', ', $r['admins'])));
-        $output->writeln(e('Users with an API token or 2FA:').' '.($r['token_users'] === [] ? e('none') : implode(', ', $r['token_users'])));
-        $output->writeln(e('Credential settings in the archive:').' '.($r['credential_settings'] === [] ? e('none') : implode(', ', $r['credential_settings'])));
+        $output->writeln(e('Admins in the archive:').' '.self::names($r['admins']));
+        $output->writeln(e('Users with an API token or 2FA:').' '.self::names($r['token_users']));
+        $output->writeln(e('Credential settings in the archive:').' '.self::names($r['credential_settings']));
         if ($r['unowned_tables'] !== []) {
             $output->writeln('Tables no installed plugin owns:');
             foreach ($r['unowned_tables'] as $table => $plugin) {
-                $output->writeln('  '.$table.($plugin !== null ? ' ('.$plugin.')' : ''));
+                $output->writeln('  '.self::text((string) $table).($plugin !== null ? ' ('.self::text((string) $plugin).')' : ''));
             }
-            $output->writeln('To skip them, add --ack-skip='.implode(',', array_keys($r['unowned_tables'])));
+            $output->writeln('To skip them, add --ack-skip='.self::text(implode(',', array_map('strval', array_keys($r['unowned_tables'])))));
         }
     }
 
@@ -181,28 +202,40 @@ class RestoreCommand extends BaseCommand
         return true;
     }
 
-    /** After a failed run: what the restore's log row says about the database and the lease (codes only). */
-    private function printFailure(OutputInterface $output, bool $leased): void
+    /**
+     * After a failed run: this run's own failure detail, handed back by RestoreService (codes only). Never read
+     * back from the log, whose row for this run may not have been written (a full disk) and whose latest row may
+     * be another run's.
+     *
+     * @param array<string, mixed> $detail
+     */
+    private function printFailure(OutputInterface $output, bool $leased, array $detail): void
     {
         if (!$leased) {
             $output->writeln('Nothing was changed.');
 
             return;
         }
-        try {
-            $row = $this->container['lifeboatLog']->latest('restore');
-            $detail = is_array($row['detail'] ?? null) ? $row['detail'] : [];
-        } catch (\Throwable) {
-            $detail = [];
-        }
         foreach (['phase', 'safety', 'database', 'database_code', 'lease'] as $field) {
             if (isset($detail[$field]) && is_scalar($detail[$field])) {
-                $output->writeln($field.': '.$detail[$field]);
+                $output->writeln($field.': '.self::text((string) $detail[$field]));
             }
         }
         if (($detail['lease'] ?? 'held') !== 'released') {
             $output->writeln('Kanboard is still in maintenance. Check the database, then run ./cli lifeboat:unlock (or enter the unlock code on the status page).');
         }
+    }
+
+    /** An archive-derived string as plain console text: C0 controls and DEL removed, console markup escaped. */
+    private static function text(string $value): string
+    {
+        return OutputFormatter::escape((string) preg_replace('/[\x00-\x1F\x7F]/', '', $value));
+    }
+
+    /** @param list<string> $values */
+    private static function names(array $values): string
+    {
+        return $values === [] ? e('none') : implode(', ', array_map(self::text(...), $values));
     }
 
     private function service(): RestoreService

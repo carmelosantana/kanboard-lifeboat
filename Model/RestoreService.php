@@ -62,6 +62,12 @@ use Pimple\Container;
  */
 class RestoreService extends Base
 {
+    /**
+     * Ruling R32: in import/ an archive may also carry the spec's inner name (`.zip`, as a hand-built or repaired
+     * plain zip would). The name is never trust: the content decides (encrypted()). The web lists and stores .lbx only.
+     */
+    public const PLAIN_NAME_REGEX = '/^lifeboat-\d{8}T\d{6}Z-[0-9a-f]{16}\.zip$/D';
+
     /** @var array<string, TempFiles> runs in flight: their tmp/ is emptied by the shutdown function */
     private static array $inFlight = [];
     private static bool $shutdownRegistered = false;
@@ -92,7 +98,8 @@ class RestoreService extends Base
         try {
             $tmp = $this->tempFiles();
             $tmp->sweep();
-            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted);
+            $encrypted = null;
+            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted, $encrypted);
 
             return $open['report'];
         } finally {
@@ -161,8 +168,10 @@ class RestoreService extends Base
      *     files, sessions), for the progress display; first called once the run lock is held, never when it is
      *     not (ruling R29); whatever it throws is ignored
      * @param bool $trustUnencrypted accept a plain zip (Decision 17: CLI --trust-unencrypted only); logged
+     * @param ?callable(array): void $onFailure receives this run's `restore fail` detail (codes, phase, database,
+     *     lease) right before the throw, whether or not its log row could be written; whatever it throws is ignored
      */
-    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, bool $trustUnencrypted = false): RestoreReport
+    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, bool $trustUnencrypted = false, ?callable $onFailure = null): RestoreReport
     {
         $enter = static function (string $next) use (&$phase, $onPhase): void {
             $phase = $next;
@@ -188,17 +197,14 @@ class RestoreService extends Base
         $leased = false;
         $committing = false;
         $undo = [];
-        $trusted = [];
+        $encrypted = null;
         try {
             $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
             $enter('preflight');
-            if ($trustUnencrypted && !$this->encrypted($archiveRef)) {
-                $trusted = ['trust_unencrypted' => true];
-            }
             $tmp = $this->tempFiles();
             $tmp->sweep();
             $run = self::track($tmp);
-            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted);
+            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted, $encrypted);
             /** @var Manifest $m */
             $m = $open['manifest'];
             /** @var PreflightReport $preflight */
@@ -267,7 +273,7 @@ class RestoreService extends Base
                 'skipped_tables' => $report->skippedTables,
                 'files' => $restored,
                 'warnings' => $warnings,
-            ] + $trusted, $userId);
+            ] + self::trusted($trustUnencrypted, $encrypted), $userId);
 
             return $report;
         } catch (\Throwable $e) {
@@ -278,7 +284,14 @@ class RestoreService extends Base
             if ($leased) {
                 $detail['lease'] = $this->settleLease($phase, $committing, $undo) ? 'released' : 'held';
             }
-            $this->safeLog('fail', $detail + $undo + $trusted, $userId);
+            $detail += $undo + self::trusted($trustUnencrypted, $encrypted);
+            $this->safeLog('fail', $detail, $userId);
+            if ($onFailure !== null) {
+                try {
+                    $onFailure($detail);
+                } catch (\Throwable) {
+                }
+            }
             throw $e;
         } finally {
             Lease::disown();
@@ -382,8 +395,9 @@ class RestoreService extends Base
      *
      * @return array{reader: ArchiveReader, manifest: Manifest, report: PreflightReport}
      */
-    private function open(int|string $archiveRef, ?Key $key, TempFiles $tmp, bool $trustUnencrypted): array
+    private function open(int|string $archiveRef, ?Key $key, TempFiles $tmp, bool $trustUnencrypted, ?bool &$encrypted): array
     {
+        // The one look at the header this run acts on; the caller logs trust_unencrypted from the same answer.
         $encrypted = $this->encrypted($archiveRef);
         if (!$encrypted && !$trustUnencrypted) {
             throw new LifeboatException('unencrypted_untrusted');
@@ -418,6 +432,12 @@ class RestoreService extends Base
         }
 
         return ['reader' => $reader, 'manifest' => $m, 'report' => $report];
+    }
+
+    /** @return array{trust_unencrypted?: true} for the log: set when open() accepted a plain zip */
+    private static function trusted(bool $trust, ?bool $encrypted): array
+    {
+        return $trust && $encrypted === false ? ['trust_unencrypted' => true] : [];
     }
 
     /** Copies a trusted plain zip into its tmp/ file (0600), so the restore never reads a file others can change. */
@@ -456,7 +476,7 @@ class RestoreService extends Base
 
     /**
      * An archive id goes through ArchiveModel::pathOf. A string is the bare name of a file in import/: it must
-     * match the archive-name pattern and be a regular file directly in realpath(import/), not a symlink.
+     * match the archive-name pattern (or PLAIN_NAME_REGEX) and be a regular file directly in realpath(import/), not a symlink.
      */
     private function resolve(int|string $archiveRef): string
     {
@@ -464,7 +484,7 @@ class RestoreService extends Base
             return $this->archives()->pathOf($archiveRef);
         }
         $dir = realpath($this->paths()->import());
-        if ($dir === false || !preg_match(ArchiveModel::NAME_REGEX, $archiveRef)) {
+        if ($dir === false || (!preg_match(ArchiveModel::NAME_REGEX, $archiveRef) && !preg_match(self::PLAIN_NAME_REGEX, $archiveRef))) {
             throw new LifeboatException('archive_invalid', ['archive' => 'import']);
         }
         $path = $dir.'/'.$archiveRef;
