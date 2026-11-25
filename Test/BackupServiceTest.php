@@ -1,0 +1,222 @@
+<?php
+require_once __DIR__.'/support/LifeboatTestCase.php';
+
+use Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
+use Kanboard\Plugin\Lifeboat\Core\Export\ExportRequest;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Model\BackupService;
+
+/**
+ * BackupService on Kanboard's in-memory test database: lock, sweep, export to archives/<name>.part, rename,
+ * register, retention and the log. A failure, or a fatal caught by the shutdown handler, leaves nothing behind.
+ */
+class BackupServiceTest extends LifeboatTestCase
+{
+    private function service(?\Closure $exporter = null): BackupService
+    {
+        return new BackupService($this->container, $exporter);
+    }
+
+    public function testCreateRegistersAndEncrypts(): void
+    {
+        $id = $this->service()->create(false, null, 'manual', 1);
+
+        $all = $this->container['lifeboatArchives']->all();
+        $this->assertCount(1, $all);
+        $this->assertSame($id, (int) $all[0]['id']);
+        $this->assertSame('manual', $all[0]['kind']);
+        $this->assertSame('instance', $all[0]['key_kind']);
+        $this->assertSame(0, (int) $all[0]['includes_files']);
+        $this->assertSame('sqlite', $all[0]['engine']);
+        $this->assertSame(1, (int) $all[0]['created_by']);
+        $this->assertMatchesRegularExpression(ArchiveModel::NAME_REGEX, $all[0]['filename']);
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/D', $all[0]['archive_id']);
+
+        $path = $this->container['lifeboatArchives']->pathOf($id);
+        $this->assertSame('LBX1', file_get_contents($path, false, null, 0, 4));
+        $this->assertSame(0600, fileperms($path) & 0777);
+        $this->assertSame(0700, fileperms($this->root.'/archives') & 0777);
+        $this->assertSame(hash_file('sha256', $path), $all[0]['sha256']);
+        $this->assertSame(filesize($path), (int) $all[0]['size']);
+        $this->assertSame([$all[0]['filename']], self::names($this->root.'/archives'), 'no part file left');
+        $this->assertSame([], self::names($this->root.'/tmp'), 'no plaintext left');
+
+        // It decrypts with the instance key the store holds.
+        $raw = (new KeyStore($this->root, null))->instanceKey();
+        $plain = $this->base.'/plain.zip';
+        ArchiveCipher::decrypt($path, $plain, fn () => Key::instance($raw));
+        $zip = new ZipArchive();
+        $this->assertTrue($zip->open($plain));
+        $this->assertNotFalse($zip->locateName('manifest.json'));
+        $zip->close();
+
+        $log = $this->logRows();
+        $this->assertCount(1, $log);
+        $this->assertSame(['backup', 'ok'], [$log[0]['action'], $log[0]['outcome']]);
+        $detail = json_decode($log[0]['detail'], true);
+        $this->assertSame($id, $detail['archive']);
+    }
+
+    public function testPassphraseBackupIsPassphraseKind(): void
+    {
+        $id = $this->service()->create(false, 'correct horse battery staple', 'manual', null);
+        $row = $this->container['lifeboatArchives']->get($id);
+        $this->assertSame('passphrase', $row['key_kind']);
+        $this->assertFalse(file_exists($this->root.'/key'), 'a passphrase backup never creates the instance key');
+    }
+
+    public function testFilesIncludedAndSkippedRecordedWithRelativePaths(): void
+    {
+        $files = $this->base.'/files';
+        mkdir($files.'/tasks/1', 0700, true);
+        file_put_contents($files.'/tasks/1/abc', 'attachment');
+        file_put_contents($files.'/.htaccess', 'Deny from all');
+        $this->container['lifeboatEnv']->files = $files;
+
+        $id = $this->service()->create(true, null, 'manual', 1);
+
+        $this->assertSame(1, (int) $this->container['lifeboatArchives']->get($id)['includes_files']);
+        $detail = json_decode($this->logRows()[0]['detail'], true);
+        $this->assertSame([['path' => '.htaccess', 'rule' => 'executable']], $detail['skipped']);
+    }
+
+    public function testMissingFilesDirIsArchiveInvalid(): void
+    {
+        $this->container['lifeboatEnv']->files = $this->base.'/nope';
+        try {
+            $this->service()->create(true, null, 'manual', 1);
+            $this->fail('expected archive_invalid');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame(['reason' => 'files_dir'], $e->context());
+        }
+        $this->assertSame([], $this->archiveRows());
+        $this->assertSame('{"code":"archive_invalid"}', $this->logRows()[0]['detail']);
+    }
+
+    public function testPartialArchiveDiscarded(): void
+    {
+        $exporter = function (PDO $pdo, TempFiles $tmp): \Closure {
+            return function (ExportRequest $r) use ($tmp): never {
+                // Midway: a plaintext zip in tmp/, the encrypted part and the cipher's own part file in archives/.
+                file_put_contents($tmp->create('.zip'), 'plaintext');
+                file_put_contents($r->outPath, 'LBX1 half written');
+                file_put_contents($r->outPath.'.0123456789ab.part', 'LBX1 half written');
+                throw new \RuntimeException('Time limit stand-in');
+            };
+        };
+
+        try {
+            $this->service($exporter)->create(false, null, 'manual', 1);
+            $this->fail('expected the exporter failure');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+        }
+
+        $this->assertSame([], $this->archiveRows());
+        $this->assertSame([], $this->container['lifeboatArchives']->all());
+        $this->assertSame([], self::names($this->root.'/archives'), 'no .part (or any) file in archives/');
+        $this->assertSame([], self::names($this->root.'/tmp'), 'no plaintext in tmp/');
+        $log = $this->logRows();
+        $this->assertSame(['backup', 'fail'], [$log[0]['action'], $log[0]['outcome']]);
+        $this->assertSame('{"code":"archive_invalid"}', $log[0]['detail']);
+    }
+
+    /**
+     * PHPUnit cannot survive a real fatal, so the exporter stand-in calls the shutdown handler itself while the
+     * run is in flight (exactly what PHP does after a max_execution_time fatal: shutdown functions run with the
+     * run's state untouched) and checks what it left; then it throws only to unwind the test.
+     */
+    public function testShutdownAfterFatalDiscardsPartial(): void
+    {
+        $seen = null;
+        $exporter = function (PDO $pdo, TempFiles $tmp) use (&$seen): \Closure {
+            return function (ExportRequest $r) use ($tmp, &$seen): never {
+                file_put_contents($tmp->create('.zip'), 'plaintext');
+                file_put_contents($tmp->create('.sqlite'), 'snapshot');
+                file_put_contents($r->outPath, 'LBX1 half written');
+                file_put_contents($r->outPath.'.0123456789ab.part', 'LBX1 half written');
+
+                BackupService::onShutdown();
+
+                $seen = [self::names($this->root.'/archives'), self::names($this->root.'/tmp'), $this->archiveRows()];
+                throw new \Error('unwind');
+            };
+        };
+
+        try {
+            $this->service($exporter)->create(false, null, 'manual', 1);
+        } catch (\Error $e) {
+            $this->assertSame('unwind', $e->getMessage());
+        }
+
+        $this->assertSame([[], [], []], $seen);
+    }
+
+    public function testShutdownWithNoRunInFlightIsHarmless(): void
+    {
+        $id = $this->service()->create(false, null, 'manual', 1);
+        BackupService::onShutdown();
+        $this->assertFileExists($this->container['lifeboatArchives']->pathOf($id));
+    }
+
+    public function testSecondConcurrentRunIsLeaseHeld(): void
+    {
+        $this->container['lifeboatPaths']->tmp();
+        $fh = fopen($this->root.'/run.lock', 'c');
+        $this->assertTrue(flock($fh, LOCK_EX | LOCK_NB));
+        // Another run's plaintext: never swept by a run that does not hold the lock.
+        file_put_contents($this->root.'/tmp/other-run.zip', 'theirs');
+        try {
+            $this->service()->create(false, null, 'manual', 1);
+            $this->fail('expected lease_held');
+        } catch (LifeboatException $e) {
+            $this->assertSame('lease_held', $e->code());
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        $this->assertFileExists($this->root.'/tmp/other-run.zip');
+        $this->assertSame([], $this->archiveRows());
+        $this->assertSame('{"code":"lease_held"}', $this->logRows()[0]['detail']);
+    }
+
+    public function testSweepsLeftoversFromACrashedRun(): void
+    {
+        $this->container['lifeboatPaths']->tmp();
+        file_put_contents($this->root.'/tmp/lifeboat-crashed.zip', 'old plaintext');
+        $this->service()->create(false, null, 'manual', 1);
+        $this->assertSame([], self::names($this->root.'/tmp'));
+    }
+
+    public function testRetentionKeepsLastFive(): void
+    {
+        $ids = [];
+        for ($i = 0; $i < 7; $i++) {
+            $ids[] = $this->service()->create(false, null, 'manual', 1);
+        }
+
+        $kept = array_map(fn (array $r) => (int) $r['id'], $this->container['lifeboatArchives']->all());
+        $this->assertSame(array_reverse(array_slice($ids, 2)), $kept);
+        $this->assertCount(5, self::names($this->root.'/archives'));
+    }
+
+    public function testRetentionSettingIsHonoured(): void
+    {
+        $this->container['lifeboatSettings']->set('retention_local', '2');
+        for ($i = 0; $i < 3; $i++) {
+            $this->service()->create(false, null, 'manual', 1);
+        }
+        $this->assertCount(2, $this->container['lifeboatArchives']->all());
+    }
+
+    public function testImportKindIsRefused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->service()->create(false, null, 'import', 1);
+    }
+}

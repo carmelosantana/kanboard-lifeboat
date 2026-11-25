@@ -1,0 +1,80 @@
+<?php
+namespace Kanboard\Plugin\Lifeboat\Model;
+
+use Kanboard\Core\Base;
+use Kanboard\Core\Plugin\SchemaHandler;
+use PDO;
+
+/**
+ * Container key `lifeboatEnv`: the one place the glue reads Kanboard's constants and container for Core.
+ * Everything else asks this class, so Core gets plain values.
+ */
+class Environment extends Base
+{
+    public function kanboardVersion(): string
+    {
+        return APP_VERSION;
+    }
+
+    public function driver(): string
+    {
+        return DB_DRIVER;
+    }
+
+    public function filesDir(): string
+    {
+        return FILES_DIR;
+    }
+
+    public function dataDir(): string
+    {
+        return DATA_DIR;
+    }
+
+    public function pdo(): PDO
+    {
+        return $this->db->getConnection();
+    }
+
+    /**
+     * LIFEBOAT_KEY from the environment; unset and the empty string both mean "no env key" (null), so the key
+     * file is used. Any other value goes to KeyStore as is, which refuses a malformed one (key_missing).
+     */
+    public function envKey(): ?string
+    {
+        $value = getenv('LIFEBOAT_KEY');
+
+        return $value === false || $value === '' ? null : $value;
+    }
+
+    /**
+     * The loaded plugins for the manifest, sorted by name (byte order). has_tables is true when the plugin ships
+     * a schema file for this engine (Kanboard's own SchemaHandler::hasSchema) or Kanboard has recorded a schema
+     * version for it in plugin_schema_versions.
+     *
+     * @return list<array{name: string, version: string, has_tables: bool}>
+     */
+    public function plugins(): array
+    {
+        if (!isset($this->container['pluginLoader'])) {
+            return [];
+        }
+        $recorded = array_fill_keys(
+            array_map('strval', $this->db->table(SchemaHandler::TABLE_SCHEMA)->findAllByColumn('plugin')),
+            true,
+        );
+        $plugins = $this->container['pluginLoader']->getPlugins();
+        $names = array_map('strval', array_keys($plugins));
+        sort($names, SORT_STRING);
+        $out = [];
+        foreach ($names as $name) {
+            $out[] = [
+                'name' => $name,
+                'version' => (string) $plugins[$name]->getPluginVersion(),
+                'has_tables' => SchemaHandler::hasSchema($name) || isset($recorded[$name]),
+            ];
+        }
+
+        return $out;
+    }
+}

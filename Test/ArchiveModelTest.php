@@ -1,0 +1,194 @@
+<?php
+require_once __DIR__.'/support/LifeboatTestCase.php';
+
+use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
+use Kanboard\Plugin\Lifeboat\Core\Export\ExportResult;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+
+/** The archive list: rows addressed by id only, paths resolved inside archives/, and retention per kind. */
+class ArchiveModelTest extends LifeboatTestCase
+{
+    private int $clock = 1795000000;
+
+    private function archives(): ArchiveModel
+    {
+        return $this->container['lifeboatArchives'];
+    }
+
+    /** A fake archive file in archives/ and its ExportResult; created_at advances one second per call. */
+    private function fake(): ExportResult
+    {
+        $at = $this->clock++;
+        $name = 'lifeboat-'.gmdate('Ymd\THis\Z', $at).'-'.bin2hex(random_bytes(8)).'.zip.lbx';
+        $path = $this->container['lifeboatPaths']->archives().'/'.$name;
+        file_put_contents($path, 'LBX1 fake');
+        $id = bin2hex(random_bytes(16));
+        $manifest = new Manifest($id, $at, '1.2.47', 'sqlite', [], [], [], false);
+
+        return new ExportResult($id, $path, 9, hash_file('sha256', $path), $manifest);
+    }
+
+    private function add(string $kind): int
+    {
+        return $this->archives()->register($this->fake(), $kind, 'instance', 1);
+    }
+
+    public function testRegisterAndGet(): void
+    {
+        $r = $this->fake();
+        $id = $this->archives()->register($r, 'manual', 'passphrase', 7);
+        $row = $this->archives()->get($id);
+        $this->assertSame(basename($r->path), $row['filename']);
+        $this->assertSame($r->archiveId, $row['archive_id']);
+        $this->assertSame('passphrase', $row['key_kind']);
+        $this->assertSame(7, (int) $row['created_by']);
+        $this->assertSame(1795000000, (int) $row['created_at']);
+        $this->assertNull($this->archives()->get($id + 1));
+    }
+
+    public function testRegisterRefusesUnknownKindsAndForeignPaths(): void
+    {
+        foreach ([['weekly', 'instance'], ['manual', 'plain']] as [$kind, $keyKind]) {
+            try {
+                $this->archives()->register($this->fake(), $kind, $keyKind, null);
+                $this->fail("$kind/$keyKind accepted");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $r = $this->fake();
+        $outside = new ExportResult($r->archiveId, $this->base.'/'.basename($r->path), 9, $r->sha256, $r->manifest);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->archives()->register($outside, 'manual', 'instance', null);
+    }
+
+    public function testAllIsNewestFirst(): void
+    {
+        $a = $this->add('manual');
+        $b = $this->add('safety');
+        $c = $this->add('import');
+        $this->assertSame([$c, $b, $a], array_map(fn ($r) => (int) $r['id'], $this->archives()->all()));
+    }
+
+    public function testPathOfResolvesInsideArchives(): void
+    {
+        $id = $this->add('manual');
+        $path = $this->archives()->pathOf($id);
+        $this->assertSame(realpath($this->root.'/archives').'/'.$this->archives()->get($id)['filename'], $path);
+    }
+
+    public function testPathOfRefusesSymlinkEscape(): void
+    {
+        $id = $this->add('manual');
+        $name = $this->archives()->get($id)['filename'];
+        $inside = $this->root.'/archives/'.$name;
+        unlink($inside);
+        file_put_contents($this->base.'/secret', 'not an archive');
+        symlink($this->base.'/secret', $inside);
+
+        $this->assertRefused($id);
+
+        // A symlink to another file inside archives/ is refused too: the row's own entry must be the file.
+        unlink($inside);
+        $other = $this->root.'/archives/lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx';
+        file_put_contents($other, 'LBX1 another archive');
+        symlink($other, $inside);
+        $this->assertRefused($id);
+
+        // The same row with a regular file in its place resolves again.
+        unlink($inside);
+        file_put_contents($inside, 'LBX1');
+        $this->assertSame(realpath($inside), $this->archives()->pathOf($id));
+    }
+
+    public function testPathOfRefusesTamperedFilenameAndMissingFile(): void
+    {
+        $id = $this->add('manual');
+        $db = $this->container['db'];
+        foreach (['../lifeboat/key', '/etc/passwd', 'lifeboat-x.zip.lbx', "lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx\n"] as $bad) {
+            $db->table('lifeboat_archives')->eq('id', $id)->update(['filename' => $bad]);
+            $this->assertRefused($id);
+        }
+        $db->table('lifeboat_archives')->eq('id', $id)->update(['filename' => 'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx']);
+        $this->assertRefused($id); // well-formed but no such file
+        $this->assertRefused($id + 99); // no such row
+    }
+
+    private function assertRefused(int $id): void
+    {
+        try {
+            $this->archives()->pathOf($id);
+            $this->fail('pathOf accepted archive '.$id);
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+        }
+    }
+
+    public function testDeleteRemovesFileAndRow(): void
+    {
+        $id = $this->add('manual');
+        $path = $this->archives()->pathOf($id);
+        $this->archives()->delete($id);
+        $this->assertNull($this->archives()->get($id));
+        $this->assertFileDoesNotExist($path);
+    }
+
+    public function testDeleteRemovesASymlinkNotItsTarget(): void
+    {
+        $id = $this->add('manual');
+        $inside = $this->root.'/archives/'.$this->archives()->get($id)['filename'];
+        unlink($inside);
+        file_put_contents($this->base.'/secret', 'keep me');
+        symlink($this->base.'/secret', $inside);
+        $this->archives()->delete($id);
+        $this->assertFalse(is_link($inside));
+        $this->assertFileExists($this->base.'/secret');
+    }
+
+    public function testRetentionPoolsManualAndScheduledAndKeepsThreeSafety(): void
+    {
+        $manual = [];
+        $safety = [];
+        for ($i = 0; $i < 4; $i++) {
+            $manual[] = $this->add($i % 2 ? 'scheduled' : 'manual');
+            $safety[] = $this->add('safety');
+        }
+        $import = $this->add('import');
+
+        $deleted = $this->archives()->applyRetention(2);
+
+        sort($deleted);
+        $expected = [$manual[0], $manual[1], $safety[0]];
+        sort($expected);
+        $this->assertSame($expected, $deleted);
+        $left = array_map(fn ($r) => (int) $r['id'], $this->archives()->all());
+        $this->assertSame([$import, $safety[3], $manual[3], $safety[2], $manual[2], $safety[1]], $left);
+        $this->assertCount(6, self::names($this->root.'/archives'));
+    }
+
+    public function testRetentionNeverDeletesTheExceptedArchive(): void
+    {
+        $old = $this->add('manual');
+        $this->clock -= 10; // the new archive's created_at is older than an existing one (clock skew)
+        $new = $this->add('manual');
+        $this->assertSame([$old], $this->archives()->applyRetention(1, $new));
+        $this->assertSame([$new], array_map(fn ($r) => (int) $r['id'], $this->archives()->all()));
+    }
+
+    public function testRetentionBelowOneKeepsOne(): void
+    {
+        $this->add('manual');
+        $b = $this->add('manual');
+        $this->archives()->applyRetention(0);
+        $this->assertSame([$b], array_map(fn ($r) => (int) $r['id'], $this->archives()->all()));
+    }
+
+    public function testNameRegexMatchesTheArchiveName(): void
+    {
+        $this->assertMatchesRegularExpression(ArchiveModel::NAME_REGEX, 'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx');
+        foreach (['lifeboat-20261124T120000Z-0123456789ABCDEF.zip.lbx', 'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx.part', 'x/lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx'] as $bad) {
+            $this->assertDoesNotMatchRegularExpression(ArchiveModel::NAME_REGEX, $bad);
+        }
+    }
+}

@@ -2,12 +2,24 @@
 namespace Kanboard\Plugin\Lifeboat;
 
 use Kanboard\Core\Plugin\Base;
+use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Model\BackupService;
+use Kanboard\Plugin\Lifeboat\Model\Environment;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
+use Kanboard\Plugin\Lifeboat\Model\Paths;
+use Kanboard\Plugin\Lifeboat\Model\SettingsModel;
 
 class Plugin extends Base
 {
     public function initialize(): void
     {
-        // Container keys, routes and hooks arrive with the tasks that use them.
+        // Routes and hooks arrive with the tasks that use them.
+        $this->container['lifeboatEnv'] = fn ($c) => new Environment($c);
+        $this->container['lifeboatPaths'] = fn ($c) => new Paths($c['lifeboatEnv']->dataDir().'/lifeboat');
+        $this->container['lifeboatArchives'] = fn ($c) => new ArchiveModel($c);
+        $this->container['lifeboatLog'] = fn ($c) => new LogModel($c);
+        $this->container['lifeboatSettings'] = fn ($c) => new SettingsModel($c);
+        $this->container['lifeboatBackup'] = fn ($c) => new BackupService($c);
     }
 
     public function getPluginName(): string        { return 'Lifeboat'; }

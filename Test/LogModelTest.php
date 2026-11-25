@@ -1,0 +1,95 @@
+<?php
+require_once __DIR__.'/support/LifeboatTestCase.php';
+
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
+
+/** lifeboat_log rows: never an absolute path or an oversized value; security actions also reach the system log. */
+class LogModelTest extends LifeboatTestCase
+{
+    private function logModel(): LogModel
+    {
+        return $this->container['lifeboatLog'];
+    }
+
+    public function testNoAbsolutePathsInDetail(): void
+    {
+        $this->logModel()->add('backup', 'ok', [
+            'path' => '/var/www/app/data/lifeboat/archives/x.zip.lbx',
+            'nested' => ['where' => '/etc/passwd', 'relative' => 'tasks/1/abc', 'deeper' => ['/root', 'ok']],
+            'big' => str_repeat('a', 513),
+            'edge' => str_repeat('b', 512),
+            'count' => 3,
+            'flag' => true,
+            'none' => null,
+            'name' => 'manual',
+        ], 4);
+
+        $rows = $this->logRows();
+        $this->assertCount(1, $rows);
+        $this->assertSame(4, (int) $rows[0]['user_id']);
+        $this->assertSame(['backup', 'ok'], [$rows[0]['action'], $rows[0]['outcome']]);
+        $this->assertGreaterThan(0, (int) $rows[0]['created_at']);
+        $detail = json_decode($rows[0]['detail'], true);
+        $this->assertSame([
+            'nested' => ['relative' => 'tasks/1/abc', 'deeper' => [1 => 'ok']],
+            'edge' => str_repeat('b', 512),
+            'count' => 3,
+            'flag' => true,
+            'none' => null,
+            'name' => 'manual',
+        ], $detail);
+        $this->assertStringNotContainsString('/var/www', $rows[0]['detail']);
+        $this->assertStringNotContainsString('/etc', $rows[0]['detail']);
+    }
+
+    public function testEmptyDetailIsAnEmptyObject(): void
+    {
+        $this->logModel()->add('backup', 'fail');
+        $this->assertSame('{}', $this->logRows()[0]['detail']);
+        $this->assertNull($this->logRows()[0]['user_id']);
+    }
+
+    public function testSecurityActionsAlsoGoToTheSystemLogger(): void
+    {
+        foreach (['restore', 'migrate', 'unlock', 'destination', 'key'] as $action) {
+            $this->logModel()->add($action, 'ok', ['secretish' => 'never in the system log line'], 1);
+        }
+        $this->logModel()->add('backup', 'ok', [], 1);
+
+        $lines = array_values(array_filter($this->log->lines, fn ($l) => str_starts_with($l[1], 'Lifeboat:')));
+        $this->assertSame([
+            ['info', 'Lifeboat: restore ok'],
+            ['info', 'Lifeboat: migrate ok'],
+            ['info', 'Lifeboat: unlock ok'],
+            ['info', 'Lifeboat: destination ok'],
+            ['info', 'Lifeboat: key ok'],
+        ], $lines);
+        $this->assertCount(6, $this->logRows());
+    }
+
+    public function testMalformedActionOrOutcomeRefused(): void
+    {
+        foreach ([['Backup now', 'ok'], ['backup', 'ok; rm'], [str_repeat('a', 33), 'ok']] as [$action, $outcome]) {
+            try {
+                $this->logModel()->add($action, $outcome);
+                $this->fail("accepted $action/$outcome");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertSame([], $this->logRows());
+    }
+
+    public function testSettingsDefaultsAndRoundTrip(): void
+    {
+        $settings = $this->container['lifeboatSettings'];
+        $this->assertSame('5', $settings->get('retention_local', '5'));
+        $settings->set('retention_local', '7');
+        $settings->set('retention_local', '8');
+        $this->assertSame('8', $settings->get('retention_local', '5'));
+        $settings->set('schedule', 'daily');
+        $this->assertSame('daily', $settings->get('schedule', ''));
+        $this->expectException(\InvalidArgumentException::class);
+        $settings->set('not_a_setting', 'x');
+    }
+}

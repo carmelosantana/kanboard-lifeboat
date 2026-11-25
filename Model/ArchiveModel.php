@@ -1,0 +1,132 @@
+<?php
+namespace Kanboard\Plugin\Lifeboat\Model;
+
+use Kanboard\Core\Base;
+use Kanboard\Plugin\Lifeboat\Core\Export\ExportResult;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+
+/**
+ * Container key `lifeboatArchives`: the lifeboat_archives list. An archive is addressed by its row id only; its
+ * file is the row's `filename` (checked against NAME_REGEX) directly under archives/, never a path from request
+ * input.
+ *
+ * Retention keeps the newest N of the manual and scheduled archives together, and the newest SAFETY_KEEP safety
+ * archives on their own. Imported archives are never removed by retention.
+ */
+class ArchiveModel extends Base
+{
+    public const TABLE = 'lifeboat_archives';
+    public const NAME_REGEX = '/^lifeboat-\d{8}T\d{6}Z-[0-9a-f]{16}\.zip\.lbx$/D';
+    public const KINDS = ['manual', 'safety', 'scheduled', 'import'];
+    public const KEY_KINDS = ['instance', 'passphrase'];
+    public const SAFETY_KEEP = 3;
+
+    /** Records an archive already in place under archives/ and answers its row id. */
+    public function register(ExportResult $r, string $kind, string $keyKind, ?int $userId): int
+    {
+        if (!in_array($kind, self::KINDS, true) || !in_array($keyKind, self::KEY_KINDS, true)) {
+            throw new \InvalidArgumentException('Unknown archive kind');
+        }
+        $name = basename($r->path);
+        $dir = realpath(dirname($r->path));
+        if (!preg_match(self::NAME_REGEX, $name) || $dir === false || $dir !== realpath($this->paths()->archives())) {
+            throw new \InvalidArgumentException('Not an archive under archives/');
+        }
+        $this->db->table(self::TABLE)->insert([
+            'archive_id' => $r->archiveId,
+            'filename' => $name,
+            'size' => $r->size,
+            'sha256' => $r->sha256,
+            'created_at' => $r->manifest->createdAt,
+            'kind' => $kind,
+            'key_kind' => $keyKind,
+            'includes_files' => $r->manifest->includesFiles ? 1 : 0,
+            'kanboard_version' => $r->manifest->kanboardVersion,
+            'engine' => $r->manifest->sourceEngine,
+            'created_by' => $userId,
+        ]);
+
+        return (int) $this->db->getLastId();
+    }
+
+    /** Every archive row, newest first. */
+    public function all(): array
+    {
+        return $this->db->table(self::TABLE)->desc('created_at')->desc('id')->findAll();
+    }
+
+    public function get(int $id): ?array
+    {
+        return $this->db->table(self::TABLE)->eq('id', $id)->findOne() ?: null;
+    }
+
+    /**
+     * The canonical path of archive $id: the row's filename must match NAME_REGEX, the entry must not be a
+     * symlink (lstat), and the resolved file must be a regular file directly inside realpath(archives/).
+     * Anything else is archive_invalid {archive: id}.
+     */
+    public function pathOf(int $id): string
+    {
+        $row = $this->get($id);
+        $dir = realpath($this->paths()->archives());
+        if ($row === null || $dir === false || !preg_match(self::NAME_REGEX, (string) $row['filename'])) {
+            throw new LifeboatException('archive_invalid', ['archive' => $id]);
+        }
+        $path = $dir.'/'.$row['filename'];
+        clearstatcache(true, $path);
+        $real = realpath($path);
+        if (is_link($path) || $real === false || $real !== $path || dirname($real) !== $dir || !is_file($real)) {
+            throw new LifeboatException('archive_invalid', ['archive' => $id]);
+        }
+
+        return $real;
+    }
+
+    /** Deletes the archive's file (a symlink itself, never its target) and its row. A missing file is fine. */
+    public function delete(int $id): void
+    {
+        $row = $this->get($id);
+        if ($row === null) {
+            return;
+        }
+        $dir = realpath($this->paths()->archives());
+        if ($dir !== false && preg_match(self::NAME_REGEX, (string) $row['filename'])) {
+            $path = $dir.'/'.$row['filename'];
+            if (is_link($path) || is_file($path)) {
+                @unlink($path);
+            }
+        }
+        $this->db->table(self::TABLE)->eq('id', $id)->remove();
+    }
+
+    /**
+     * Keeps the newest max(1, $keep) manual and scheduled archives (one pool) and the newest SAFETY_KEEP safety
+     * archives; deletes the rest, file and row, and answers their ids. $except (the archive a run just created)
+     * is never deleted and counts towards its pool's limit.
+     *
+     * @return int[]
+     */
+    public function applyRetention(int $keep, ?int $except = null): array
+    {
+        $deleted = [];
+        foreach ([[['manual', 'scheduled'], max(1, $keep)], [['safety'], self::SAFETY_KEEP]] as [$kinds, $limit]) {
+            $ids = array_map('intval', $this->db->table(self::TABLE)
+                ->in('kind', $kinds)->desc('created_at')->desc('id')->findAllByColumn('id'));
+            if ($except !== null && in_array($except, $ids, true)) {
+                $ids = array_values(array_diff($ids, [$except]));
+                $limit--;
+            }
+            foreach (array_slice($ids, max(0, $limit)) as $id) {
+                $this->delete($id);
+                $deleted[] = $id;
+            }
+        }
+
+        return $deleted;
+    }
+
+    private function paths(): Paths
+    {
+        return $this->container['lifeboatPaths'];
+    }
+}
