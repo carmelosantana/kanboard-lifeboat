@@ -22,6 +22,8 @@ final class EntryPolicy
     public const EXECUTABLE_EXTENSIONS = [
         'php', 'phtml', 'phar', 'phps', 'cgi', 'pl', 'sh', 'htaccess',
         'php3', 'php4', 'php5', 'php7', 'php8', 'pht', 'phpt', 'shtml',
+        // Other server handlers, for an attachments directory served directly (attachment names carry no extension).
+        'fcgi', 'py', 'jsp', 'jspx', 'asp', 'aspx', 'asa', 'ashx', 'cfm', 'shtm', 'stm',
     ];
     public const EXECUTABLE_NAMES = ['.htaccess', '.htpasswd', '.user.ini', 'web.config'];
 

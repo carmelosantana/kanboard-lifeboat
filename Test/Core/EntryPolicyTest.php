@@ -136,6 +136,8 @@ class EntryPolicyTest extends TestCase
             'files/X.PHP', 'files/tasks/1/shell.Php',          // case
             'files/x.php.jpg', 'files/x.phtml.txt',             // a handler matching any extension segment
             'files/x.php5', 'files/x.pht', 'files/.user.ini',   // other PHP-run names
+            'files/x.fcgi', 'files/x.py', 'files/x.jsp', 'files/x.jspx', 'files/x.asp', 'files/x.aspx', 'files/x.asa',
+            'files/x.ashx', 'files/x.cfm', 'files/x.shtm', 'files/x.stm',   // other server handlers (codex review)
         ];
         foreach ($names as $name) {
             self::assertRefused(fn () => $policy->check($name), 'executable');
