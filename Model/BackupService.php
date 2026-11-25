@@ -305,11 +305,15 @@ class BackupService extends Base
         return $bytes;
     }
 
-    /** @return int[] archives retention deleted; a retention failure is logged, never fails the backup */
+    /** @return int[] archives retention deleted (also on a partial pass); a retention failure is logged, never fails the backup */
     private function retention(int $id, ?int $userId): array
     {
         try {
             return $this->archives()->applyRetention($this->settings()->retentionLocal(), $id);
+        } catch (RetentionIncomplete $e) {
+            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e), 'failed' => $e->failed], $userId);
+
+            return $e->deleted;
         } catch (\Throwable $e) {
             $this->safeLog('retention', 'fail', ['code' => self::errorCode($e)], $userId);
 

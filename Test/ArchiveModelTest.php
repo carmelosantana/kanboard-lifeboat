@@ -5,6 +5,7 @@ use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
 use Kanboard\Plugin\Lifeboat\Core\Export\ExportResult;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Model\RetentionIncomplete;
 
 /** The archive list: rows addressed by id only, paths resolved inside archives/, and retention per kind. */
 class ArchiveModelTest extends LifeboatTestCase
@@ -202,6 +203,44 @@ class ArchiveModelTest extends LifeboatTestCase
         $new = $this->add('manual');
         $this->assertSame([$old], $this->archives()->applyRetention(1, $new));
         $this->assertSame([$new], array_map(fn ($r) => (int) $r['id'], $this->archives()->all()));
+    }
+
+    public function testRetentionGoesPastAnUndeletableArchive(): void
+    {
+        // Kills: one undeletable file stopping the loop, so older archives and the safety pool are never trimmed.
+        $model = new class ($this->container) extends ArchiveModel {
+            public array $stuck = [];
+
+            public function delete(int $id): void
+            {
+                if (in_array($id, $this->stuck, true)) {
+                    throw new \RuntimeException('Cannot remove the archive file');
+                }
+                parent::delete($id);
+            }
+        };
+        unset($this->container['lifeboatArchives']);
+        $this->container['lifeboatArchives'] = $model;
+        $m0 = $this->add('manual');
+        $m1 = $this->add('manual');
+        $m2 = $this->add('manual');
+        $s = [];
+        for ($i = 0; $i < 4; $i++) {
+            $s[] = $this->add('safety');
+        }
+        $model->stuck = [$m1]; // newest candidate first: the undeletable one is ahead of the deletable $m0
+
+        try {
+            $model->applyRetention(1);
+            $this->fail('a retention that left an archive behind reported success');
+        } catch (RetentionIncomplete $e) {
+            $this->assertSame([$m0, $s[0]], $e->deleted);
+            $this->assertSame([$m1], $e->failed);
+            $this->assertStringNotContainsString('/', $e->getMessage());
+            $this->assertInstanceOf(\RuntimeException::class, $e->getPrevious());
+        }
+        $left = array_map(fn ($r) => (int) $r['id'], $model->all());
+        $this->assertSame([$s[3], $s[2], $s[1], $m2, $m1], $left);
     }
 
     public function testRetentionBelowOneKeepsOne(): void

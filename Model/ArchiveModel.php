@@ -112,11 +112,17 @@ class ArchiveModel extends Base
      * archives; deletes the rest, file and row, and answers their ids. $except (the archive a run just created)
      * is never deleted and counts towards its pool's limit.
      *
+     * Every candidate is tried: one that cannot be deleted is skipped, and after the pass RetentionIncomplete
+     * carries the ids deleted and the ids left behind.
+     *
      * @return int[]
+     * @throws RetentionIncomplete
      */
     public function applyRetention(int $keep, ?int $except = null): array
     {
         $deleted = [];
+        $failed = [];
+        $first = null;
         foreach ([[['manual', 'scheduled'], max(1, $keep)], [['safety'], self::SAFETY_KEEP]] as [$kinds, $limit]) {
             $ids = array_map('intval', $this->db->table(self::TABLE)
                 ->in('kind', $kinds)->desc('created_at')->desc('id')->findAllByColumn('id'));
@@ -125,9 +131,17 @@ class ArchiveModel extends Base
                 $limit--;
             }
             foreach (array_slice($ids, max(0, $limit)) as $id) {
-                $this->delete($id);
-                $deleted[] = $id;
+                try {
+                    $this->delete($id);
+                    $deleted[] = $id;
+                } catch (\Throwable $e) {
+                    $failed[] = $id;
+                    $first ??= $e;
+                }
             }
+        }
+        if ($failed !== []) {
+            throw new RetentionIncomplete($deleted, $failed, $first);
         }
 
         return $deleted;

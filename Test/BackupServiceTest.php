@@ -10,6 +10,7 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
+use Kanboard\Plugin\Lifeboat\Model\RetentionIncomplete;
 
 /**
  * BackupService on Kanboard's in-memory test database: lock, sweep, export to archives/<name>.part, rename,
@@ -75,6 +76,24 @@ class BackupServiceTest extends LifeboatTestCase
         $actions = array_map(fn ($r) => $r['action'].' '.$r['outcome'], $this->logRows());
         $this->assertSame(['retention fail', 'backup ok'], $actions);
         $this->assertSame('{"code":"error"}', $this->logRows()[0]['detail']);
+    }
+
+    public function testPartialRetentionLogsWhatWasDeletedAndWhatFailed(): void
+    {
+        unset($this->container['lifeboatArchives']);
+        $this->container['lifeboatArchives'] = new class ($this->container) extends ArchiveModel {
+            public function applyRetention(int $keep, ?int $except = null): array
+            {
+                throw new RetentionIncomplete([4, 2], [3], new \RuntimeException('Cannot remove the archive file'));
+            }
+        };
+
+        $this->service()->create(false, null, 'manual', 1);
+
+        $rows = $this->logRows();
+        $this->assertSame(['retention fail', 'backup ok'], array_map(fn ($r) => $r['action'].' '.$r['outcome'], $rows));
+        $this->assertSame('{"code":"error","failed":[3]}', $rows[0]['detail']);
+        $this->assertSame([4, 2], json_decode($rows[1]['detail'], true)['retention_deleted']);
     }
 
     public function testStalePartsFromAKilledRunAreRemoved(): void
