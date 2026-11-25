@@ -34,7 +34,8 @@ class Reauth extends Base
         if ($user === null) {
             return 'none';
         }
-        if ((int) $user['is_ldap_user'] === 0 && (string) $user['password'] !== '') {
+        // Mirrors core's DatabaseAuth (ruling R27): an LDAP or SSO-only user's stale local hash is not a password.
+        if ((int) $user['is_ldap_user'] === 0 && (int) $user['disable_login_form'] === 0 && (string) $user['password'] !== '') {
             return 'password';
         }
         if ((int) $user['twofactor_activated'] === 1) {
@@ -47,33 +48,52 @@ class Reauth extends Base
     /** Returns when $secret proves $userId's identity; otherwise throws reauth_required. */
     public function verify(int $userId, #[\SensitiveParameter] string $secret): void
     {
+        $since = time() - self::THROTTLE_WINDOW;
         try {
-            $failures = (int) $this->db->table(LogModel::TABLE)->eq('action', 'reauth')->eq('outcome', 'fail')
-                ->eq('user_id', $userId)->gte('created_at', time() - self::THROTTLE_WINDOW)->count();
+            $failures = $this->countRows('fail', $userId, $since);
         } catch (\Throwable $e) {
             throw new LifeboatException('reauth_required', [], $e);
         }
         if ($failures >= self::THROTTLE_MAX) {
-            $this->record('throttled', [], $userId, false);
+            try {
+                if ($this->countRows('throttled', $userId, $since) === 0) {
+                    $this->log()->add('reauth', 'throttled', [], $userId);
+                }
+            } catch (\Throwable) {
+            }
             throw new LifeboatException('reauth_required', ['reason' => 'throttled']);
         }
 
         $user = $this->user($userId);
         $mode = self::modeOf($user);
-        $reason = match (true) {
+        $refused = match (true) {
             $user === null => 'unknown_user',
             (int) $user['is_active'] !== 1 => 'inactive',
             $mode === 'none' => 'no_method',
-            $mode === 'password' && !password_verify($secret, (string) $user['password']) => 'wrong',
-            $mode === 'totp' && !$this->totpValid((string) $user['twofactor_secret'], $secret) => 'wrong',
             default => null,
         };
-
-        if ($reason !== null) {
-            $this->record('fail', ['mode' => $mode, 'reason' => $reason], $userId, true);
-            throw new LifeboatException('reauth_required', ['reason' => $reason]);
+        if ($refused !== null) {
+            $this->failClosed(fn () => $this->log()->add('reauth', 'fail', ['mode' => $mode, 'reason' => $refused], $userId));
+            throw new LifeboatException('reauth_required', ['reason' => $refused]);
         }
-        $this->record('ok', ['mode' => $mode], $userId, true);
+
+        // The fail row is written before the secret is looked at, so a concurrent attempt already counts it;
+        // a success turns this same row into the ok row.
+        $detail = ['mode' => $mode, 'reason' => 'wrong'];
+        $rowId = $this->failClosed(fn () => $this->log()->pending('reauth', 'fail', $detail, $userId));
+        $valid = $mode === 'password'
+            ? password_verify($secret, (string) $user['password'])
+            : $this->totpValid((string) $user['twofactor_secret'], $secret);
+
+        if (!$valid) {
+            try {
+                $this->log()->settle($rowId, 'fail', $detail);
+            } catch (\Throwable) {
+                // The row already says fail; only the system-log line is lost.
+            }
+            throw new LifeboatException('reauth_required', ['reason' => 'wrong']);
+        }
+        $this->failClosed(fn () => $this->log()->settle($rowId, 'ok', ['mode' => $mode]));
     }
 
     public function webRestoreAllowed(): bool
@@ -107,21 +127,30 @@ class Reauth extends Base
         }
     }
 
-    /** Writes a reauth row; a required row that cannot be written fails closed with reauth_required. */
-    private function record(string $outcome, array $detail, int $userId, bool $required): void
+    /** Runs a required log write; when it fails the answer is reauth_required. */
+    private function failClosed(callable $write): mixed
     {
         try {
-            $this->container['lifeboatLog']->add('reauth', $outcome, $detail, $userId);
+            return $write();
         } catch (\Throwable $e) {
-            if ($required) {
-                throw new LifeboatException('reauth_required', ['reason' => 'log'], $e);
-            }
+            throw new LifeboatException('reauth_required', ['reason' => 'log'], $e);
         }
+    }
+
+    private function countRows(string $outcome, int $userId, int $since): int
+    {
+        return (int) $this->db->table(LogModel::TABLE)->eq('action', 'reauth')->eq('outcome', $outcome)
+            ->eq('user_id', $userId)->gte('created_at', $since)->count();
+    }
+
+    private function log(): LogModel
+    {
+        return $this->container['lifeboatLog'];
     }
 
     private function user(int $userId): ?array
     {
-        $user = $this->db->table('users')->columns('id', 'is_active', 'is_ldap_user', 'password', 'twofactor_activated', 'twofactor_secret')
+        $user = $this->db->table('users')->columns('id', 'is_active', 'is_ldap_user', 'disable_login_form', 'password', 'twofactor_activated', 'twofactor_secret')
             ->eq('id', $userId)->findOne();
 
         return is_array($user) ? $user : null;

@@ -68,6 +68,25 @@ class LogModelTest extends LifeboatTestCase
         $this->assertCount(7, $this->logRows());
     }
 
+    public function testPendingRowSettlesLater(): void
+    {
+        $id = $this->logModel()->pending('reauth', 'fail', ['mode' => 'password', 'reason' => 'wrong', 'where' => '/etc'], 3);
+        $this->assertSame([], $this->log->lines, 'a pending row is not announced');
+        $row = $this->logRows()[0];
+        $this->assertSame($id, (int) $row['id']);
+        $this->assertSame(['fail', 3], [$row['outcome'], (int) $row['user_id']]);
+        $this->assertSame(['mode' => 'password', 'reason' => 'wrong'], json_decode($row['detail'], true));
+
+        $this->logModel()->settle($id, 'ok', ['mode' => 'password']);
+        $row = $this->logRows()[0];
+        $this->assertSame(['reauth', 'ok', '{"mode":"password"}'], [$row['action'], $row['outcome'], $row['detail']]);
+        $this->assertSame([['info', 'Lifeboat: reauth ok']], $this->log->lines);
+        $this->assertCount(1, $this->logRows());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->logModel()->settle($id, 'ok; drop', []);
+    }
+
     public function testARowThatCannotBeWrittenThrows(): void
     {
         // PicoDb turns a constraint failure (SQLSTATE 23000) into a false return, not an exception.

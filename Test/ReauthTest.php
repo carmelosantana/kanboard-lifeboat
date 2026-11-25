@@ -154,6 +154,11 @@ class ReauthTest extends LifeboatTestCase
         $this->assertCount(1, $this->reauthRows($id, 'throttled'));
         $this->assertCount(0, $this->reauthRows($id, 'ok'));
 
+        // `throttled` is logged at most once per user per window (ruling R24's rule, applied per user).
+        self::assertReauthRequired(fn () => $this->reauth()->verify($id, 'guess-again'), 'still throttled');
+        $this->assertCount(1, $this->reauthRows($id, 'throttled'));
+        $this->assertCount(5, $this->reauthRows($id, 'fail'));
+
         // Another user's failures are their own.
         $this->reauth()->verify($other, self::PASSWORD);
 
@@ -162,6 +167,76 @@ class ReauthTest extends LifeboatTestCase
             ->update(['created_at' => time() - Reauth::THROTTLE_WINDOW - 1]);
         $this->reauth()->verify($id, self::PASSWORD);
         $this->assertCount(1, $this->reauthRows($id, 'ok'));
+    }
+
+    public function testDisabledLoginFormIsNotAPasswordUser(): void
+    {
+        // Core's DatabaseAuth refuses disable_login_form = 1; a stale local hash must not unlock restore here.
+        $secret = GoogleAuthenticator::generateRandom();
+        $sso2fa = $this->user('sso-2fa-admin', ['disable_login_form' => 1, 'twofactor_activated' => 1, 'twofactor_secret' => $secret]);
+        $this->assertSame('totp', $this->reauth()->mode($sso2fa));
+        self::assertReauthRequired(fn () => $this->reauth()->verify($sso2fa, self::PASSWORD), 'stale password, 2FA on');
+        $this->reauth()->verify($sso2fa, self::totpCode($secret));
+
+        $sso = $this->user('sso-admin', ['disable_login_form' => 1]);
+        $this->assertSame('none', $this->reauth()->mode($sso));
+        self::assertReauthRequired(fn () => $this->reauth()->verify($sso, self::PASSWORD), 'stale password, no 2FA');
+    }
+
+    public function testFailRowIsWrittenBeforeTheSecretIsChecked(): void
+    {
+        $secret = GoogleAuthenticator::generateRandom();
+        $id = $this->user('burst-admin', ['is_ldap_user' => 1, 'password' => '', 'twofactor_activated' => 1, 'twofactor_secret' => $secret]);
+        for ($i = 0; $i < Reauth::THROTTLE_MAX - 1; $i++) {
+            $this->container['db']->table('lifeboat_log')->insert(['created_at' => time(), 'user_id' => $id, 'action' => 'reauth', 'outcome' => 'fail', 'detail' => '{}']);
+        }
+
+        // A provider that, mid-check, runs a second ("concurrent") verify for the same user. The first attempt's
+        // pending fail row is the fifth, so the second is throttled before its secret is looked at.
+        $provider = new class($this->container) extends \Kanboard\Auth\TotpAuth {
+            public ?string $nested = null;
+            public int $calls = 0;
+            public int $failsSeen = -1;
+            public int $userId = 0;
+
+            public function getName()
+            {
+                return 'Lifeboat test burst provider';
+            }
+
+            public function authenticate()
+            {
+                if ($this->calls++ === 0) {
+                    $this->failsSeen = $this->db->table('lifeboat_log')->eq('action', 'reauth')->eq('outcome', 'fail')
+                        ->eq('user_id', $this->userId)->count();
+                    try {
+                        $this->container['lifeboatReauth']->verify($this->userId, '123456');
+                        $this->nested = 'accepted';
+                    } catch (LifeboatException $e) {
+                        $this->nested = $e->code();
+                    }
+                }
+
+                return true;
+            }
+        };
+        $provider->userId = $id;
+        $this->container['authenticationManager']->register($provider);
+
+        $this->reauth()->verify($id, '654321');
+        $this->assertSame(5, $provider->failsSeen, 'the pending row counts while the secret is checked');
+        $this->assertSame('reauth_required', $provider->nested);
+        $this->assertSame(1, $provider->calls, 'the throttled attempt never reached the provider');
+
+        // On success the pending row becomes the ok row.
+        $this->assertCount(4, $this->reauthRows($id, 'fail'));
+        $ok = $this->reauthRows($id, 'ok');
+        $this->assertCount(1, $ok);
+        $this->assertSame(['mode' => 'totp'], json_decode($ok[0]['detail'], true));
+        $this->assertCount(1, $this->reauthRows($id, 'throttled'));
+        $this->assertSame(1, count(array_filter($this->log->lines, fn ($l) => $l[1] === 'Lifeboat: reauth ok')));
+        $this->assertSame(0, count(array_filter($this->log->lines, fn ($l) => $l[1] === 'Lifeboat: reauth fail')),
+            'a success is never announced as a failure');
     }
 
     public function testFailsClosedWhenTheLogCannotBeWritten(): void

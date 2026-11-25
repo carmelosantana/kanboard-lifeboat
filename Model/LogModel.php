@@ -20,24 +20,72 @@ class LogModel extends Base
 
     public function add(string $action, string $outcome, array $detail = [], ?int $userId = null): void
     {
-        if (!preg_match('/^[a-z_]{1,32}$/D', $action) || !preg_match('/^[a-z_]{1,16}$/D', $outcome)) {
-            throw new \InvalidArgumentException('Malformed log action or outcome');
+        $this->insert($action, $outcome, $detail, $userId);
+        $this->announce($action, $outcome);
+    }
+
+    /**
+     * Writes a row now, with the outcome to keep if the caller never gets further (a pessimistic `fail`), without
+     * announcing it to the system logger; settle() later sets the real outcome and announces that. Answers the
+     * row id. Throws, like add(), when the row cannot be written.
+     */
+    public function pending(string $action, string $outcome, array $detail, ?int $userId): int
+    {
+        $this->insert($action, $outcome, $detail, $userId);
+        $id = (int) $this->db->getLastId();
+        if ($id < 1) {
+            throw new \RuntimeException('Cannot read the log row id');
         }
-        $clean = self::clean($detail);
+
+        return $id;
+    }
+
+    /** Sets a pending row's outcome and detail, then announces it; throws when the row cannot be updated. */
+    public function settle(int $id, string $outcome, array $detail = []): void
+    {
+        self::assertNames('reauth', $outcome);
+        $row = $this->db->table(self::TABLE)->columns('action')->eq('id', $id)->findOne();
+        if (!is_array($row) || !$this->db->table(self::TABLE)->eq('id', $id)->update(['outcome' => $outcome, 'detail' => self::encode($detail)])) {
+            throw new \RuntimeException('Cannot update the log row');
+        }
+        $this->announce((string) $row['action'], $outcome);
+    }
+
+    private function insert(string $action, string $outcome, array $detail, ?int $userId): void
+    {
+        self::assertNames($action, $outcome);
         $inserted = $this->db->table(self::TABLE)->insert([
             'created_at' => time(),
             'user_id' => $userId,
             'action' => $action,
             'outcome' => $outcome,
-            'detail' => $clean === [] ? '{}' : json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
+            'detail' => self::encode($detail),
         ]);
         if (!$inserted) {
             // PicoDb answers false instead of throwing on a constraint error (SQLSTATE 23000).
             throw new \RuntimeException('Cannot write the log row');
         }
+    }
+
+    private function announce(string $action, string $outcome): void
+    {
         if (in_array($action, self::SECURITY_ACTIONS, true)) {
             $this->logger->info('Lifeboat: '.$action.' '.$outcome);
         }
+    }
+
+    private static function assertNames(string $action, string $outcome): void
+    {
+        if (!preg_match('/^[a-z_]{1,32}$/D', $action) || !preg_match('/^[a-z_]{1,16}$/D', $outcome)) {
+            throw new \InvalidArgumentException('Malformed log action or outcome');
+        }
+    }
+
+    private static function encode(array $detail): string
+    {
+        $clean = self::clean($detail);
+
+        return $clean === [] ? '{}' : json_encode($clean, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
     }
 
     private static function clean(array $detail): array
