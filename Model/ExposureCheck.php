@@ -56,7 +56,7 @@ class ExposureCheck extends Base
     public function probe(string $applicationUrl, string $filename): string
     {
         $base = self::base($applicationUrl);
-        if ($base === null || !function_exists('curl_init') || !preg_match(ArchiveModel::NAME_REGEX, $filename)) {
+        if ($base === null || !$this->curlAvailable() || !preg_match(ArchiveModel::NAME_REGEX, $filename)) {
             return self::UNKNOWN;
         }
         $ch = curl_init($base.'/data/lifeboat/archives/'.rawurlencode($filename));
@@ -81,6 +81,12 @@ class ExposureCheck extends Base
         }
 
         return $status === 200 ? self::SERVED : self::NOT_SERVED;
+    }
+
+    /** False when PHP has no curl extension: then nothing can be checked (UNKNOWN), and the Backups tab says why. */
+    public function curlAvailable(): bool
+    {
+        return function_exists('curl_init');
     }
 
     /** The application URL without its trailing slash, or null when it is not an http(s) URL. */

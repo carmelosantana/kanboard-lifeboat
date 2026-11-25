@@ -27,6 +27,11 @@ use Pimple\Container;
  * An archive is a lifeboat_archives id, or the bare file name of an archive dropped into DATA_DIR/lifeboat/import/
  * (the archive-name pattern, a regular file directly in that directory, never a symlink or a path).
  *
+ * Decision 17: a file that is not an encrypted archive (no LBX1 header: a zip built or repaired by hand) is
+ * unencrypted_untrusted, before anything is decrypted or written, unless the caller passes $trustUnencrypted
+ * (only `./cli lifeboat:restore --trust-unencrypted` does). A trusted plain zip is copied into tmp/ and opened
+ * like a decrypted one; its restore log rows carry `trust_unencrypted: true`.
+ *
  * restore() holds run.lock from start to end, so no backup sweeps its tmp/ files and the unlock code cannot open
  * the lease while it runs. In order:
  *  1. pre-flight: free disk for twice the archive, decrypt into tmp/ (0600), open with the EntryPolicy, check
@@ -61,13 +66,14 @@ class RestoreService extends Base
     private static array $inFlight = [];
     private static bool $shutdownRegistered = false;
 
-    /** @var ?\Closure(): bool */
+    /** @var ?\Closure(): ?bool */
     private readonly ?\Closure $exposed;
     /** @var ?\Closure(string): (int|float|false) */
     private readonly ?\Closure $freeBytes;
 
     /**
-     * @param ?callable(): bool $exposed the exposure probe for the files_in_webroot warning (ruling R4, Task 13)
+     * @param ?callable(): ?bool $exposed the exposure probe for the files_in_webroot warning (ruling R4, Task 13);
+     *     null: could not check
      * @param ?\Closure(string): (int|float|false) $freeBytes free bytes under a directory; disk_free_space()
      */
     public function __construct(Container $container, ?callable $exposed = null, ?\Closure $freeBytes = null)
@@ -78,7 +84,7 @@ class RestoreService extends Base
     }
 
     /** Pre-flight only: decrypts and checks the archive, writes nothing outside tmp/ (emptied again), takes no lease. */
-    public function preflight(int|string $archiveRef, ?Key $key): PreflightReport
+    public function preflight(int|string $archiveRef, ?Key $key, bool $trustUnencrypted = false): PreflightReport
     {
         $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
         $tmp = null;
@@ -86,7 +92,7 @@ class RestoreService extends Base
         try {
             $tmp = $this->tempFiles();
             $tmp->sweep();
-            $open = $this->open($archiveRef, $key, $tmp);
+            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted);
 
             return $open['report'];
         } finally {
@@ -96,6 +102,40 @@ class RestoreService extends Base
             $tmp?->sweep();
             RunLock::release($lock);
         }
+    }
+
+    /** True when the archive starts with the LBX1 header (Decision 17); a plain zip or anything else is false. */
+    public function encrypted(int|string $archiveRef): bool
+    {
+        $fh = @fopen($this->resolve($archiveRef), 'rb');
+        if ($fh === false) {
+            throw new LifeboatException('archive_invalid', ['archive' => self::label($archiveRef)]);
+        }
+        try {
+            return fread($fh, strlen(Header::MAGIC)) === Header::MAGIC;
+        } finally {
+            fclose($fh);
+        }
+    }
+
+    /**
+     * The key someone typed for an archive (web form or CLI stdin): a passphrase, or an instance key as 64 hex
+     * (whitespace ignored); null for neither. Malformed hex is key_missing.
+     */
+    public function keyFrom(int|string $archiveRef, #[\SensitiveParameter] ?string $passphrase, #[\SensitiveParameter] ?string $hex): ?Key
+    {
+        if ($passphrase !== null && $passphrase !== '') {
+            return $this->passphraseKey($archiveRef, $passphrase);
+        }
+        $hex = preg_replace('/\s+/', '', (string) $hex);
+        if ($hex === '') {
+            return null;
+        }
+        if (!preg_match('/^[0-9a-fA-F]{64}$/D', $hex)) {
+            throw new LifeboatException('key_missing');
+        }
+
+        return Key::instance((string) hex2bin($hex));
     }
 
     /** The key for a passphrase archive: PBKDF2 over the salt and iterations in that archive's header. */
@@ -120,8 +160,9 @@ class RestoreService extends Base
      * @param ?callable(string): void $onPhase told each phase as it starts (preflight, safety, lease, stage, copy,
      *     files, sessions), for the progress display; first called once the run lock is held, never when it is
      *     not (ruling R29); whatever it throws is ignored
+     * @param bool $trustUnencrypted accept a plain zip (Decision 17: CLI --trust-unencrypted only); logged
      */
-    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null): RestoreReport
+    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, bool $trustUnencrypted = false): RestoreReport
     {
         $enter = static function (string $next) use (&$phase, $onPhase): void {
             $phase = $next;
@@ -147,13 +188,17 @@ class RestoreService extends Base
         $leased = false;
         $committing = false;
         $undo = [];
+        $trusted = [];
         try {
             $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
             $enter('preflight');
+            if ($trustUnencrypted && !$this->encrypted($archiveRef)) {
+                $trusted = ['trust_unencrypted' => true];
+            }
             $tmp = $this->tempFiles();
             $tmp->sweep();
             $run = self::track($tmp);
-            $open = $this->open($archiveRef, $key, $tmp);
+            $open = $this->open($archiveRef, $key, $tmp, $trustUnencrypted);
             /** @var Manifest $m */
             $m = $open['manifest'];
             /** @var PreflightReport $preflight */
@@ -222,7 +267,7 @@ class RestoreService extends Base
                 'skipped_tables' => $report->skippedTables,
                 'files' => $restored,
                 'warnings' => $warnings,
-            ], $userId);
+            ] + $trusted, $userId);
 
             return $report;
         } catch (\Throwable $e) {
@@ -233,7 +278,7 @@ class RestoreService extends Base
             if ($leased) {
                 $detail['lease'] = $this->settleLease($phase, $committing, $undo) ? 'released' : 'held';
             }
-            $this->safeLog('fail', $detail + $undo, $userId);
+            $this->safeLog('fail', $detail + $undo + $trusted, $userId);
             throw $e;
         } finally {
             Lease::disown();
@@ -337,22 +382,30 @@ class RestoreService extends Base
      *
      * @return array{reader: ArchiveReader, manifest: Manifest, report: PreflightReport}
      */
-    private function open(int|string $archiveRef, ?Key $key, TempFiles $tmp): array
+    private function open(int|string $archiveRef, ?Key $key, TempFiles $tmp, bool $trustUnencrypted): array
     {
+        $encrypted = $this->encrypted($archiveRef);
+        if (!$encrypted && !$trustUnencrypted) {
+            throw new LifeboatException('unencrypted_untrusted');
+        }
         $path = $this->resolve($archiveRef);
         clearstatcache(true, $path);
         $disk = Preflight::diskSpace((int) filesize($path), $tmp->dir(), $this->freeBytes);
         $plain = $tmp->create('.zip');
         $header = null;
-        ArchiveCipher::decrypt($path, $plain, function (Header $h) use ($key, &$header): Key {
-            $header = $h;
+        if ($encrypted) {
+            ArchiveCipher::decrypt($path, $plain, function (Header $h) use ($key, &$header): Key {
+                $header = $h;
 
-            return $key ?? $this->instanceKey($h);
-        });
+                return $key ?? $this->instanceKey($h);
+            });
+        } else {
+            self::copyPlain($path, $plain);
+        }
         $reader = ArchiveReader::open($plain, new EntryPolicy(freeBytes: $this->freeBytes));
         try {
             $m = $reader->manifest();
-            if (!$header instanceof Header || !hash_equals(bin2hex($header->archiveId), $m->archiveId)) {
+            if ($encrypted && (!$header instanceof Header || !hash_equals(bin2hex($header->archiveId), $m->archiveId))) {
                 throw new LifeboatException('archive_invalid', ['rule' => 'archive_id']);
             }
             $env = $this->env();
@@ -365,6 +418,25 @@ class RestoreService extends Base
         }
 
         return ['reader' => $reader, 'manifest' => $m, 'report' => $report];
+    }
+
+    /** Copies a trusted plain zip into its tmp/ file (0600), so the restore never reads a file others can change. */
+    private static function copyPlain(string $from, string $to): void
+    {
+        $in = @fopen($from, 'rb');
+        $out = @fopen($to, 'wb');
+        try {
+            if ($in === false || $out === false || stream_copy_to_stream($in, $out) === false || !fflush($out)) {
+                throw new LifeboatException('archive_invalid', ['reason' => 'io']);
+            }
+        } finally {
+            if ($in !== false) {
+                fclose($in);
+            }
+            if ($out !== false) {
+                fclose($out);
+            }
+        }
     }
 
     /** The instance key for an archive with no key given: key_missing for a passphrase archive or a fresh install. */
@@ -481,7 +553,8 @@ class RestoreService extends Base
         }
     }
 
-    private static function errorCode(\Throwable $e): string
+    /** The frozen code for a failure: never the exception's own message (a PDOException can carry row values). */
+    public static function errorCode(\Throwable $e): string
     {
         return match (true) {
             $e instanceof LifeboatException => $e->code(),

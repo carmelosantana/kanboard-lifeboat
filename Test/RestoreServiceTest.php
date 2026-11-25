@@ -173,6 +173,29 @@ class RestoreServiceTest extends LifeboatTestCase
         $this->assertUntouched('changed title', 1);
     }
 
+    /** Decision 17: a plain zip is unencrypted_untrusted for every caller that does not pass the trust flag (the web never does). */
+    public function testPlainZipNeedsTheTrustFlag(): void
+    {
+        $id = $this->backup();
+        $name = 'lifeboat-20261125T120000Z-00112233445566ff.zip.lbx';
+        $store = new KeyStore($this->root, null);
+        ArchiveCipher::decrypt($this->container['lifeboatArchives']->pathOf($id), $this->container['lifeboatPaths']->import().'/'.$name, fn () => Key::instance($store->instanceKey()));
+        $this->setTitle('changed title');
+
+        $this->assertFalse($this->service()->encrypted($name));
+        $this->assertTrue($this->service()->encrypted($id));
+        self::assertCode('unencrypted_untrusted', fn () => $this->service()->preflight($name, null));
+        self::assertCode('unencrypted_untrusted', fn () => $this->service()->restore($name, Key::instance(random_bytes(32)), [], 1));
+        $this->assertUntouched('changed title', 1);
+        $this->assertSame('{"code":"unencrypted_untrusted","phase":"preflight"}', $this->lastLog()['detail']);
+
+        $this->service()->restore($name, null, [], 1, null, null, true);
+        $this->assertSame('archived title', $this->title());
+        $detail = json_decode($this->lastLog()['detail'], true);
+        $this->assertSame(['restore', 'ok', true], [$this->lastLog()['action'], $this->lastLog()['outcome'], $detail['trust_unencrypted']]);
+        $this->assertSame([], self::names($this->root.'/tmp'), 'the plain copy in tmp/ is gone');
+    }
+
     public function testPassphraseArchiveNeedsItsPassphrase(): void
     {
         $id = $this->backup('correct horse');

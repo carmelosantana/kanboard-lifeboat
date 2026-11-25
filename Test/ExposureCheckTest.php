@@ -240,5 +240,32 @@ class ExposureCheckTest extends LifeboatControllerCase
         $checks = array_column($this->container['lifeboatRestore']->preflight($id, null)->checks, null, 'id');
         $this->assertTrue($checks['files_in_webroot']['ok']);
         $this->assertCount(3, $this->exposure->probes, 'the pre-flight reused the recent result');
+
+        // Could not check: a distinct warning, not a pass (carry from Task 13).
+        $this->exposure->state = ExposureCheck::UNKNOWN;
+        $this->exposure->status(true);
+        $checks = array_column($this->container['lifeboatRestore']->preflight($id, null)->checks, null, 'id');
+        $this->assertArrayNotHasKey('files_in_webroot', $checks);
+        $this->assertFalse($checks['files_in_webroot_unknown']['ok']);
+        $this->assertSame('warning', $checks['files_in_webroot_unknown']['detail']['level']);
+    }
+
+    /** Without ext-curl the Backups tab says so, instead of blaming the application URL (carry from Task 13). */
+    public function testBackupsTabNamesAMissingCurl(): void
+    {
+        $this->container['configModel']->save(['application_url' => 'http://kanboard.test/']);
+        $this->backup();
+        $this->exposure->curl = false;
+        [, , $out] = $this->ui('backups');
+        $this->assertStringContainsString('lifeboat-exposure-unknown', $out);
+        $this->assertStringContainsString('curl', $out);
+        $this->assertStringNotContainsString('application URL did not answer', $out);
+        $this->assertSame([], $this->exposure->probes, 'nothing is requested without curl');
+
+        $this->exposure->curl = true;
+        $this->exposure->state = ExposureCheck::UNKNOWN;
+        [, , $out] = $this->ui('exposure', [], ['csrf_token' => $this->csrf()]);
+        [, , $out] = $this->ui('backups');
+        $this->assertStringContainsString('application URL did not answer', $out);
     }
 }

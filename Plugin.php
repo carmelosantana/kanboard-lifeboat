@@ -3,6 +3,8 @@ namespace Kanboard\Plugin\Lifeboat;
 
 use Kanboard\Core\Plugin\Base;
 use Kanboard\Core\Security\Role;
+use Kanboard\Plugin\Lifeboat\Console\BackupCommand;
+use Kanboard\Plugin\Lifeboat\Console\RestoreCommand;
 use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
@@ -31,10 +33,15 @@ class Plugin extends Base
         $this->container['lifeboatGate'] = fn ($c) => new MaintenanceGate($c);
         $this->container['lifeboatExposure'] = fn ($c) => new ExposureCheck($c);
         $this->container['lifeboatProgress'] = fn ($c) => new Progress($c['lifeboatPaths']);
-        // Ruling R4: the pre-flight's files_in_webroot warning uses the (cached, R31) exposure check.
+        // Ruling R4: the pre-flight's files_in_webroot warning uses the (cached, R31) exposure check; a check that
+        // could not get an answer is its own warning (null), never a pass.
         $this->container['lifeboatRestore'] = fn ($c) => new RestoreService(
             $c,
-            static fn (): bool => $c['lifeboatExposure']->status()['state'] === ExposureCheck::SERVED,
+            static fn (): ?bool => match ($c['lifeboatExposure']->status()['state']) {
+                ExposureCheck::SERVED => true,
+                ExposureCheck::UNKNOWN => null,
+                default => false,
+            },
         );
         $this->container['lifeboatReauth'] = fn ($c) => new Reauth($c);
 
@@ -64,6 +71,8 @@ class Plugin extends Base
         $this->applicationAccessMap->add('LifeboatController', '*', Role::APP_ADMIN);
         $this->hook->on('template:config:sidebar', ['template' => 'Lifeboat:config/sidebar']);
 
+        $this->container['cli']->add(new BackupCommand($this->container));
+        $this->container['cli']->add(new RestoreCommand($this->container));
         $this->container['cli']->add(new UnlockCommand($this->container));
     }
 

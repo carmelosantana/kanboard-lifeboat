@@ -5,15 +5,7 @@
  * Params from LifeboatController::renderRestore: $web_restore, $archives, $imports, $upload_limit, $mode, $report
  * (?PreflightReport), $error, $source, $need_key, $key_field, $phrase, $can_finish_early.
  */
-$checkLabels = [
-    'disk_space' => t('Free disk space for the restore'),
-    'version' => t('Same Kanboard version'),
-    'plugin_versions' => t('Plugins with tables at the same versions'),
-    'table_unowned' => t('Every table has an owner here'),
-    'no_usable_admin' => t('The archive has an admin with a local password'),
-    'duplicate_casefold' => t('No values that collide by letter case'),
-    'files_in_webroot' => t('Attachments are not served by the web server'),
-];
+$checkLabels = \Kanboard\Plugin\Lifeboat\Model\PreflightReport::checkLabels();
 ?>
 <?= $this->render('Lifeboat:tabs', ['tab' => 'restore']) ?>
 

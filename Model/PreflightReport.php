@@ -33,6 +33,21 @@ final readonly class PreflightReport
     ) {
     }
 
+    /** The checklist wording per check id, shared by the Restore tab and `./cli lifeboat:restore`. */
+    public static function checkLabels(): array
+    {
+        return [
+            'disk_space' => t('Free disk space for the restore'),
+            'version' => t('Same Kanboard version'),
+            'plugin_versions' => t('Plugins with tables at the same versions'),
+            'table_unowned' => t('Every table has an owner here'),
+            'no_usable_admin' => t('The archive has an admin with a local password'),
+            'duplicate_casefold' => t('No values that collide by letter case'),
+            'files_in_webroot' => t('Attachments are not served by the web server'),
+            'files_in_webroot_unknown' => t('Attachments are not served by the web server (could not check)'),
+        ];
+    }
+
     /**
      * True while the restore must refuse. $ackSkippedTables lifts `table_unowned` only when it names exactly the
      * unowned tables (as a set); null acknowledges nothing.

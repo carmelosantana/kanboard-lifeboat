@@ -1,7 +1,7 @@
 <?php
 /**
  * Settings → Lifeboat → Backups: the exposure warning, the create form (lifeboat.js posts it and shows the steps)
- * and the archive list. $archives, $exposure (ExposureCheck::status()), $application_url_set, $skipped come from
+ * and the archive list. $archives, $exposure (ExposureCheck::status()), $curl, $application_url_set, $skipped come from
  * LifeboatController::backups.
  */
 ?>
@@ -14,7 +14,9 @@
 </p>
 <?php elseif ($exposureState === 'unknown'): ?>
 <p class="alert lifeboat-exposure-unknown">
-    <?= $this->text->e(t('Lifeboat could not check whether the web server serves its archives (the application URL did not answer).')) ?>
+    <?= $this->text->e($curl
+        ? t('Lifeboat could not check whether the web server serves its archives (the application URL did not answer).')
+        : t('Lifeboat cannot check whether the web server serves its archives: this PHP has no curl extension.')) ?>
 </p>
 <?php elseif (!$application_url_set): ?>
 <p class="alert lifeboat-note">

@@ -29,7 +29,8 @@ use Kanboard\Plugin\Lifeboat\Core\Policy;
  * - disk_space: free space under tmp/ must be twice the archive size (the plaintext copy plus staging); thrown by
  *   diskSpace(), which the restore runs before it decrypts.
  * - files_in_webroot (warning): realpath(FILES_DIR) lies inside the Kanboard root and the exposure probe (ruling
- *   R4: wired by Task 13) answers true. Without a probe there is no such check.
+ *   R4: wired by Task 13) answers true. A probe that could not tell (null) gives files_in_webroot_unknown
+ *   (warning) instead. Without a probe there is no such check.
  */
 final class Preflight
 {
@@ -38,12 +39,13 @@ final class Preflight
 
     /** @var \Closure(string): iterable<array<string, int|string|null>> */
     private readonly \Closure $rowsFor;
-    /** @var ?\Closure(): bool */
+    /** @var ?\Closure(): ?bool */
     private readonly ?\Closure $exposed;
 
     /**
      * @param callable(string): iterable<array<string, int|string|null>> $rowsFor the archive's rows of a table
-     * @param ?callable(): bool $exposed true when a file under FILES_DIR is served over HTTP (ExposureCheck, Task 13)
+     * @param ?callable(): ?bool $exposed true when a file under FILES_DIR is served over HTTP, false when it is not,
+     *     null when that could not be checked (ExposureCheck, Task 13)
      * @param ?array{id: string, ok: bool, detail: array} $diskCheck the diskSpace() row, listed first when given
      */
     public function __construct(callable $rowsFor, ?callable $exposed = null, private readonly ?array $diskCheck = null)
@@ -99,7 +101,10 @@ final class Preflight
             $checks[] = $this->caseFold($plan);
         }
         if ($this->exposed !== null && self::inside($env->filesDir(), $env->rootDir())) {
-            $checks[] = ['id' => 'files_in_webroot', 'ok' => !($this->exposed)(), 'detail' => ['level' => 'warning']];
+            $exposed = ($this->exposed)();
+            $checks[] = $exposed === null
+                ? ['id' => 'files_in_webroot_unknown', 'ok' => false, 'detail' => ['level' => 'warning']]
+                : ['id' => 'files_in_webroot', 'ok' => !$exposed, 'detail' => ['level' => 'warning']];
         }
 
         return new PreflightReport($checks, $unowned, $admins, $tokenUsers, $credentials, $noUsableAdmin, $plan->droppedColumns, [

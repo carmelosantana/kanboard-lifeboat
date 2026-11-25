@@ -10,11 +10,19 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  */
 final class RunLock
 {
+    /** A held lock is tried again RETRIES times, RETRY_US apart (about 100 ms in all), before lease_held. */
+    public const RETRIES = 5;
+    public const RETRY_US = 20_000;
+
     /**
+     * Takes the lock. A lock held by someone else is tried again for about 100 ms first: the status endpoint's
+     * liveness probe (heldByARun, ruling R29) holds it for a moment, and a run starting then must not be refused.
+     *
+     * @param ?callable(int): void $sleep waits that many microseconds; usleep() unless a test says otherwise
      * @return resource the held lock
-     * @throws LifeboatException lease_held {operation} when another run holds it
+     * @throws LifeboatException lease_held {operation} when another run still holds it after the retries
      */
-    public static function acquire(string $path, string $operation)
+    public static function acquire(string $path, string $operation, ?callable $sleep = null)
     {
         if (is_link($path)) {
             throw new \RuntimeException('The run lock is a symlink');
@@ -29,9 +37,12 @@ final class RunLock
             throw new \RuntimeException('Cannot open the run lock');
         }
         @chmod($path, 0600);
-        if (!flock($fh, LOCK_EX | LOCK_NB)) {
-            fclose($fh);
-            throw new LifeboatException('lease_held', ['operation' => $operation]);
+        for ($try = 0; !flock($fh, LOCK_EX | LOCK_NB); $try++) {
+            if ($try >= self::RETRIES) {
+                fclose($fh);
+                throw new LifeboatException('lease_held', ['operation' => $operation]);
+            }
+            $sleep === null ? usleep(self::RETRY_US) : $sleep(self::RETRY_US);
         }
 
         return $fh;

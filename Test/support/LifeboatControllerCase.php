@@ -63,8 +63,18 @@ class LifeboatStubExposure extends ExposureCheck
     /** @var list<array{0: string, 1: string}> url, filename per probe */
     public array $probes = [];
 
+    public bool $curl = true;
+
+    public function curlAvailable(): bool
+    {
+        return $this->curl;
+    }
+
     public function probe(string $applicationUrl, string $filename): string
     {
+        if (!$this->curlAvailable()) {
+            return parent::probe($applicationUrl, $filename);
+        }
         $this->probes[] = [$applicationUrl, $filename];
 
         return $this->state;

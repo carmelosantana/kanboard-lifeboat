@@ -49,6 +49,7 @@ class LifeboatController extends BaseController
         $this->render('Lifeboat:backups', [
             'archives' => $this->archives()->all(),
             'exposure' => $this->exposureCheck()->status(),
+            'curl' => $this->exposureCheck()->curlAvailable(),
             'application_url_set' => trim((string) $this->configModel->get('application_url')) !== '',
             'skipped' => $this->container['lifeboatLog']->skippedByArchive(),
         ]);
@@ -573,18 +574,7 @@ class LifeboatController extends BaseController
     /** The key the admin typed for this archive: a passphrase, or an instance key as 64 hex; null for neither. */
     private function keyFromForm(int|string $ref, #[\SensitiveParameter] string $passphrase, #[\SensitiveParameter] string $hex): ?Key
     {
-        if ($passphrase !== '') {
-            return $this->restoreService()->passphraseKey($ref, $passphrase);
-        }
-        $hex = preg_replace('/\s+/', '', $hex);
-        if ($hex === '') {
-            return null;
-        }
-        if (!preg_match('/^[0-9a-fA-F]{64}$/D', $hex)) {
-            throw new LifeboatException('key_missing');
-        }
-
-        return Key::instance((string) hex2bin($hex));
+        return $this->restoreService()->keyFrom($ref, $passphrase, $hex);
     }
 
     /** min(upload_max_filesize, post_max_size) in bytes; 0 means no limit is set. */

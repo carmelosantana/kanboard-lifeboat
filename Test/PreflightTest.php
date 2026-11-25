@@ -212,6 +212,13 @@ class PreflightTest extends LifeboatTestCase
         $this->assertSame(['id' => 'files_in_webroot', 'ok' => false, 'detail' => ['level' => 'warning']], $warn);
         $this->assertTrue(self::check($this->preflight($m, [], fn () => false), 'files_in_webroot')['ok']);
 
+        // Carry from Task 13: a probe that could not tell (null) is a distinct warning, never "not served".
+        $unknown = $this->preflight($m, [], fn () => null);
+        $this->assertNull(self::check($unknown, 'files_in_webroot'));
+        $this->assertSame(['id' => 'files_in_webroot_unknown', 'ok' => false, 'detail' => ['level' => 'warning']], self::check($unknown, 'files_in_webroot_unknown'));
+        $this->assertFalse($unknown->blocking(), 'a warning never blocks');
+        $this->assertNull(self::check($this->preflight($m, [], fn () => false), 'files_in_webroot_unknown'));
+
         $calls = 0;
         $this->env()->files = $this->base.'-outside';
         mkdir($this->env()->files, 0700);
