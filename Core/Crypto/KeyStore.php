@@ -79,6 +79,13 @@ final class KeyStore
         if (is_link($path) || !is_file($path)) {
             throw new LifeboatException('key_missing', ['source' => 'key file']);
         }
+        try {
+            // A key left readable by others (a copy, an old umask) is tightened before use, its directory too.
+            PrivateFile::tighten($path, 0600);
+            PrivateFile::directory($this->dir, true);
+        } catch (\RuntimeException $e) {
+            throw new LifeboatException('key_missing', ['source' => 'key file'], $e);
+        }
         $raw = @file_get_contents($path);
         if ($raw === false || strlen($raw) !== self::SIZE) {
             throw new LifeboatException('key_missing', ['source' => 'key file']);
@@ -96,7 +103,7 @@ final class KeyStore
     private function create(string $path): void
     {
         try {
-            PrivateFile::directory($this->dir);
+            PrivateFile::directory($this->dir, true);
             $raw = random_bytes(self::SIZE);
             $tmp = $path.'.'.bin2hex(random_bytes(8)).'.tmp';
             try {

@@ -1,5 +1,6 @@
 <?php
 use Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -123,5 +124,33 @@ class TempFilesTest extends TestCase
         $this->assertSame(['.', '..'], scandir($this->tmp));
         $this->assertFileExists($this->root.'/outside/precious');
         $this->assertSame(0, $t->sweep());
+    }
+
+    public function testSymlinkedTmpRefusedAndItsTargetKept(): void
+    {
+        // Codex security review: tmp -> archives resolves inside the Lifeboat root, so a sweep would delete the
+        // backups. A symlinked tmp/ is refused before anything is swept.
+        mkdir($this->root.'/archives', 0700);
+        file_put_contents($this->root.'/archives/keep.lbx', 'backup');
+        symlink($this->root.'/archives', $this->tmp);
+
+        $refused = false;
+        try {
+            (new TempFiles($this->tmp))->sweep();
+        } catch (LifeboatException) {
+            $refused = true; // PHPUnit's own failures are RuntimeExceptions too, so the flag decides
+        }
+        $this->assertTrue($refused, 'a symlinked tmp/ is refused');
+        $this->assertFileExists($this->root.'/archives/keep.lbx');
+    }
+
+    public function testExistingTmpTightened(): void
+    {
+        mkdir($this->tmp, 0755);
+        chmod($this->tmp, 0755);
+
+        new TempFiles($this->tmp);
+
+        $this->assertSame(0700, fileperms($this->tmp) & 0777);
     }
 }

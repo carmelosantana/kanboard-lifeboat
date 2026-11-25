@@ -49,7 +49,7 @@ final class Paths
     /** The directory holding the instance key file (`key`): the root itself. */
     public function keyDir(): string
     {
-        self::directory($this->root);
+        self::directory($this->root, true);
 
         return $this->root;
     }
@@ -63,14 +63,14 @@ final class Paths
     /** The flock that serialises Lifeboat runs using tmp/ (ruling R21). */
     public function runLock(): string
     {
-        self::directory($this->root);
+        self::directory($this->root, true);
 
         return $this->root.'/run.lock';
     }
 
     private function dir(string $name): string
     {
-        self::directory($this->root);
+        self::directory($this->root, true);
         $dir = $this->root.'/'.$name;
         self::directory($dir);
 
@@ -78,10 +78,10 @@ final class Paths
     }
 
     /** @throws LifeboatException archive_invalid {reason: io, where: lifeboat} */
-    private static function directory(string $dir): void
+    private static function directory(string $dir, bool $linkAllowed = false): void
     {
         try {
-            PrivateFile::directory($dir);
+            PrivateFile::directory($dir, $linkAllowed);
         } catch (LifeboatException $e) {
             throw $e;
         } catch (\RuntimeException $e) {

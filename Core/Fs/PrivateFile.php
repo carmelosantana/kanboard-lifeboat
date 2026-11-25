@@ -31,10 +31,20 @@ final class PrivateFile
         return $fh;
     }
 
-    /** Creates $dir (and parents) with mode 0700 when it does not exist yet. */
-    public static function directory(string $dir): void
+    /**
+     * Creates $dir (and parents) with mode 0700 when it does not exist yet; an existing one is tightened to 0700.
+     * A symlink at $dir is refused unless $linkAllowed (only the Lifeboat root may live elsewhere): a sibling
+     * reached through one (tmp -> archives) would pass a containment check and be swept. Throws
+     * \RuntimeException when it cannot.
+     */
+    public static function directory(string $dir, bool $linkAllowed = false): void
     {
+        if (!$linkAllowed && is_link($dir)) {
+            throw new \RuntimeException('A private directory must not be a symlink');
+        }
         if (is_dir($dir)) {
+            self::tighten($dir, 0700);
+
             return;
         }
         $old = umask(0077);
@@ -47,6 +57,19 @@ final class PrivateFile
             throw new \RuntimeException('Cannot create a private directory');
         }
         chmod($dir, 0700);
+    }
+
+    /** Takes group and other permissions off an existing $path (only its owner can); throws when it cannot. */
+    public static function tighten(string $path, int $mode): void
+    {
+        clearstatcache(true, $path);
+        $perms = @fileperms($path);
+        if ($perms === false) {
+            throw new \RuntimeException('Cannot read permissions');
+        }
+        if (($perms & 0077) !== 0 && !@chmod($path, $mode)) {
+            throw new \RuntimeException('Cannot make a file private');
+        }
     }
 
     /** Reads up to $length bytes, looping over short reads; fewer only at EOF. */

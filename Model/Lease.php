@@ -89,7 +89,7 @@ class Lease extends Base
             'unlock_hash' => password_hash($code, PASSWORD_DEFAULT),
         ];
         $path = $this->path();
-        PrivateFile::directory(dirname($path));
+        PrivateFile::directory(dirname($path), true);
         try {
             $fh = PrivateFile::create($path);
         } catch (\RuntimeException $e) {

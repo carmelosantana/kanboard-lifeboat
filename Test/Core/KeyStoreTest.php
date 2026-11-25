@@ -68,6 +68,23 @@ class KeyStoreTest extends TestCase
         $this->assertSame(['key'], array_values(array_diff(scandir($this->root.'/data/lifeboat'), ['.', '..'])));
     }
 
+    public function testExistingKeyAndDirectoryTightened(): void
+    {
+        // Codex security review: a key left 0644 (restored from a copy, an old umask) is readable by every local
+        // user, which opens every instance-key archive. Reading it tightens the key to 0600 and its directory to 0700.
+        $dir = $this->root.'/data/lifeboat';
+        mkdir($dir, 0755, true);
+        chmod($dir, 0755);
+        file_put_contents($dir.'/key', random_bytes(32));
+        chmod($dir.'/key', 0644);
+
+        $key = (new KeyStore($dir, null))->instanceKey();
+
+        $this->assertSame(file_get_contents($dir.'/key'), $key);
+        $this->assertSame(0600, fileperms($dir.'/key') & 0777);
+        $this->assertSame(0700, fileperms($dir) & 0777);
+    }
+
     public function testMalformedEnvRejected(): void
     {
         // Kills: a short, padded, non-hex or non-32-byte LIFEBOAT_KEY silently used (or silently ignored).
