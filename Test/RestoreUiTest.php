@@ -75,6 +75,22 @@ class RestoreUiTest extends LifeboatControllerCase
         $this->assertStringContainsString('lifeboat-upload-limit', $out);
     }
 
+    /** M9, ruling R36: import/ cannot be listed (data/lifeboat/ unwritable): the page renders with a worded flash. */
+    public function testRestorePageSurvivesAnUnwritableLifeboatDirectory(): void
+    {
+        $id = $this->backup();
+        self::rmTree($this->root);
+        file_put_contents($this->root, 'a file where data/lifeboat/ should be');
+
+        [$status, , $out] = $this->ui('restore');
+
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('value="a'.$id.'"', $out, 'the archive list still shows');
+        $failure = (string) ($this->flash()['failure'] ?? '');
+        $this->assertStringContainsString('data/lifeboat/', $failure);
+        $this->assertStringNotContainsString($this->base, $failure.$out);
+    }
+
     public function testUploadRefusesAnUnencryptedFile(): void
     {
         [, $response] = $this->upload("PK\x03\x04 a plain zip");

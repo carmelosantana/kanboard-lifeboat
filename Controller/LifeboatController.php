@@ -486,10 +486,17 @@ class LifeboatController extends BaseController
     private function renderRestore(array $params = []): void
     {
         $userId = $this->userId();
+        try {
+            $imports = $this->importFiles();
+        } catch (LifeboatException $e) {
+            // M9, ruling R36: import/ cannot be made or listed (data/lifeboat/ not writable): say so, list the rest.
+            $imports = [];
+            $this->flash->failure(ErrorText::of($e));
+        }
         $this->render('Lifeboat:restore', $params + [
             'web_restore' => $this->reauth()->webRestoreAllowed(),
             'archives' => $this->archives()->all(),
-            'imports' => $this->importFiles(),
+            'imports' => $imports,
             'upload_limit' => self::uploadLimit(),
             'mode' => $this->reauth()->mode($userId),
             'report' => null,
@@ -516,7 +523,12 @@ class LifeboatController extends BaseController
             return $this->archives()->get($id) !== null ? $id : null;
         }
         if (preg_match(self::IMPORT_TOKEN, $source, $m)) {
-            foreach ($this->importFiles() as $token => $file) {
+            try {
+                $imports = $this->importFiles();
+            } catch (LifeboatException) {
+                return null;
+            }
+            foreach ($imports as $token => $file) {
                 if (hash_equals($token, $m[1])) {
                     return $file['name'];
                 }
@@ -533,6 +545,7 @@ class LifeboatController extends BaseController
      * would open nothing.
      *
      * @return array<string, array{name: string, size: int, mtime: int}>
+     * @throws LifeboatException archive_invalid {reason: io, where: lifeboat} when import/ cannot be made
      */
     private function importFiles(): array
     {
