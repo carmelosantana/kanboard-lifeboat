@@ -6,6 +6,7 @@ use Kanboard\Core\Http\Response;
 use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
+use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Plugin;
@@ -498,6 +499,44 @@ class LeaseTest extends LifeboatTestCase
         $this->assertStringContainsString('name="code"', $page);
         $this->assertStringNotContainsString('<script', $page);
         $this->assertDoesNotMatchRegularExpression('/\son[a-z]+=/i', $page);
+    }
+
+    /** Ruling R38: the gate takes the in-flight lock first; while a restore drains, every new request is turned away. */
+    public function testGateHoldsTheInFlightLockAndTurnsAwayDuringADrain(): void
+    {
+        $path = $this->container['lifeboatPaths']->inFlight();
+        is_dir(dirname($path)) || mkdir(dirname($path), 0700, true);
+        $this->gate();
+        $this->request(['controller' => 'DashboardController', 'action' => 'show']);
+
+        try {
+            $this->assertSame('', $this->bootstrap(), 'no lease, no drain: through');
+            $probe = fopen($path, 'c');
+            $this->assertFalse(flock($probe, LOCK_EX | LOCK_NB), 'the request holds the shared lock');
+            fclose($probe);
+            InFlight::leave();
+
+            $drain = InFlight::drain($path, 0.2);
+            $this->bootstrap();
+            $this->assertSame([[0, '']], $this->exits, 'a drain alone (its lease row unreadable or not yet visible) turns requests away');
+            $this->assertSame(503, $this->sent()['status']);
+            InFlight::end($drain);
+        } finally {
+            InFlight::leave();
+        }
+    }
+
+    /** A queue worker runs for days: it never holds the in-flight lock, or no restore could ever drain (R38). */
+    public function testQueueWorkerTakesNoInFlightLock(): void
+    {
+        $path = $this->container['lifeboatPaths']->inFlight();
+        is_dir(dirname($path)) || mkdir(dirname($path), 0700, true);
+        $this->gate('cli', ['./cli', 'worker'])->onBootstrap();
+
+        $probe = fopen($path, 'c');
+        $this->assertTrue(flock($probe, LOCK_EX | LOCK_NB));
+        fclose($probe);
+        $this->assertSame([], $this->exits);
     }
 
     public function testListenerIsOnAppBootstrapAtTheTopPriority(): void

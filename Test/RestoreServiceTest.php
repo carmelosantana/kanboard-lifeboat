@@ -5,6 +5,7 @@ use Kanboard\Core\Session\SessionHandler;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
+use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
@@ -313,6 +314,82 @@ class RestoreServiceTest extends LifeboatTestCase
         // The safety archive holds the pre-restore database: restoring it brings the change back.
         $this->service()->restore($report->safetyArchiveId, null, [], 1);
         $this->assertSame('changed title', $this->title());
+    }
+
+    /**
+     * Ruling R38: a request that passed the gate before the lease (still writing) is drained before the safety
+     * snapshot: its last write happens before the snapshot, never between the snapshot and the copy.
+     */
+    public function testInFlightRequestDrainedBeforeTheSafetyBackup(): void
+    {
+        foreach (['pcntl_fork', 'posix_kill', 'pcntl_waitpid'] as $fn) {
+            if (!function_exists($fn)) {
+                $this->markTestSkipped("needs ext-pcntl and ext-posix ($fn is missing)");
+            }
+        }
+        $id = $this->backup();
+        $path = $this->container['lifeboatPaths']->inFlight();
+        $ready = $this->base.'/ready';
+        $done = $this->base.'/done';
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            $h = fopen($path, 'c');
+            flock($h, LOCK_SH);
+            touch($ready);
+            usleep(400000);
+            touch($done); // the in-flight request's last write
+            posix_kill(getmypid(), SIGKILL);
+        }
+        $this->assertGreaterThan(0, $pid, 'fork');
+        for ($i = 0; $i < 200 && !file_exists($ready); $i++) {
+            usleep(10000);
+        }
+        $probe = new class ($this->container) extends BackupService {
+            public ?string $done = null;
+            public ?bool $seen = null;
+
+            public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock, array $protect = []): int
+            {
+                $this->seen = file_exists($this->done);
+
+                return parent::createWithHeldLock($includeFiles, $passphrase, $kind, $userId, $lock, $protect);
+            }
+        };
+        $probe->done = $done;
+        unset($this->container['lifeboatBackup']);
+        $this->container['lifeboatBackup'] = $probe;
+        $phases = [];
+
+        (new RestoreService($this->container, drainSeconds: 5.0))->restore($id, null, [], 1, null, function (string $p) use (&$phases): void {
+            $phases[] = $p;
+        });
+        pcntl_waitpid($pid, $status);
+
+        $this->assertSame(['preflight', 'lease', 'drain', 'safety'], array_slice($phases, 0, 4));
+        $this->assertTrue($probe->seen, 'the snapshot was taken only after the in-flight request ended');
+    }
+
+    public function testRequestOutlastingTheDrainRefusesTheRestore(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        $path = $this->container['lifeboatPaths']->inFlight();
+        $other = fopen($path, 'c');
+        $this->assertTrue(flock($other, LOCK_SH | LOCK_NB));
+
+        $e = self::assertCode('requests_running', fn () => (new RestoreService($this->container, drainSeconds: 0.2))->restore($id, null, [], 1));
+        $this->assertUntouched('changed title', 1);
+        $this->assertSame('{"code":"requests_running","phase":"drain","lease":"released"}', $this->lastLog()['detail']);
+        fclose($other);
+
+        // The restoring request's own shared lock (taken at its bootstrap) never blocks its drain.
+        try {
+            $this->assertTrue(InFlight::enter($path));
+            (new RestoreService($this->container, drainSeconds: 0.2))->restore($id, null, [], 1);
+        } finally {
+            InFlight::leave();
+        }
+        $this->assertSame('archived title', $this->title());
     }
 
     public function testAttachmentsSwappedWhole(): void

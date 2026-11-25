@@ -36,7 +36,9 @@ Every Lifeboat page needs an application administrator, except the unlock form o
   checklist runs first (free disk, same Kanboard version, plugins with tables at the same versions, a table
   owner for every table, an admin with a local password). It also lists archive columns this Kanboard lacks:
   their values are not restored. Before it copies anything, a restore takes a maintenance lease that shuts
-  every other request out until it ends, then a safety backup, so nothing changes between the two.
+  every other request out until it ends, waits up to 30 seconds for requests that were already running to
+  finish, then takes a safety backup, so nothing changes between the safety backup and the copy. If a request
+  is still running after 30 seconds, the restore stops before changing anything.
 - **Key:** shows the instance key after re-authentication.
 
 A restore, and showing the key, ask for your password again (or a 2FA code when you sign in without a local
@@ -177,7 +179,14 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 - **The unlock code in container logs.** `./cli lifeboat:restore` writes the code to stderr. `docker logs`,
   journald or a log collector may keep it. It works once only, but treat such logs accordingly.
 - **Queue workers.** A Kanboard queue worker that runs a job during a maintenance lease exits 75 like other
-  `./cli` commands, and the job it had reserved may be lost. Restart the worker after the lease ends.
+  `./cli` commands, and the job it had reserved may be lost. Restart the worker after the lease ends. A
+  restore does not wait for `./cli worker` (it runs for days), so a job already running when the lease is
+  taken is not drained.
+- **Long-running requests.** Every request holds a shared lock on `data/lifeboat/inflight.lock` until it
+  ends, and a restore waits for them. A page that keeps a request open (a server-sent-event chat stream, for
+  example) makes a restore stop with "other requests were still running". Close such pages first. A plugin
+  that streams can let go of the lock once it no longer writes:
+  `if (class_exists(\Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::class)) { \Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::leave(); }`
 - **Killed runs.** If a backup or restore is killed outright (SIGKILL, the out-of-memory killer), its shutdown
   handler does not run, and a 0600 plaintext copy of the archive stays in `data/lifeboat/tmp/` until the next
   Lifeboat run empties it.

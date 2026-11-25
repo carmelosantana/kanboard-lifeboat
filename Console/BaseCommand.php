@@ -155,7 +155,7 @@ abstract class BaseCommand extends KanboardCommand
             self::stderr($output)->writeln(ErrorText::of($e));
         }
 
-        return $code === 'lease_held' ? self::EXIT_LEASE_HELD : $exit;
+        return in_array($code, ['lease_held', 'requests_running'], true) ? self::EXIT_LEASE_HELD : $exit;
     }
 
     /** One line from stdin without its line ending; null at the end of input. Secrets arrive this way, never on argv. */

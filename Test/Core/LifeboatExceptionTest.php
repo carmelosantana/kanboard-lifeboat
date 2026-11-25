@@ -10,6 +10,7 @@ class LifeboatExceptionTest extends TestCase
         'table_unowned', 'length_exceeded', 'nul_in_text', 'invalid_utf8', 'duplicate_casefold', 'fk_cycle',
         'verify_failed', 'lease_held', 'reauth_required', 'web_restore_disabled', 'target_is_source',
         'target_not_empty', 'disk_space', 'destination_refused', 'protocol_unavailable', 'unencrypted_untrusted',
+        'requests_running', // R38, appended
     ];
 
     public function testCodesAreFrozen(): void

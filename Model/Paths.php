@@ -54,6 +54,12 @@ final class Paths
         return $this->root;
     }
 
+    /** The in-flight lock (ruling R38). Creates nothing: the gate asks for it on every request. */
+    public function inFlight(): string
+    {
+        return $this->root.'/inflight.lock';
+    }
+
     /** Creates nothing: the gate asks for it on every request, and the lease creates the root when it writes. */
     public function leaseFile(): string
     {

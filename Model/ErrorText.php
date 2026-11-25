@@ -46,6 +46,7 @@ final class ErrorText
             'fk_cycle' => e('The archive\'s foreign keys form a cycle this database cannot load.'),
             'verify_failed' => e('The copied data did not match the archive, so the restore was rolled back.'),
             'lease_held' => e('Another backup, restore or move is running. Try again when it has finished.'),
+            'requests_running' => e('Other requests were still running after 30 seconds, so the restore stopped before changing anything. Try again when Kanboard is quiet; close long-running pages (such as a chat stream) first.'),
             'reauth_required' => ($context['reason'] ?? null) === 'throttled'
                 ? e('Your identity could not be confirmed. Too many attempts: try again in 15 minutes.')
                 : e('Your identity could not be confirmed.'),

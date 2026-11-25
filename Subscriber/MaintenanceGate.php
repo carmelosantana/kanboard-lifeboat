@@ -4,6 +4,7 @@ namespace Kanboard\Plugin\Lifeboat\Subscriber;
 use Kanboard\Core\Base;
 use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Controller\LifeboatStatusController;
+use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Pimple\Container;
 use Symfony\Component\Console\Input\ArgvInput;
@@ -31,6 +32,9 @@ use Symfony\Component\Console\Input\ArgvInput;
  *   status needs an admin session, cancel an admin session plus POST and CSRF; unlock is anonymous (R23, R24).
  * - The process running the restore that holds the lease (Lease::ownedHere()) passes: its own app.bootstrap
  *   re-dispatch (a synchronous queue job) must not stop it mid-restore.
+ * - In flight (ruling R38): before anything else every request and command (but `./cli worker`, which runs for
+ *   days) takes the shared in-flight lock and keeps it to its end (Core\Fs\InFlight); a request that finds a
+ *   restore draining is turned away as under the lease.
  * - CLI: any command that does not resolve to a `lifeboat:*` command exits 75 with `error: lease_held` on stderr
  *   (ruling R22). Lifeboat's own commands make their own check (Console\BaseCommand); lifeboat:unlock is exempt.
  */
@@ -75,8 +79,11 @@ class MaintenanceGate extends Base
 
     public function onBootstrap(): void
     {
+        // Ruling R38: hold the in-flight lock to this process's end, so a restore drains this request before its
+        // safety snapshot; while a drain holds it, the request is turned away like under the lease.
+        $draining = !$this->queueWorker() && !InFlight::enter($this->container['lifeboatPaths']->inFlight());
         // The restoring process itself (ruling R25): a synchronous job it dispatches must not 503 the restore.
-        if (Lease::ownedHere() || !$this->lease()->held()) {
+        if (Lease::ownedHere() || (!$draining && !$this->lease()->held())) {
             return;
         }
         if ($this->sapi === 'cli') {
@@ -135,6 +142,12 @@ class MaintenanceGate extends Base
     }
 
     /** True when argv names a command that resolves (abbreviations included) to a lifeboat:* command. */
+    /** `./cli worker` runs for days: holding the in-flight lock would keep every restore from draining. */
+    private function queueWorker(): bool
+    {
+        return $this->sapi === 'cli' && (new ArgvInput($this->argv ?? ($_SERVER['argv'] ?? [])))->getFirstArgument() === 'worker';
+    }
+
     private function cliExempt(): bool
     {
         $first = (new ArgvInput($this->argv ?? ($_SERVER['argv'] ?? [])))->getFirstArgument();

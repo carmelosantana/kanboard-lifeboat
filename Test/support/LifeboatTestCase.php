@@ -74,6 +74,7 @@ abstract class LifeboatTestCase extends \KanboardTests\units\Base
     protected function setUp(): void
     {
         parent::setUp();
+        \Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::leave();
         \Kanboard\Plugin\Lifeboat\Schema\version_1($this->container['db']->getConnection());
         (new Plugin($this->container))->initialize();
 
@@ -93,6 +94,8 @@ abstract class LifeboatTestCase extends \KanboardTests\units\Base
 
     protected function tearDown(): void
     {
+        // The in-flight lock is per process; each test has its own Lifeboat directory (R38).
+        \Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::leave();
         self::rmTree($this->base);
         parent::tearDown();
         $this->dispatcher = null;

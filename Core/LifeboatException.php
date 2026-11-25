@@ -30,6 +30,7 @@ final class LifeboatException extends \RuntimeException
         'destination_refused',
         'protocol_unavailable',
         'unencrypted_untrusted',
+        'requests_running',
     ];
 
     private string $errorCode;

@@ -7,6 +7,7 @@
 $labels = [
     'preflight' => t('Check the archive'),
     'lease' => t('Maintenance mode on'),
+    'drain' => t('Wait for running requests to finish'),
     'safety' => t('Safety backup of the current database'),
     'stage' => t('Unpack attachments'),
     'copy' => t('Copy and verify the data'),

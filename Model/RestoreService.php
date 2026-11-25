@@ -15,6 +15,7 @@ use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
+use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
 use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use PDO;
@@ -43,6 +44,8 @@ use Pimple\Container;
  *     the copy; another operation's lease is lease_held before anything is written); this process marks itself
  *     the owner (the gate never 503s it) and hands the one-time unlock code to $onLeaseCode (shown to the admin;
  *     never stored or logged);
+ *  2b. the drain (ruling R38): the in-flight lock taken exclusively, waiting up to DRAIN_SECONDS for requests and
+ *     commands that passed the gate before the lease; one still running is requests_running (lease released);
  *  3. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists); its
  *     retention never retires the archive being restored; a failure here releases the lease (nothing copied);
  *  4. attachments staged under tmp/files-<id>/ and checked against the manifest;
@@ -84,11 +87,17 @@ class RestoreService extends Base
      *     null: could not check
      * @param ?\Closure(string): (int|float|false) $freeBytes free bytes under a directory; disk_free_space()
      */
-    public function __construct(Container $container, ?callable $exposed = null, ?\Closure $freeBytes = null)
+    /** Ruling R38: how long a restore waits for requests already running when it takes the lease. */
+    public const DRAIN_SECONDS = 30.0;
+
+    private float $drainSeconds;
+
+    public function __construct(Container $container, ?callable $exposed = null, ?\Closure $freeBytes = null, ?float $drainSeconds = null)
     {
         parent::__construct($container);
         $this->exposed = $exposed === null ? null : \Closure::fromCallable($exposed);
         $this->freeBytes = $freeBytes;
+        $this->drainSeconds = $drainSeconds ?? self::DRAIN_SECONDS;
     }
 
     /**
@@ -185,7 +194,7 @@ class RestoreService extends Base
     /**
      * @param list<string> $ackSkippedTables the unowned tables the admin agreed to skip; must equal the pre-flight's
      * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
-     * @param ?callable(string): void $onPhase told each phase as it starts (preflight, lease, safety, stage, copy,
+     * @param ?callable(string): void $onPhase told each phase as it starts (preflight, lease, drain, safety, stage, copy,
      *     files, sessions), for the progress display; first called once the run lock is held, never when it is
      *     not (ruling R29); whatever it throws is ignored
      * @param bool $trustUnencrypted accept a plain zip (Decision 17: CLI --trust-unencrypted only); logged
@@ -212,6 +221,7 @@ class RestoreService extends Base
         $run = null;
         $safety = null;
         $leased = false;
+        $drain = null;
         $committing = false;
         $undo = [];
         $encrypted = null;
@@ -242,6 +252,10 @@ class RestoreService extends Base
                 $onLeaseCode($code);
             }
             unset($code);
+
+            // Ruling R38: wait for requests that passed the gate before the lease; held exclusively to the end.
+            $enter('drain');
+            $drain = InFlight::drain($this->paths()->inFlight(), $this->drainSeconds);
 
             $enter('safety');
             $filesDir = $this->env()->filesDir();
@@ -321,6 +335,9 @@ class RestoreService extends Base
             if ($run !== null) {
                 unset(self::$inFlight[$run]);
             }
+            if ($drain !== null) {
+                InFlight::end($drain);
+            }
             if ($lock !== null) {
                 RunLock::release($lock);
             }
@@ -335,7 +352,7 @@ class RestoreService extends Base
     private function settleLease(string $phase, bool $committing, array $undo): bool
     {
         $clean = match ($phase) {
-            'lease', 'safety', 'stage' => true,
+            'lease', 'drain', 'safety', 'stage' => true,
             'copy' => !$committing,
             'files' => ($undo['database'] ?? null) === 'restored' && ($undo['files']['failed'] ?? 1) === 0,
             default => false,
