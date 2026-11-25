@@ -2,15 +2,17 @@
 namespace Kanboard\Plugin\Lifeboat\Model;
 
 use Kanboard\Core\Base;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\Header;
 
 /**
  * Container key `lifeboatExposure` (spec: Security rules → Archive storage; ruling R31): asks the web server,
  * anonymously, for the newest archive at <application_url>/data/lifeboat/archives/<filename>.
  *
- * probe() answers one of three states: SERVED (HTTP 200: DATA_DIR is served, the Backups tab warns in red and the
- * restore pre-flight's files_in_webroot check fails, ruling R4), NOT_SERVED (any other HTTP answer) or UNKNOWN
- * (no HTTP answer at all: a connect, DNS or TLS failure, or a URL that is not http(s)). curl only: no cookies,
- * no redirects, http/https only, 5 s for the whole request, the body never read past its first bytes.
+ * probe() answers one of three states: SERVED (HTTP 200 whose body starts with the archive magic LBX1: DATA_DIR is
+ * served, the Backups tab warns in red and the restore pre-flight shows a files_in_webroot warning, ruling R4),
+ * NOT_SERVED (any other HTTP answer, a catch-all rewrite's 200 login page included) or UNKNOWN (no HTTP answer at
+ * all: a connect, DNS or TLS failure, or a URL that is not http(s)). curl only: no cookies, no redirects,
+ * http/https only, 5 s for the whole request, the body never read past its first four bytes.
  *
  * status() caches the answer in lifeboat_settings (`exposure`) for TTL seconds, keyed on the newest archive's
  * filename and the application URL, so a new backup is checked again; status(true) ("Check now") always asks.
@@ -59,6 +61,7 @@ class ExposureCheck extends Base
         if ($base === null || !$this->curlAvailable() || !preg_match(ArchiveModel::NAME_REGEX, $filename)) {
             return self::UNKNOWN;
         }
+        $head = '';
         $ch = curl_init($base.'/data/lifeboat/archives/'.rawurlencode($filename));
         if ($ch === false) {
             return self::UNKNOWN;
@@ -70,8 +73,12 @@ class ExposureCheck extends Base
             CURLOPT_CONNECTTIMEOUT => self::TIMEOUT,
             CURLOPT_HEADER => false,
             CURLOPT_USERAGENT => 'Lifeboat exposure check',
-            // The status is all we need: stop at the first body bytes (curl then reports a write error).
-            CURLOPT_WRITEFUNCTION => static fn ($ch, string $data): int => 0,
+            // The status and the first four body bytes are all we need: then stop (curl reports a write error).
+            CURLOPT_WRITEFUNCTION => static function ($ch, string $data) use (&$head): int {
+                $head .= substr($data, 0, 4 - strlen($head));
+
+                return strlen($head) < 4 ? strlen($data) : 0;
+            },
         ]);
         $ok = curl_exec($ch) !== false || curl_errno($ch) === CURLE_WRITE_ERROR;
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -80,7 +87,7 @@ class ExposureCheck extends Base
             return self::UNKNOWN;
         }
 
-        return $status === 200 ? self::SERVED : self::NOT_SERVED;
+        return $status === 200 && $head === Header::MAGIC ? self::SERVED : self::NOT_SERVED;
     }
 
     /** False when PHP has no curl extension: then nothing can be checked (UNKNOWN), and the Backups tab says why. */

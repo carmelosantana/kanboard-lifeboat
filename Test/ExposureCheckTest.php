@@ -11,7 +11,8 @@ use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
  *
  * The stub HTTP server (ruling R30) is a pcntl_fork child running a stream_socket_server accept loop on
  * 127.0.0.1 that writes canned responses: 200 with the file for the archive path when the file exists, a 302 to
- * the archive for any other path when the redirect marker exists, else 404. No exec of any kind.
+ * the archive for any other path when the redirect marker exists, 200 with a login page for any path when the
+ * catch-all marker exists (a front controller that rewrites every URL), else 404. No exec of any kind.
  */
 class ExposureCheckTest extends LifeboatControllerCase
 {
@@ -78,7 +79,10 @@ class ExposureCheckTest extends LifeboatControllerCase
             }
             $path = explode(' ', $line)[1] ?? '';
             $file = $this->docroot.self::ARCHIVE_PATH;
-            if (is_file($this->docroot.'/redirect') && !str_starts_with($path, '/data/')) {
+            if (is_file($this->docroot.'/catchall')) {
+                $body = '<html>Login</html>';
+                $response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ".strlen($body)."\r\nConnection: close\r\n\r\n".$body;
+            } elseif (is_file($this->docroot.'/redirect') && !str_starts_with($path, '/data/')) {
                 $response = "HTTP/1.1 302 Found\r\nLocation: ".self::ARCHIVE_PATH."\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             } elseif ($path === self::ARCHIVE_PATH && is_file($file)) {
                 $body = (string) file_get_contents($file);
@@ -124,6 +128,15 @@ class ExposureCheckTest extends LifeboatControllerCase
         file_put_contents($this->docroot.self::ARCHIVE_PATH, 'LBX1 served');
         touch($this->docroot.'/redirect');
         $this->assertSame(ExposureCheck::NOT_SERVED, $this->check()->probe($url.'/sub', self::NAME), '302 to the archive');
+    }
+
+    /** M5: a catch-all rewrite answers 200 with a login page for every URL: not the archive, so not served. */
+    public function testA200WithoutTheArchiveMagicIsNotServed(): void
+    {
+        touch($this->docroot.'/catchall');
+        $url = $this->server();
+
+        $this->assertSame(ExposureCheck::NOT_SERVED, $this->check()->probe($url, self::NAME));
     }
 
     public function testNoAnswerIsCouldNotCheck(): void
