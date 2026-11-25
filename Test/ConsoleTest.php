@@ -596,6 +596,22 @@ class ConsoleTest extends LifeboatTestCase
         }
     }
 
+    /** A failure about one table names it (an identifier, never a row value) after the code. */
+    public function testFailureNamesItsTable(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        // The copy lands, then a trigger changes it: the verifier refuses before the commit.
+        $this->container['db']->getConnection()->exec("CREATE TRIGGER lb_tamper AFTER INSERT ON tasks
+            BEGIN UPDATE tasks SET title = 'tampered-row-value' WHERE id = NEW.id; END");
+
+        $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true]);
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertStringContainsString("error: verify_failed\ntable: tasks\n", $t->getErrorOutput());
+        $this->assertStringNotContainsString('tampered-row-value', $t->getDisplay().$t->getErrorOutput());
+        $this->assertSame('changed title', $this->title(), 'rolled back');
+    }
+
     /** Archive-derived names are shown as text: no console markup, no control characters. */
     public function testArchiveStringsAreEscaped(): void
     {

@@ -25,8 +25,8 @@ use Symfony\Component\Console\Output\OutputInterface;
  *     names are printed as text (no console markup, no control characters);
  *  4. needs --yes, or `yes` typed at a terminal; with neither it refuses (no terminal: never asks);
  *  5. restores, printing the one-time unlock code to stderr the moment the lease is taken (never stored or
- *     logged), then the report; on a failure, the code and this run's own detail (database, lease) as
- *     RestoreService hands it back.
+ *     logged), then the report; on a failure, the code (and the table, when the failure names one) and this
+ *     run's own detail (database, lease) as RestoreService hands it back.
  */
 class RestoreCommand extends BaseCommand
 {
@@ -81,6 +81,7 @@ class RestoreCommand extends BaseCommand
             $report = $service->preflight($ref, $key, $trust);
         } catch (\Throwable $e) {
             $exit = self::fail($output, $e, self::EXIT_REFUSED);
+            self::printTable($output, $e);
             if (RestoreService::errorCode($e) === 'unencrypted_untrusted') {
                 self::stderr($output)->writeln('This file is not an encrypted Lifeboat archive: restore it with --trust-unencrypted only if you built it yourself.');
             }
@@ -119,6 +120,7 @@ class RestoreCommand extends BaseCommand
             );
         } catch (\Throwable $e) {
             $exit = self::fail($output, $e, self::EXIT_FAILED);
+            self::printTable($output, $e);
             $this->printFailure($output, $leased, $failure);
 
             return $exit;
@@ -223,6 +225,18 @@ class RestoreCommand extends BaseCommand
         }
         if (($detail['lease'] ?? 'held') !== 'released') {
             $output->writeln('Kanboard is still in maintenance. Check the database, then run ./cli lifeboat:unlock (or enter the unlock code on the status page).');
+        }
+    }
+
+    /**
+     * `table: <name>` on stderr after the code, when the failure is about one table (verify_failed,
+     * table_unowned, …): a table name is an identifier, never a row value. Nothing for any other failure.
+     */
+    private static function printTable(OutputInterface $output, \Throwable $e): void
+    {
+        $table = $e instanceof \Kanboard\Plugin\Lifeboat\Core\LifeboatException ? ($e->context()['table'] ?? null) : null;
+        if (is_string($table) && preg_match('/^[A-Za-z0-9_]{1,64}$/D', $table)) {
+            self::stderr($output)->writeln('table: '.$table);
         }
     }
 
