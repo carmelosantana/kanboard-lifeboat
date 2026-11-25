@@ -137,6 +137,21 @@ class RestoreUiTest extends LifeboatControllerCase
         }
     }
 
+    /** Ruling R35: archive columns the target lacks are shown before the admin confirms. */
+    public function testPreflightShowsDroppedColumns(): void
+    {
+        $pdo = $this->container['db']->getConnection();
+        $pdo->exec('ALTER TABLE tasks ADD COLUMN lb_old_col TEXT');
+        $id = $this->backup();
+        $pdo->exec('ALTER TABLE tasks DROP COLUMN lb_old_col');
+
+        [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id]);
+
+        $this->assertStringContainsString('lifeboat-dropped-columns', $out);
+        $this->assertStringContainsString('tasks: lb_old_col', $out);
+        $this->assertStringContainsString('name="confirm"', $out, 'shown, not blocking (ack gate is v1.0.0)');
+    }
+
     public function testPreflightShowsTheChecklistAndTheWarning(): void
     {
         $id = $this->backup();

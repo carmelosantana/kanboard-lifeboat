@@ -612,6 +612,19 @@ class ConsoleTest extends LifeboatTestCase
         }
     }
 
+    /** Ruling R35: archive columns the target lacks are listed in the CLI pre-flight. */
+    public function testPreflightListsDroppedColumns(): void
+    {
+        $pdo = $this->container['db']->getConnection();
+        $pdo->exec('ALTER TABLE tasks ADD COLUMN lb_old_col TEXT');
+        $id = $this->backup();
+        $pdo->exec('ALTER TABLE tasks DROP COLUMN lb_old_col');
+
+        $t = $this->cli('lifeboat:restore', ['archive' => (string) $id]);
+
+        $this->assertStringContainsString("Archive columns this Kanboard lacks (their values are not restored):\n  tasks: lb_old_col\n", $t->getDisplay());
+    }
+
     /** A failure about one table names it (an identifier, never a row value) after the code. */
     public function testFailureNamesItsTable(): void
     {

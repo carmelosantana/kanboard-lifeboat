@@ -32,6 +32,16 @@ $checkLabels = \Kanboard\Plugin\Lifeboat\Model\PreflightReport::checkLabels();
     </li>
     <?php endforeach ?>
 </ul>
+<?php if ($r['dropped_columns'] !== []): ?>
+<div class="lifeboat-dropped-columns">
+    <p><?= $this->text->e(t('Archive columns this Kanboard lacks (their values are not restored):')) ?></p>
+    <ul>
+        <?php foreach ($r['dropped_columns'] as $table => $columns): ?>
+        <li><?= $this->text->e($table.': '.implode(', ', $columns)) ?></li>
+        <?php endforeach ?>
+    </ul>
+</div>
+<?php endif ?>
 <?php if ($report->noUsableAdmin): ?>
 <p class="alert alert-error"><?= $this->text->e(t('The archive has no active admin with a local password. After the restore you may not be able to log in with a password.')) ?></p>
 <?php endif ?>

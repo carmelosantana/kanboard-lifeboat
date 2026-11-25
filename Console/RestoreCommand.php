@@ -166,6 +166,13 @@ class RestoreCommand extends BaseCommand
             $status = $check['ok'] ? 'yes' : ($warning ? 'warning' : 'no');
             $output->writeln(sprintf('  [%-7s] %s', $status, $labels[$check['id']] ?? $check['id']));
         }
+        if ($r['dropped_columns'] !== []) {
+            // Ruling R35: shown, not gated (an acknowledgement waits for v1.0.0).
+            $output->writeln(e('Archive columns this Kanboard lacks (their values are not restored):'));
+            foreach ($r['dropped_columns'] as $table => $columns) {
+                $output->writeln('  '.self::text((string) $table).': '.implode(', ', array_map(fn ($c) => self::text((string) $c), $columns)));
+            }
+        }
         if ($report->noUsableAdmin) {
             $output->writeln(e('The archive has no active admin with a local password. After the restore you may not be able to log in with a password.'));
         }
