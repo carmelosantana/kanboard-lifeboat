@@ -2,6 +2,7 @@
 namespace Kanboard\Plugin\Lifeboat\Model;
 
 use Kanboard\Core\Base;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 
 /**
  * Container key `lifeboatLog`: the lifeboat_log table, readable by admins only (spec: Security rules → Logs).
@@ -22,6 +23,32 @@ class LogModel extends Base
     {
         $this->insert($action, $outcome, $detail, $userId);
         $this->announce($action, $outcome);
+    }
+
+    /**
+     * add() for a caller whose own outcome must not depend on the log: a row that cannot be written becomes one
+     * system-logger line ("cannot write the log row for <action> <outcome>"), and nothing ever throws.
+     */
+    public function addSafely(string $action, string $outcome, array $detail, ?int $userId): void
+    {
+        try {
+            $this->add($action, $outcome, $detail, $userId);
+        } catch (\Throwable) {
+            try {
+                $this->logger->error('Lifeboat: cannot write the log row for '.$action.' '.$outcome);
+            } catch (\Throwable) {
+            }
+        }
+    }
+
+    /** The code a failure is logged and shown with: never the exception's own message (a PDOException can carry row values). */
+    public static function errorCode(\Throwable $e): string
+    {
+        return match (true) {
+            $e instanceof LifeboatException => $e->code(),
+            $e instanceof \PDOException => 'database',
+            default => 'error',
+        };
     }
 
     /**

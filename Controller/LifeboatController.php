@@ -11,6 +11,7 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
@@ -152,7 +153,7 @@ class LifeboatController extends BaseController
                 $this->safeLog('delete', 'ok', ['archive' => $id]);
                 $this->flash->success(t('Backup deleted.'));
             } catch (\Throwable $e) {
-                $this->safeLog('delete', 'fail', ['archive' => $id, 'code' => $e instanceof LifeboatException ? $e->code() : 'error']);
+                $this->safeLog('delete', 'fail', ['archive' => $id, 'code' => LogModel::errorCode($e)]);
                 $this->flash->failure($e instanceof LifeboatException ? ErrorText::of($e) : t('The backup could not be deleted.'));
             } finally {
                 if ($lock !== null) {
@@ -643,14 +644,7 @@ class LifeboatController extends BaseController
 
     private function safeLog(string $action, string $outcome, array $detail): void
     {
-        try {
-            $this->container['lifeboatLog']->add($action, $outcome, $detail, $this->userId());
-        } catch (\Throwable) {
-            try {
-                $this->logger->error('Lifeboat: cannot write the log row for '.$action.' '.$outcome);
-            } catch (\Throwable) {
-            }
-        }
+        $this->container['lifeboatLog']->addSafely($action, $outcome, $detail, $this->userId());
     }
 
     private function archives(): ArchiveModel

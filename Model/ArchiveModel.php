@@ -115,10 +115,10 @@ class ArchiveModel extends Base
      * Every candidate is tried: one that cannot be deleted is skipped, and after the pass RetentionIncomplete
      * carries the ids deleted and the ids left behind.
      *
+     * @param int|list<int>|null $except
      * @return int[]
      * @throws RetentionIncomplete
      */
-    /** @param int|list<int>|null $except */
     public function applyRetention(int $keep, int|array|null $except = null): array
     {
         $except = array_values(array_unique(array_map('intval', (array) $except)));

@@ -176,7 +176,7 @@ class BackupService extends Base
                 self::discard(self::$inFlight[$run]);
                 unset(self::$inFlight[$run]);
             }
-            $this->safeLog('backup', 'fail', ['code' => self::errorCode($e)], $userId);
+            $this->safeLog('backup', 'fail', ['code' => LogModel::errorCode($e)], $userId);
             throw $e;
         } finally {
             if ($lock !== null && $heldLock === null) {
@@ -190,14 +190,7 @@ class BackupService extends Base
     /** Writes a log row; a failing log write never replaces the run's own outcome or exception. */
     private function safeLog(string $action, string $outcome, array $detail, ?int $userId): void
     {
-        try {
-            $this->log()->add($action, $outcome, $detail, $userId);
-        } catch (\Throwable) {
-            try {
-                $this->logger->error('Lifeboat: cannot write the log row for '.$action.' '.$outcome);
-            } catch (\Throwable) {
-            }
-        }
+        $this->log()->addSafely($action, $outcome, $detail, $userId);
     }
 
     /** Under the run lock any part file in archives/ belongs to a run that died without its shutdown function. */
@@ -326,30 +319,25 @@ class BackupService extends Base
         return $bytes;
     }
 
-    /** @return int[] archives retention deleted (also on a partial pass); a retention failure is logged, never fails the backup */
-    /** @param list<int> $keep the new archive plus any the caller protects */
+    /**
+     * A retention failure is logged, never fails the backup.
+     *
+     * @param list<int> $keep the new archive plus any the caller protects
+     * @return int[] archives retention deleted (also on a partial pass)
+     */
     private function retention(array $keep, ?int $userId): array
     {
         try {
             return $this->archives()->applyRetention($this->settings()->retentionLocal(), $keep);
         } catch (RetentionIncomplete $e) {
-            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e->getPrevious() ?? $e), 'failed' => $e->failed], $userId);
+            $this->safeLog('retention', 'fail', ['code' => LogModel::errorCode($e->getPrevious() ?? $e), 'failed' => $e->failed], $userId);
 
             return $e->deleted;
         } catch (\Throwable $e) {
-            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e)], $userId);
+            $this->safeLog('retention', 'fail', ['code' => LogModel::errorCode($e)], $userId);
 
             return [];
         }
-    }
-
-    private static function errorCode(\Throwable $e): string
-    {
-        return match (true) {
-            $e instanceof LifeboatException => $e->code(),
-            $e instanceof \PDOException => 'database',
-            default => 'error',
-        };
     }
 
     private function paths(): Paths

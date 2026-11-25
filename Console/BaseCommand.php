@@ -4,7 +4,7 @@ namespace Kanboard\Plugin\Lifeboat\Console;
 use Kanboard\Console\BaseCommand as KanboardCommand;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ErrorText;
-use Kanboard\Plugin\Lifeboat\Model\RestoreService;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\StreamableInputInterface;
 use Symfony\Component\Console\Output\ConsoleOutputInterface;
@@ -146,7 +146,7 @@ abstract class BaseCommand extends KanboardCommand
     /** Prints `error: <code>` on stderr (plus the wording of a setup I/O failure) and answers the exit code: 75 for lease_held, else $exit. */
     protected static function fail(OutputInterface $output, \Throwable $e, int $exit): int
     {
-        $code = RestoreService::errorCode($e);
+        $code = LogModel::errorCode($e);
         self::stderr($output)->writeln('error: '.$code);
         if ($e instanceof LifeboatException && in_array($e->context()['where'] ?? null, ['lifeboat', 'tmp'], true)) {
             // Ruling R36: a setup problem gets its wording too, naming data/lifeboat/.

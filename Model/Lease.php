@@ -354,14 +354,7 @@ class Lease extends Base
     /** A log write after the attempt is counted never changes the outcome. */
     private function safeLog(string $outcome, array $detail, ?int $userId): void
     {
-        try {
-            $this->log()->add('unlock', $outcome, $detail, $userId);
-        } catch (\Throwable) {
-            try {
-                $this->logger->error('Lifeboat: cannot write the log row for unlock '.$outcome);
-            } catch (\Throwable) {
-            }
-        }
+        $this->log()->addSafely('unlock', $outcome, $detail, $userId);
     }
 
     private function log(): LogModel

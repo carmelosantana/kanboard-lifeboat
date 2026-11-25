@@ -292,7 +292,7 @@ class RestoreService extends Base
 
             return $report;
         } catch (\Throwable $e) {
-            $detail = ['code' => self::errorCode($e), 'phase' => $phase];
+            $detail = ['code' => LogModel::errorCode($e), 'phase' => $phase];
             if ($safety !== null) {
                 $detail['safety'] = $safety;
             }
@@ -395,7 +395,7 @@ class RestoreService extends Base
 
             return null;
         } catch (\Throwable $e) {
-            return self::errorCode($e);
+            return LogModel::errorCode($e);
         } finally {
             $reader?->close();
             if ($plain !== null) {
@@ -578,24 +578,7 @@ class RestoreService extends Base
 
     private function safeLog(string $outcome, array $detail, ?int $userId): void
     {
-        try {
-            $this->log()->add('restore', $outcome, $detail, $userId);
-        } catch (\Throwable) {
-            try {
-                $this->logger->error('Lifeboat: cannot write the log row for restore '.$outcome);
-            } catch (\Throwable) {
-            }
-        }
-    }
-
-    /** The frozen code for a failure: never the exception's own message (a PDOException can carry row values). */
-    public static function errorCode(\Throwable $e): string
-    {
-        return match (true) {
-            $e instanceof LifeboatException => $e->code(),
-            $e instanceof \PDOException => 'database',
-            default => 'error',
-        };
+        $this->log()->addSafely('restore', $outcome, $detail, $userId);
     }
 
     private function paths(): Paths

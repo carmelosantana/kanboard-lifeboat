@@ -3,6 +3,7 @@ namespace Kanboard\Plugin\Lifeboat\Console;
 
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Model\PreflightReport;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputArgument;
@@ -82,7 +83,7 @@ class RestoreCommand extends BaseCommand
         } catch (\Throwable $e) {
             $exit = self::fail($output, $e, self::EXIT_REFUSED);
             self::printTable($output, $e);
-            if (RestoreService::errorCode($e) === 'unencrypted_untrusted') {
+            if (LogModel::errorCode($e) === 'unencrypted_untrusted') {
                 self::stderr($output)->writeln('This file is not an encrypted Lifeboat archive: restore it with --trust-unencrypted only if you built it yourself.');
             }
 
