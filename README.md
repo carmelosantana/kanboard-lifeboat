@@ -35,8 +35,8 @@ Every Lifeboat page needs an application administrator, except the unlock form o
 - **Restore:** pick an archive, upload one, or use a file placed in `data/lifeboat/import/`. A pre-flight
   checklist runs first (free disk, same Kanboard version, plugins with tables at the same versions, a table
   owner for every table, an admin with a local password). It also lists archive columns this Kanboard lacks:
-  their values are not restored. Before it copies anything, a restore takes a safety backup, then a maintenance
-  lease that shuts every other request out until it ends.
+  their values are not restored. Before it copies anything, a restore takes a maintenance lease that shuts
+  every other request out until it ends, then a safety backup, so nothing changes between the two.
 - **Key:** shows the instance key after re-authentication.
 
 A restore, and showing the key, ask for your password again (or a 2FA code when you sign in without a local

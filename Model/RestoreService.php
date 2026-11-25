@@ -39,10 +39,12 @@ use Pimple\Container;
  *     unless the unowned tables equal $ackSkippedTables (as a set) and nothing else blocks. Nothing is written
  *     before this succeeds: a wrong key is decrypt_failed, no key at all key_missing (a restore never creates an
  *     instance key), with no safety backup and no lease (Review Focus 3).
- *  2. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists), after
- *     checking no other lease is held; its retention never retires the archive being restored;
- *  3. the maintenance lease; this process marks itself the owner (the gate never 503s it) and hands the one-time
- *     unlock code to $onLeaseCode (shown to the admin; never stored or logged);
+ *  2. the maintenance lease (ruling R37: before the safety backup, so no write lands between the snapshot and
+ *     the copy; another operation's lease is lease_held before anything is written); this process marks itself
+ *     the owner (the gate never 503s it) and hands the one-time unlock code to $onLeaseCode (shown to the admin;
+ *     never stored or logged);
+ *  3. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists); its
+ *     retention never retires the archive being restored; a failure here releases the lease (nothing copied);
  *  4. attachments staged under tmp/files-<id>/ and checked against the manifest;
  *  5. RowCopier::replace in one transaction with the Verifier inside it (a verify failure rolls back, so there
  *     is no verified-then-failed commit); application_url is put back to the target's value after verifying;
@@ -183,7 +185,7 @@ class RestoreService extends Base
     /**
      * @param list<string> $ackSkippedTables the unowned tables the admin agreed to skip; must equal the pre-flight's
      * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
-     * @param ?callable(string): void $onPhase told each phase as it starts (preflight, safety, lease, stage, copy,
+     * @param ?callable(string): void $onPhase told each phase as it starts (preflight, lease, safety, stage, copy,
      *     files, sessions), for the progress display; first called once the run lock is held, never when it is
      *     not (ruling R29); whatever it throws is ignored
      * @param bool $trustUnencrypted accept a plain zip (Decision 17: CLI --trust-unencrypted only); logged
@@ -229,16 +231,9 @@ class RestoreService extends Base
                 throw new LifeboatException($blocking['id'], $blocking['detail']);
             }
 
-            $enter('safety');
-            if ($this->lease()->held()) {
-                // Another operation's lease: stop before a safety backup rotates the safety pool for nothing.
-                throw new LifeboatException('lease_held', ['operation' => 'restore']);
-            }
-            $filesDir = $this->env()->filesDir();
-            // The archive being restored is never retired by this safety backup's retention.
-            $protect = is_int($archiveRef) ? [$archiveRef] : [];
-            $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock, $protect);
-
+            // Ruling R37: the lease first, so nothing writes between the safety snapshot and the copy (the gate
+            // 503s every other process; this one owns the lease). acquire() throws lease_held on another's lease,
+            // before a safety backup rotates the safety pool for nothing.
             $enter('lease');
             $code = $this->lease()->acquire('restore', $userId);
             $leased = true;
@@ -247,6 +242,12 @@ class RestoreService extends Base
                 $onLeaseCode($code);
             }
             unset($code);
+
+            $enter('safety');
+            $filesDir = $this->env()->filesDir();
+            // The archive being restored is never retired by this safety backup's retention.
+            $protect = is_int($archiveRef) ? [$archiveRef] : [];
+            $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock, $protect);
 
             $enter('stage');
             $swap = new AttachmentSwap($open['reader'], $tmp->dir().'/files-'.substr($m->archiveId, 0, 16), $filesDir);
@@ -334,7 +335,7 @@ class RestoreService extends Base
     private function settleLease(string $phase, bool $committing, array $undo): bool
     {
         $clean = match ($phase) {
-            'lease', 'stage' => true,
+            'lease', 'safety', 'stage' => true,
             'copy' => !$committing,
             'files' => ($undo['database'] ?? null) === 'restored' && ($undo['files']['failed'] ?? 1) === 0,
             default => false,

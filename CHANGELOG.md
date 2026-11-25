@@ -13,7 +13,7 @@ First release: encrypted backup and same-engine restore on SQLite, MySQL/MariaDB
   optional passphrase, consistent snapshots and local retention (5 manual, 3 safety; fixed in this release).
   The archive directory is checked for web exposure; a served archive is a warning.
 - Restore from an archive, an upload or `data/lifeboat/import/`, from the web or `./cli lifeboat:restore`:
-  pre-flight checklist, safety backup, maintenance lease with a one-time unlock code, row copy in one
+  pre-flight checklist, maintenance lease with a one-time unlock code, safety backup, row copy in one
   transaction verified against the manifest before commit, attachments swapped whole, and every session ended
   afterwards. Executable attachment names (`.php`, `.phtml`, `.phar`, `.htaccess`) are refused.
 - Maintenance lease: other web requests, the API and other `./cli` commands wait (503 / exit 75). It is cleared with

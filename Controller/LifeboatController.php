@@ -38,7 +38,7 @@ use Kanboard\Plugin\Lifeboat\Model\RunLock;
 class LifeboatController extends BaseController
 {
     public const CONFIRM_PHRASE = 'RESTORE';
-    public const RESTORE_STEPS = ['preflight', 'safety', 'lease', 'stage', 'copy', 'files', 'sessions'];
+    public const RESTORE_STEPS = ['preflight', 'lease', 'safety', 'stage', 'copy', 'files', 'sessions'];
     private const IMPORT_TOKEN = '/^i([0-9a-f]{64})$/D';
     private const ARCHIVE_REF = '/^a([1-9][0-9]{0,9})$/D';
 

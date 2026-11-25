@@ -6,8 +6,8 @@
  */
 $labels = [
     'preflight' => t('Check the archive'),
-    'safety' => t('Safety backup of the current database'),
     'lease' => t('Maintenance mode on'),
+    'safety' => t('Safety backup of the current database'),
     'stage' => t('Unpack attachments'),
     'copy' => t('Copy and verify the data'),
     'files' => t('Put attachments in place'),

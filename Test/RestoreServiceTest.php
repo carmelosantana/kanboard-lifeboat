@@ -6,9 +6,11 @@ use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
+use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
 /**
  * Same-engine restore on Kanboard's in-memory test database (spec: Flows → Restore, steps 1–8): back up, change
@@ -242,7 +244,11 @@ class RestoreServiceTest extends LifeboatTestCase
         $this->assertSame(['0', 1, true, []], $seen, 'no time limit, user abort ignored, plaintext present then swept');
     }
 
-    public function testSafetyBackupTakenFirst(): void
+    /**
+     * Ruling R37: the lease comes before the safety backup, so no request can write between the safety snapshot
+     * and the copy (the gate 503s every process but the restoring one), and a failed safety backup releases it.
+     */
+    public function testLeaseTakenBeforeTheSafetyBackup(): void
     {
         $id = $this->backup();
         $this->setTitle('changed title');
@@ -255,6 +261,8 @@ class RestoreServiceTest extends LifeboatTestCase
                 $db = $this->container['db'];
                 $this->seen[] = [
                     'lease' => $this->container['lifeboatLease']->held(),
+                    'owned' => Lease::ownedHere(),
+                    'other' => $this->otherProcess(),
                     'title' => $db->table('tasks')->eq('id', 1)->findOneColumn('title'),
                     'kind' => $kind,
                     'files' => $includeFiles,
@@ -265,22 +273,42 @@ class RestoreServiceTest extends LifeboatTestCase
 
                 return parent::createWithHeldLock($includeFiles, $passphrase, $kind, $userId, $lock, $protect);
             }
+
+            /** What the gate does to another process (a request or a CLI command) while the snapshot is taken. */
+            private function otherProcess(): ?int
+            {
+                Lease::disown();
+                $status = null;
+                try {
+                    (new MaintenanceGate($this->container, 'cli', ['./cli', 'list'], function (int $code) use (&$status): never {
+                        $status = $code;
+                        throw new \RuntimeException('gate exit');
+                    }))->onBootstrap();
+                } catch (\RuntimeException) {
+                } finally {
+                    Lease::own();
+                }
+
+                return $status;
+            }
         };
         unset($this->container['lifeboatBackup']);
         $this->container['lifeboatBackup'] = $probe;
 
-        // A failed safety backup stops the restore before the lease and the copy.
+        // A failed safety backup stops the restore before the copy, and releases the lease it took.
         $probe->fail = true;
         self::assertCode('disk_space', fn () => $this->service()->restore($id, null, [], 1));
         $this->assertUntouched('changed title', 1);
+        $this->assertSame('{"code":"disk_space","phase":"safety","lease":"released"}', $this->lastLog()['detail']);
 
         $probe->fail = false;
         $report = $this->service()->restore($id, null, [], 1);
 
-        $this->assertSame(['lease' => false, 'title' => 'changed title', 'kind' => 'safety', 'files' => true], $probe->seen[1]);
+        $this->assertSame(['lease' => true, 'owned' => true, 'other' => BaseCommand::EXIT_LEASE_HELD, 'title' => 'changed title', 'kind' => 'safety', 'files' => true], $probe->seen[1]);
         $safety = $this->container['lifeboatArchives']->get($report->safetyArchiveId);
         $this->assertSame('safety', $safety['kind']);
         $this->assertSame('archived title', $this->title());
+        $this->assertFalse($this->leaseHeld());
 
         // The safety archive holds the pre-restore database: restoring it brings the change back.
         $this->service()->restore($report->safetyArchiveId, null, [], 1);
@@ -523,7 +551,7 @@ class RestoreServiceTest extends LifeboatTestCase
         $this->assertSame(['operation' => 'restore'], $e->context());
         $this->assertCount(1, $this->archiveRows(), 'no safety backup, so no safety pool rotation');
         $this->assertSame('changed title', $this->title());
-        $this->assertSame('{"code":"lease_held","phase":"safety"}', $this->lastLog()['detail']);
+        $this->assertSame('{"code":"lease_held","phase":"lease"}', $this->lastLog()['detail']);
         $this->assertTrue($this->leaseHeld(), 'the other lease is left alone');
     }
 
