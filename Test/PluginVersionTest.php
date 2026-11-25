@@ -34,7 +34,7 @@ class PluginVersionTest extends Base
         $version = json_decode(file_get_contents($root.'/plugin.json'), true)['version'];
         $this->assertMatchesRegularExpression('/^## '.preg_quote($version, '/').' — /m', (string) @file_get_contents($root.'/CHANGELOG.md'));
         $workflow = (string) @file_get_contents($root.'/.github/workflows/release.yml');
-        $this->assertMatchesRegularExpression('#uses: carmelosantana/kanboard-plugins/\.github/workflows/plugin-release\.yml@[0-9a-f]{40}#', $workflow);
+        $this->assertMatchesRegularExpression('#uses: carmelosantana/kanboard-plugin-ci/\.github/workflows/plugin-release\.yml@[0-9a-f]{40}#', $workflow);
         $this->assertStringContainsString('ship-docs: false', $workflow);
     }
 }
