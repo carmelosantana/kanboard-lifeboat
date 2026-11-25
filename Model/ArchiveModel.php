@@ -109,8 +109,8 @@ class ArchiveModel extends Base
 
     /**
      * Keeps the newest max(1, $keep) manual and scheduled archives (one pool) and the newest SAFETY_KEEP safety
-     * archives; deletes the rest, file and row, and answers their ids. $except (the archive a run just created)
-     * is never deleted and counts towards its pool's limit.
+     * archives; deletes the rest, file and row, and answers their ids. $except (the archive a run just created,
+     * and during a restore the archive being restored) is never deleted and counts towards its pool's limit.
      *
      * Every candidate is tried: one that cannot be deleted is skipped, and after the pass RetentionIncomplete
      * carries the ids deleted and the ids left behind.
@@ -118,17 +118,20 @@ class ArchiveModel extends Base
      * @return int[]
      * @throws RetentionIncomplete
      */
-    public function applyRetention(int $keep, ?int $except = null): array
+    /** @param int|list<int>|null $except */
+    public function applyRetention(int $keep, int|array|null $except = null): array
     {
+        $except = array_values(array_unique(array_map('intval', (array) $except)));
         $deleted = [];
         $failed = [];
         $first = null;
         foreach ([[['manual', 'scheduled'], max(1, $keep)], [['safety'], self::SAFETY_KEEP]] as [$kinds, $limit]) {
             $ids = array_map('intval', $this->db->table(self::TABLE)
                 ->in('kind', $kinds)->desc('created_at')->desc('id')->findAllByColumn('id'));
-            if ($except !== null && in_array($except, $ids, true)) {
-                $ids = array_values(array_diff($ids, [$except]));
-                $limit--;
+            $kept = array_intersect($ids, $except);
+            if ($kept !== []) {
+                $ids = array_values(array_diff($ids, $except));
+                $limit -= count($kept);
             }
             foreach (array_slice($ids, max(0, $limit)) as $id) {
                 try {

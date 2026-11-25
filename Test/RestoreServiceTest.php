@@ -195,7 +195,7 @@ class RestoreServiceTest extends LifeboatTestCase
             public array $seen = [];
             public bool $fail = false;
 
-            public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock): int
+            public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock, array $protect = []): int
             {
                 $db = $this->container['db'];
                 $this->seen[] = [
@@ -208,7 +208,7 @@ class RestoreServiceTest extends LifeboatTestCase
                     throw new LifeboatException('disk_space', ['where' => 'archives']);
                 }
 
-                return parent::createWithHeldLock($includeFiles, $passphrase, $kind, $userId, $lock);
+                return parent::createWithHeldLock($includeFiles, $passphrase, $kind, $userId, $lock, $protect);
             }
         };
         unset($this->container['lifeboatBackup']);
@@ -248,7 +248,7 @@ class RestoreServiceTest extends LifeboatTestCase
         rename($this->files.'/projects', $this->base.'/projects-real');
         symlink($outside, $this->files.'/projects');
         $e = self::assertCode('archive_invalid', fn () => $this->service()->restore($id, null, [], 1));
-        $this->assertSame('destination', $e->context()['rule'] ?? null);
+        $this->assertSame(['rule' => 'destination', 'path' => 'projects/1/bbbb'], $e->context(), 'the relative path, rawurlencoded per segment');
         $this->assertSame(['sentinel'], self::names($outside), 'nothing written outside FILES_DIR');
         $this->assertSame('a local edit that is a good deal longer than the archived bytes', file_get_contents($this->files.'/tasks/1/aaaa'));
         $this->assertUntouched('changed title', 1);
@@ -431,6 +431,80 @@ class RestoreServiceTest extends LifeboatTestCase
         $this->assertSame('changed title', $this->title(), 'SQLite did roll back');
         $this->assertSame('{"code":"database","phase":"copy","safety":2,"lease":"held"}', $this->lastLog()['detail']);
         $this->assertTrue($this->container['lifeboatLease']->unlockWithCode($codes[0], null, '203.0.113.1'), 'the run ended: the code opens it');
+    }
+
+    public function testSourceArchiveSurvivesSafetyRetention(): void
+    {
+        // Restoring the oldest of SAFETY_KEEP safety archives makes a new one; retention must not retire the source.
+        $backup = $this->container['lifeboatBackup'];
+        $ids = [];
+        for ($i = 0; $i < \Kanboard\Plugin\Lifeboat\Model\ArchiveModel::SAFETY_KEEP; $i++) {
+            $ids[] = $backup->create(true, null, 'safety', 1);
+        }
+        $oldest = $ids[0];
+        $path = $this->container['lifeboatArchives']->pathOf($oldest);
+        $this->setTitle('changed title');
+
+        $this->service()->restore($oldest, null, [], 1);
+        $this->assertSame('archived title', $this->title());
+        $this->assertNotNull($this->container['lifeboatArchives']->get($oldest), 'kept after a successful restore');
+        $this->assertFileExists($path);
+
+        $this->setTitle('changed again');
+        $this->db()->getConnection()->exec("CREATE TRIGGER lb_doctor AFTER INSERT ON tasks BEGIN UPDATE tasks SET title = 'doctored' WHERE id = NEW.id; END");
+        self::assertCode('verify_failed', fn () => $this->service()->restore($oldest, null, [], 1));
+        $this->assertNotNull($this->container['lifeboatArchives']->get($oldest), 'kept after a failed restore');
+        $this->assertFileExists($path);
+        $this->assertSame($path, $this->container['lifeboatArchives']->pathOf($oldest));
+    }
+
+    public function testHeldLeaseStopsBeforeTheSafetyBackup(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        $this->container['lifeboatLease']->acquire('migrate', 1);
+
+        $e = self::assertCode('lease_held', fn () => $this->service()->restore($id, null, [], 1));
+        $this->assertSame(['operation' => 'restore'], $e->context());
+        $this->assertCount(1, $this->archiveRows(), 'no safety backup, so no safety pool rotation');
+        $this->assertSame('changed title', $this->title());
+        $this->assertSame('{"code":"lease_held","phase":"safety"}', $this->lastLog()['detail']);
+        $this->assertTrue($this->leaseHeld(), 'the other lease is left alone');
+    }
+
+    public function testSafetyRestoreNeedsDiskAndLogsItsCode(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('root ignores directory permissions');
+        }
+        $this->write('tasks/1/aaaa', 'archived task file');
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        $this->write('tasks/1/aaaa', 'local task file');
+        chmod($this->files.'/tasks/1', 0500);
+        // Free space under tmp/ is asked twice: the pre-flight (plenty), then before decrypting the safety archive (none).
+        $tmpCalls = 0;
+        $tmpDir = realpath($this->container['lifeboatPaths']->tmp());
+        $free = function (string $dir) use (&$tmpCalls, $tmpDir) {
+            if ($dir === $tmpDir && ++$tmpCalls > 1) {
+                return 10;
+            }
+
+            return PHP_INT_MAX;
+        };
+        try {
+            self::assertCode('archive_invalid', fn () => (new RestoreService($this->container, null, $free))->restore($id, null, [], 1));
+        } finally {
+            chmod($this->files.'/tasks/1', 0755);
+        }
+
+        $this->assertSame(2, $tmpCalls);
+        $detail = json_decode($this->lastLog()['detail'], true);
+        $this->assertSame('not_restored', $detail['database']);
+        $this->assertSame('disk_space', $detail['database_code']);
+        $this->assertSame('held', $detail['lease'], 'the safety database is not back: the lease stays');
+        $this->assertTrue($this->leaseHeld());
+        $this->assertSame('archived title', $this->title(), 'the committed copy is left as it was, not half-replaced');
     }
 
     public function testManifestArchiveIdMustMatchTheHeader(): void

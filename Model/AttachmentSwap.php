@@ -10,7 +10,8 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  *
  * - check(): read-only, before anything is written. Every destination must stay inside realpath(FILES_DIR): no
  *   directory on the way may be a symlink or a non-directory, and no destination may be a directory. Otherwise
- *   archive_invalid {rule: destination}. Names were already checked by the EntryPolicy when the archive opened
+ *   archive_invalid {rule: destination, path} (relative, rawurlencoded per segment; no path when FILES_DIR itself
+ *   is not a directory). Names were already checked by the EntryPolicy when the archive opened
  *   (no `..`, absolute or executable names: `.php`, `.phtml`, `.phar`, `.htaccess`, … never get this far).
  * - stage(): extracts every file into the staging directory under tmp/ (ArchiveReader::extractFile checks each
  *   one's size and SHA-256 against the manifest as it streams). The restore stages before the database copy, so
@@ -46,13 +47,13 @@ final class AttachmentSwap
         $root = realpath($this->filesDir);
         if ($root === false) {
             if (is_link($this->filesDir) || file_exists($this->filesDir)) {
-                self::refuse();
+                self::refuse(null);
             }
 
             return; // created by stage(); nothing under it can lead out yet
         }
         if (!is_dir($root)) {
-            self::refuse();
+            self::refuse(null);
         }
         foreach ($paths as $path) {
             $segments = explode('/', $path);
@@ -61,12 +62,12 @@ final class AttachmentSwap
             foreach ($segments as $segment) {
                 $dir .= '/'.$segment;
                 if (is_link($dir) || (file_exists($dir) && !is_dir($dir))) {
-                    self::refuse();
+                    self::refuse($path);
                 }
             }
             $target = $dir.'/'.$file;
             if (!is_link($target) && is_dir($target)) {
-                self::refuse();
+                self::refuse($path);
             }
         }
     }
@@ -112,7 +113,7 @@ final class AttachmentSwap
                 }
             }
             if (realpath($dir) !== $dir) {
-                self::refuse();
+                self::refuse($path);
             }
             $target = $dir.'/'.$file;
             $replaced = is_link($target) || file_exists($target);
@@ -160,8 +161,14 @@ final class AttachmentSwap
         return $out;
     }
 
-    private static function refuse(): never
+    /** @param ?string $path the attachment's relative path; null when FILES_DIR itself is the problem */
+    private static function refuse(?string $path): never
     {
-        throw new LifeboatException('archive_invalid', ['rule' => 'destination']);
+        $context = ['rule' => 'destination'];
+        if ($path !== null) {
+            // As the Exporter reports paths: relative, each segment rawurlencoded.
+            $context['path'] = implode('/', array_map('rawurlencode', explode('/', $path)));
+        }
+        throw new LifeboatException('archive_invalid', $context);
     }
 }

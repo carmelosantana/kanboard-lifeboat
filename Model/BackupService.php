@@ -77,7 +77,7 @@ class BackupService extends Base
     /** Runs one backup and answers the new archive's row id. */
     public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId): int
     {
-        return $this->run($includeFiles, $passphrase, $kind, $userId, null);
+        return $this->run($includeFiles, $passphrase, $kind, $userId, null, []);
     }
 
     /**
@@ -86,18 +86,22 @@ class BackupService extends Base
      * decrypted archive). The Exporter still removes its own temp files.
      *
      * @param resource $lock the caller's held RunLock
+     * @param list<int> $protect archives retention must keep this run (the archive being restored)
      */
-    public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock): int
+    public function createWithHeldLock(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $lock, array $protect = []): int
     {
         if (!is_resource($lock)) {
             throw new \LogicException('A held run lock is required');
         }
 
-        return $this->run($includeFiles, $passphrase, $kind, $userId, $lock);
+        return $this->run($includeFiles, $passphrase, $kind, $userId, $lock, $protect);
     }
 
-    /** @param ?resource $heldLock null: take (and release) the run lock here */
-    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock): int
+    /**
+     * @param ?resource $heldLock null: take (and release) the run lock here
+     * @param list<int> $protect archives retention keeps besides the new one
+     */
+    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect): int
     {
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
@@ -144,7 +148,7 @@ class BackupService extends Base
 
             // Still under the run lock: no other run's new archive, and no archive a restore is opening, is
             // deleted. Neither step can fail the backup now that it is registered.
-            $deleted = $this->retention($id, $userId);
+            $deleted = $this->retention([$id, ...$protect], $userId);
             $this->safeLog('backup', 'ok', [
                 'archive' => $id,
                 'kind' => $kind,
@@ -311,10 +315,11 @@ class BackupService extends Base
     }
 
     /** @return int[] archives retention deleted (also on a partial pass); a retention failure is logged, never fails the backup */
-    private function retention(int $id, ?int $userId): array
+    /** @param list<int> $keep the new archive plus any the caller protects */
+    private function retention(array $keep, ?int $userId): array
     {
         try {
-            return $this->archives()->applyRetention($this->settings()->retentionLocal(), $id);
+            return $this->archives()->applyRetention($this->settings()->retentionLocal(), $keep);
         } catch (RetentionIncomplete $e) {
             $this->safeLog('retention', 'fail', ['code' => self::errorCode($e->getPrevious() ?? $e), 'failed' => $e->failed], $userId);
 

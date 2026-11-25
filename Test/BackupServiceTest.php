@@ -42,7 +42,7 @@ class BackupServiceTest extends LifeboatTestCase
                 parent::__construct($c);
             }
 
-            public function applyRetention(int $keep, ?int $except = null): array
+            public function applyRetention(int $keep, int|array|null $except = null): array
             {
                 $fh = fopen($this->lockPath, 'c');
                 $this->lockFree = flock($fh, LOCK_EX | LOCK_NB);
@@ -64,7 +64,7 @@ class BackupServiceTest extends LifeboatTestCase
         // As ArchiveModel::delete does when a file cannot be removed (ArchiveModelTest covers that branch).
         unset($this->container['lifeboatArchives']);
         $this->container['lifeboatArchives'] = new class ($this->container) extends ArchiveModel {
-            public function applyRetention(int $keep, ?int $except = null): array
+            public function applyRetention(int $keep, int|array|null $except = null): array
             {
                 throw new \RuntimeException('Cannot remove the archive file');
             }
@@ -82,7 +82,7 @@ class BackupServiceTest extends LifeboatTestCase
     {
         unset($this->container['lifeboatArchives']);
         $this->container['lifeboatArchives'] = new class ($this->container) extends ArchiveModel {
-            public function applyRetention(int $keep, ?int $except = null): array
+            public function applyRetention(int $keep, int|array|null $except = null): array
             {
                 throw new RetentionIncomplete([4, 2], [3], new LifeboatException('disk_space'));
             }

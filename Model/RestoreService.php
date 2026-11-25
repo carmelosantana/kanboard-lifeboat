@@ -34,14 +34,16 @@ use Pimple\Container;
  *     unless the unowned tables equal $ackSkippedTables (as a set) and nothing else blocks. Nothing is written
  *     before this succeeds: a wrong key is decrypt_failed, no key at all key_missing (a restore never creates an
  *     instance key), with no safety backup and no lease (Review Focus 3).
- *  2. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists);
+ *  2. safety backup (BackupService under the held run lock, attachments included when FILES_DIR exists), after
+ *     checking no other lease is held; its retention never retires the archive being restored;
  *  3. the maintenance lease; this process marks itself the owner (the gate never 503s it) and hands the one-time
  *     unlock code to $onLeaseCode (shown to the admin; never stored or logged);
  *  4. attachments staged under tmp/files-<id>/ and checked against the manifest;
  *  5. RowCopier::replace in one transaction with the Verifier inside it (a verify failure rolls back, so there
  *     is no verified-then-failed commit); application_url is put back to the target's value after verifying;
  *  6. staged files renamed into FILES_DIR. If that fails after the commit, the swapped files are put back
- *     (AttachmentSwap::rollback) and the safety archive's database is restored through RowCopier too;
+ *     (AttachmentSwap::rollback) and the safety archive's database is restored through RowCopier too (only
+ *     with free disk for twice that archive; its error code is logged as database_code);
  *  7. SessionPurge;
  *  8. lease released, `restore ok` logged (ids and codes only), the report returned.
  *
@@ -121,6 +123,8 @@ class RestoreService extends Base
         if (function_exists('set_time_limit')) {
             @set_time_limit(0);
         }
+        // A closed browser tab must not stop a restore between the commit and the session purge.
+        ignore_user_abort(true);
         $phase = 'preflight';
         $lock = null;
         $tmp = null;
@@ -146,8 +150,14 @@ class RestoreService extends Base
             }
 
             $phase = 'safety';
+            if ($this->lease()->held()) {
+                // Another operation's lease: stop before a safety backup rotates the safety pool for nothing.
+                throw new LifeboatException('lease_held', ['operation' => 'restore']);
+            }
             $filesDir = $this->env()->filesDir();
-            $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock);
+            // The archive being restored is never retired by this safety backup's retention.
+            $protect = is_int($archiveRef) ? [$archiveRef] : [];
+            $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock, $protect);
 
             $phase = 'lease';
             $code = $this->lease()->acquire('restore', $userId);
@@ -172,7 +182,11 @@ class RestoreService extends Base
                 $restored = $swap->swap();
             } catch (\Throwable $e) {
                 $undo = ['files' => $swap->rollback()];
-                $undo['database'] = $this->restoreSafety($safety, $tmp) ? 'restored' : 'not_restored';
+                $code = $this->restoreSafety($safety, $tmp);
+                $undo['database'] = $code === null ? 'restored' : 'not_restored';
+                if ($code !== null) {
+                    $undo['database_code'] = $code;
+                }
                 throw $e instanceof LifeboatException ? $e : new LifeboatException('archive_invalid', ['reason' => 'io'], $e);
             }
 
@@ -273,24 +287,28 @@ class RestoreService extends Base
 
     /**
      * Restores the safety archive's database (after the attachment swap failed past the commit), through the same
-     * RowCopier and Verifier. Answers false (and keeps going) when that fails too.
+     * RowCopier and Verifier. Free disk for twice the safety archive is checked before decrypting it; without
+     * it nothing is started. Answers null when the database is back, else the error code (it never throws).
      */
-    private function restoreSafety(int $safety, TempFiles $tmp): bool
+    private function restoreSafety(int $safety, TempFiles $tmp): ?string
     {
         $reader = null;
         $plain = null;
         try {
+            $path = $this->archives()->pathOf($safety);
+            clearstatcache(true, $path);
+            Preflight::diskSpace((int) filesize($path), $tmp->dir(), $this->freeBytes);
             $store = new KeyStore($this->paths()->root(), $this->env()->envKey());
             $plain = $tmp->create('.zip');
-            ArchiveCipher::decrypt($this->archives()->pathOf($safety), $plain, fn () => Key::instance($store->instanceKey()));
+            ArchiveCipher::decrypt($path, $plain, fn () => Key::instance($store->instanceKey()));
             $reader = ArchiveReader::open($plain, new EntryPolicy(freeBytes: $this->freeBytes));
             $pdo = $this->env()->pdo();
             $committing = false;
             $this->copy($pdo, CopyPlan::forTarget(new Introspector($pdo), $reader->manifest(), []), $reader->manifest(), $reader, $committing);
 
-            return true;
-        } catch (\Throwable) {
-            return false;
+            return null;
+        } catch (\Throwable $e) {
+            return self::errorCode($e);
         } finally {
             $reader?->close();
             if ($plain !== null) {
