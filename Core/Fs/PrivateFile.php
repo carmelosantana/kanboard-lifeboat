@@ -64,7 +64,7 @@ final class PrivateFile
     }
 
     /** Writes all of $data or throws. */
-    public static function writeAll($fh, string $data): void
+    public static function writeAll($fh, #[\SensitiveParameter] string $data): void
     {
         for ($done = 0, $len = strlen($data); $done < $len; $done += $n) {
             $n = fwrite($fh, $done === 0 ? $data : substr($data, $done));

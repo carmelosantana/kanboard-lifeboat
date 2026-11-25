@@ -471,6 +471,8 @@ class ArchiveCipherTest extends TestCase
             [Key::class, 'destinationSecrets', 'instanceRaw'],
             [KeyStore::class, '__construct', 'envKey'],
             [KeyStore::class, 'decodeEnv', 'value'],
+            // M6: the key file's bytes pass through here.
+            [\Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile::class, 'writeAll', 'data'],
         ];
         foreach ($sensitive as [$class, $method, $param]) {
             $p = array_values(array_filter(
