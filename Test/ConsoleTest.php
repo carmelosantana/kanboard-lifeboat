@@ -500,6 +500,28 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertDirectoryDoesNotExist($this->root, 'nothing written');
     }
 
+    /** The DATA_DIR-only fallback never lets root anchor on a root-owned DATA_DIR: root is not the web server's user. */
+    public function testRootRefusedWhenOnlyARootOwnedDataDirExists(): void
+    {
+        self::rmTree($this->files);
+        $this->assertDirectoryDoesNotExist($this->root);
+        $backup = new ConsoleTestBackupCommand($this->container);
+        $backup->uid = 0;
+        $backup->owners = [$this->base => 0];
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('runs as root', $t->getErrorOutput());
+        $this->assertStringContainsString("Run it as the web server's user", $t->getErrorOutput());
+        $this->assertDirectoryDoesNotExist($this->root, 'nothing written');
+
+        // Another uid on a root-owned DATA_DIR is refused by the owner rule as before; root on a DATA_DIR it does
+        // not own too.
+        $backup->owners = [$this->base => 33];
+        $t = $this->cli('lifeboat:backup', [], [], false, $backup);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('data/ belongs to user 33', $t->getErrorOutput());
+    }
+
     /** R33: a secret flag with a terminal on stdin refuses (typed text would echo); nothing is read. */
     public function testSecretFlagsRefuseATerminal(): void
     {
@@ -577,12 +599,15 @@ class ConsoleTest extends LifeboatTestCase
     /** Archive-derived names are shown as text: no console markup, no control characters. */
     public function testArchiveStringsAreEscaped(): void
     {
-        $this->container['db']->table('users')->insert(['username' => "<error>evil</error>\x1b[31m\x07", 'password' => 'x', 'role' => 'app-admin', 'is_active' => 1]);
+        // C0 (ESC, BEL) and UTF-8 C1 controls (U+009B CSI, U+0085 NEL) are all dropped.
+        $this->container['db']->table('users')->insert(['username' => "<error>evil</error>\x1b[31m\x07\u{9B}2J\u{85}end", 'password' => 'x', 'role' => 'app-admin', 'is_active' => 1]);
         $id = $this->backup();
         $t = $this->cli('lifeboat:restore', ['archive' => (string) $id]);
-        $this->assertStringContainsString('<error>evil</error>[31m', $t->getDisplay());
+        $this->assertStringContainsString('<error>evil</error>[31m2Jend', $t->getDisplay());
         $this->assertStringNotContainsString("\x1b", $t->getDisplay());
         $this->assertStringNotContainsString("\x07", $t->getDisplay());
+        $this->assertStringNotContainsString("\u{9B}", $t->getDisplay());
+        $this->assertStringNotContainsString("\u{85}", $t->getDisplay());
     }
 
     /** R32: the spec's inner name (`.zip`) is also addressable in import/; the content still decides. */

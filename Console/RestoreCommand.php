@@ -226,10 +226,10 @@ class RestoreCommand extends BaseCommand
         }
     }
 
-    /** An archive-derived string as plain console text: C0 controls and DEL removed, console markup escaped. */
+    /** An archive-derived string as plain console text: C0 controls, DEL and UTF-8 C1 controls removed, console markup escaped. */
     private static function text(string $value): string
     {
-        return OutputFormatter::escape((string) preg_replace('/[\x00-\x1F\x7F]/', '', $value));
+        return OutputFormatter::escape((string) preg_replace('/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]/', '', $value));
     }
 
     /** @param list<string> $values */

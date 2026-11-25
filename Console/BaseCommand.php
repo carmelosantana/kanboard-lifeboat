@@ -48,7 +48,8 @@ abstract class BaseCommand extends KanboardCommand
      * a backup or restore run as root (as `docker exec` does by default) would leave the key, archives, run.lock
      * and restored attachments owned by root, unreadable by the web server. DATA_DIR alone is never the anchor
      * once Lifeboat or Kanboard wrote anything: a root-owned data/ beside a www-data data/files must not lock
-     * everyone out. An unknown uid does not refuse. lifeboat:unlock never asks.
+     * everyone out. Root on a root-owned DATA_DIR (the fallback) is refused: root is never the web server's user.
+     * An unknown uid does not refuse. lifeboat:unlock never asks.
      */
     protected function ownerMatches(OutputInterface $output): bool
     {
@@ -63,6 +64,13 @@ abstract class BaseCommand extends KanboardCommand
         );
         if ($dirs === []) {
             $dirs = ['data/' => dirname($root)];
+            clearstatcache(true, $dirs['data/']);
+            if ($uid === 0 && $this->ownerOf($dirs['data/']) === 0) {
+                // A root-owned DATA_DIR says nothing about the web server's user, and root never is it.
+                self::stderr($output)->writeln('Refused: this command runs as root, and only a root-owned data/ exists yet, so the files it writes would belong to root and the web server could not read them. Run it as the web server\'s user (for example: docker compose exec --user <uid> … or sudo -u www-data ./cli …). Nothing was changed.');
+
+                return false;
+            }
         }
         foreach ($dirs as $label => $dir) {
             clearstatcache(true, $dir);

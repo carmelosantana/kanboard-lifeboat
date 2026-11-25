@@ -436,6 +436,22 @@ class LeaseTest extends LifeboatTestCase
         $this->assertStringContainsString('lease file: cleared', $tester->getDisplay());
     }
 
+    /** A lease known only from its row (data/lifeboat gone): lifeboat:unlock clears it and creates no directory. */
+    public function testUnlockCreatesNoLifeboatDirectory(): void
+    {
+        $this->lease()->acquire('restore', 1);
+        self::rmTree($this->root);
+        $this->assertTrue($this->lease()->held());
+
+        $app = new Application();
+        $app->add(new UnlockCommand($this->container));
+        $tester = new CommandTester($app->find('lifeboat:unlock'));
+        $this->assertSame(0, $tester->execute([]), $tester->getDisplay());
+        $this->assertStringContainsString('Maintenance lease cleared.', $tester->getDisplay());
+        $this->assertFalse($this->lease()->held());
+        $this->assertDirectoryDoesNotExist($this->root);
+    }
+
     public function testAcquireReportsAnUnreadableRowAsTheDatabaseError(): void
     {
         // held() fails closed, but acquire() must not blame a lease that does not exist.

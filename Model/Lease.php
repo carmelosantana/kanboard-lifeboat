@@ -247,7 +247,9 @@ class Lease extends Base
     /** @throws LifeboatException lease_held {operation, reason: running} while a live run holds run.lock */
     private function refuseWhileRunning(string $operation): void
     {
-        if (RunLock::heldByARun($this->paths()->runLock())) {
+        // No data/lifeboat means no run.lock and no run: probe without creating the directory (lifeboat:unlock).
+        $root = $this->paths()->root();
+        if (is_dir($root) && RunLock::heldByARun($root.'/run.lock')) {
             throw new LifeboatException('lease_held', ['operation' => $operation, 'reason' => 'running']);
         }
     }
