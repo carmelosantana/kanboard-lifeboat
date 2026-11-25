@@ -3,6 +3,7 @@ namespace Kanboard\Plugin\Lifeboat\Core\Copy;
 
 use InvalidArgumentException;
 use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use PDO;
 use PDOStatement;
 
@@ -19,6 +20,9 @@ use PDOStatement;
  * Postgres sequences: each planned table's sequence is set to MAX(key) after the inserts and the $beforeCommit
  * hook, right before COMMIT. setval() is not transactional, so after a rollback the sequences are set again from
  * the rows the rollback left.
+ *
+ * Before any delete, every CopyPlan::$guarded table must be empty (ruling R20): a delete would cascade into it or
+ * orphan its rows.
  *
  * Anything thrown (by $rowsFor mid-stream, the database or $beforeCommit) rolls the whole copy back and is
  * rethrown unchanged.
@@ -40,19 +44,30 @@ final class RowCopier
     /**
      * @param callable(string): iterable<array<string, int|string|null>> $rowsFor a table's normalised rows, keyed by
      *     at least the plan's columns for it
-     * @param ?callable(): void $beforeCommit runs inside the transaction after the inserts (the Verifier goes here, so
-     *     a failed verify rolls back)
+     * @param callable(): void $beforeCommit runs inside the transaction after the inserts: the Verifier, so a failed
+     *     verify rolls back (there is no unverified commit)
+     * @throws LifeboatException table_unowned {table, side: target}: a guarded table
+     *     (CopyPlan::$guarded) holds rows, checked inside the transaction before any delete
      */
-    public function replace(CopyPlan $plan, callable $rowsFor, ?callable $beforeCommit = null): void
+    public function replace(CopyPlan $plan, callable $rowsFor, callable $beforeCommit): void
     {
-        $restore = $this->relaxForeignKeys();
+        $restore = static function (): void {
+        };
         $sequencesSet = false;
         $failed = true;
         try {
+            // Inside the try: a SET failing after FOREIGN_KEY_CHECKS = 0 still puts the settings back.
+            $restore = $this->foreignKeyRestorer();
+            $this->relaxForeignKeys();
             $this->target->beginTransaction();
             try {
                 if ($this->driver === 'sqlite') {
                     $this->target->exec('PRAGMA defer_foreign_keys = ON');
+                }
+                foreach (array_keys($plan->guarded) as $table) {
+                    if ($this->target->query('SELECT 1 FROM '.$this->quote($table).' LIMIT 1')->fetchColumn() !== false) {
+                        throw new LifeboatException('table_unowned', ['table' => $table, 'side' => 'target']);
+                    }
                 }
                 foreach (array_reverse($plan->tables) as $table) {
                     $this->target->exec('DELETE FROM '.$this->quote($table));
@@ -60,9 +75,7 @@ final class RowCopier
                 foreach ($plan->tables as $table) {
                     $this->insert($table, $plan->columns[$table], $rowsFor($table));
                 }
-                if ($beforeCommit !== null) {
-                    $beforeCommit();
-                }
+                $beforeCommit();
                 if ($this->driver === 'postgres') {
                     $sequencesSet = true;
                     $this->setSequences($plan);
@@ -151,28 +164,34 @@ final class RowCopier
     }
 
     /**
+     * Reads the session settings relaxForeignKeys() changes, before it changes them.
+     *
+     * @return \Closure(): void puts them back
+     */
+    private function foreignKeyRestorer(): \Closure
+    {
+        if ($this->driver !== 'mysql') {
+            return static function (): void {
+            };
+        }
+        $before = $this->target->query('SELECT @@SESSION.foreign_key_checks, @@SESSION.sql_mode')->fetch(PDO::FETCH_NUM);
+
+        return function () use ($before): void {
+            // An int literal: MySQL refuses the quoted '1' an emulated placeholder would send.
+            $this->target->exec('SET SESSION FOREIGN_KEY_CHECKS = '.((int) $before[0] ? 1 : 0));
+            $this->target->prepare('SET SESSION sql_mode = ?')->execute([(string) $before[1]]);
+        };
+    }
+
+    /**
      * MySQL: foreign key checks off and NO_AUTO_VALUE_ON_ZERO on, for the session. SQLite needs nothing here: its
      * pragma is set inside the transaction, and SQLite switches it off itself at COMMIT and ROLLBACK.
-     *
-     * @return \Closure(): void puts the previous settings back
      */
-    private function relaxForeignKeys(): \Closure
+    private function relaxForeignKeys(): void
     {
-        switch ($this->driver) {
-            case 'mysql':
-                $before = $this->target->query('SELECT @@SESSION.foreign_key_checks, @@SESSION.sql_mode')->fetch(PDO::FETCH_NUM);
-                $this->target->exec('SET SESSION FOREIGN_KEY_CHECKS = 0');
-                $this->target->exec("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO')");
-
-                return function () use ($before): void {
-                    // An int literal: MySQL refuses the quoted '1' an emulated placeholder would send.
-                    $this->target->exec('SET SESSION FOREIGN_KEY_CHECKS = '.((int) $before[0] ? 1 : 0));
-                    $this->target->prepare('SET SESSION sql_mode = ?')->execute([(string) $before[1]]);
-                };
-
-            default:
-                return static function (): void {
-                };
+        if ($this->driver === 'mysql') {
+            $this->target->exec('SET SESSION FOREIGN_KEY_CHECKS = 0');
+            $this->target->exec("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO')");
         }
     }
 

@@ -119,7 +119,7 @@ class RestoreEngineTest extends TestCase
             $context = $e->context();
             $this->assertSame('orphan', $context['check']);
             if ($engine === 'sqlite') {
-                $this->assertSame(['table' => 'tasks', 'id' => 3, 'check' => 'orphan'], $context);
+                $this->assertSame(['table' => 'tasks', 'id' => 3, 'row' => null, 'check' => 'orphan'], $context);
             } else {
                 $refs = array_column((new Introspector($b))->table($context['table'])->foreignKeys, 'refTable');
                 $this->assertContains('projects', $refs, $context['table'].' references projects');
@@ -128,6 +128,35 @@ class RestoreEngineTest extends TestCase
         }
         $this->assertFalse($b->inTransaction());
         $this->assertSame($before, RestoreFixture::dump($b), 'rolled back');
+    }
+
+    public function testRowsOutsideThePlanRefused(): void
+    {
+        // Kills (ruling R20): deleting tasks cascading into a target-only table (Postgres, SQLite) or leaving its
+        // rows orphaned unseen (MySQL, foreign key checks off).
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $engine = EngineFixture::engine();
+        $a = EngineFixture::fresh($engine);
+        EngineFixture::seed($a, 'basic');
+        $this->reader = RestoreFixture::archive($a, $this->dir);
+        $m = $this->reader->manifest();
+        $b = EngineFixture::fresh($engine);
+        EngineFixture::seed($b, 'basic');
+        $b->exec('CREATE TABLE plugin_notes (id INTEGER NOT NULL PRIMARY KEY, task_id INTEGER NOT NULL, FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE)');
+        $b->exec('INSERT INTO plugin_notes (id, task_id) VALUES (1, 1)');
+        $before = RestoreFixture::dump($b);
+        $plan = CopyPlan::forTarget(new Introspector($b), $m, []);
+        $reader = $this->reader;
+
+        try {
+            (new RowCopier($b))->replace($plan, fn (string $t) => $reader->rows($t), fn () => (new Verifier())->verify($b, $plan, $m, fn (string $t) => $reader->rows($t)));
+            $this->fail('table_unowned expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame('table_unowned', $e->code());
+            $this->assertSame(['table' => 'plugin_notes', 'side' => 'target'], $e->context());
+        }
+        $this->assertFalse($b->inTransaction());
+        $this->assertSame($before, RestoreFixture::dump($b));
     }
 
     private static function normalised(PDO $pdo, TableInfo $info): Generator

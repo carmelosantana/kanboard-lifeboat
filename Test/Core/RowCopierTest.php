@@ -123,7 +123,7 @@ class RowCopierTest extends TestCase
                 if ($t === $third) {
                     throw new LifeboatException('verify_failed', ['table' => $t]);
                 }
-            });
+            }, fn () => $this->fail('never reached'));
             $this->fail('the copy should fail');
         } catch (LifeboatException $e) {
             $this->assertSame(['table' => $third], $e->context());
@@ -147,7 +147,7 @@ class RowCopierTest extends TestCase
                     // NOT NULL column set to null: the engine refuses the insert.
                     yield $t === 'tasks' ? ['title' => null] + $row : $row;
                 }
-            });
+            }, fn () => $this->fail('never reached'));
         } finally {
             $this->assertFalse($this->b->inTransaction());
             $this->assertSame($before, RestoreFixture::dump($this->b));
@@ -183,7 +183,16 @@ class RowCopierTest extends TestCase
             $this->assertSame(['table' => 'gone_plugin_table'], $e->context());
         }
 
-        $plan = $this->plan($m, ['gone_plugin_table', 'tags']);
+        try {
+            $this->plan($m, ['gone_plugin_table', 'tags']);
+            $this->fail('a skipped table the target has is refused');
+        } catch (LifeboatException $e) {
+            $this->assertSame('table_unowned', $e->code());
+            $this->assertSame(['table' => 'tags', 'side' => 'skip_exists'], $e->context());
+        }
+
+        $m = $this->manifest(['tasks', 'projects', 'sessions', 'lifeboat_lease', 'gone_plugin_table']);
+        $plan = $this->plan($m, ['gone_plugin_table']);
         $this->assertSame(['projects', 'tasks'], $plan->tables, 'insert order: projects before tasks');
         $this->assertSame([], $plan->droppedColumns);
     }
@@ -221,20 +230,20 @@ class RowCopierTest extends TestCase
 
     public function testVerifyNamesTheFirstChangedRow(): void
     {
-        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 2, 'check' => 'hash'],
+        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 2, 'row' => 2, 'check' => 'hash'],
             fn () => $this->b->exec("UPDATE tasks SET title = 'tampered' WHERE id IN (2, 3)"));
     }
 
     public function testVerifyCatchesAMissingRow(): void
     {
-        $this->assertVerifyFailed(['table' => 'subtasks', 'id' => 1, 'check' => 'count'],
+        $this->assertVerifyFailed(['table' => 'subtasks', 'id' => 1, 'row' => 1, 'check' => 'count'],
             fn () => $this->b->exec('DELETE FROM subtasks WHERE id = 1'));
     }
 
     public function testVerifyCatchesAnOrphan(): void
     {
         // Deferred foreign keys let the orphan exist until COMMIT; the verifier must catch it first.
-        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 3, 'check' => 'orphan'],
+        $this->assertVerifyFailed(['table' => 'tasks', 'id' => 3, 'row' => null, 'check' => 'orphan'],
             fn () => $this->b->exec('UPDATE tasks SET project_id = 999 WHERE id = 3'));
     }
 
@@ -249,8 +258,89 @@ class RowCopierTest extends TestCase
             });
             $this->fail('verify_failed expected');
         } catch (LifeboatException $e) {
-            $this->assertSame(['table' => 'comments', 'id' => null, 'check' => 'count'], $e->context());
+            $this->assertSame(['table' => 'comments', 'id' => null, 'row' => null, 'check' => 'count'], $e->context());
         }
+    }
+
+    public function testNoCopyableColumnsIsArchiveInvalid(): void
+    {
+        try {
+            $this->plan($this->manifest(['tasks'], ['tasks' => ['legacy_only']]));
+            $this->fail('archive_invalid expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame(['table' => 'tasks', 'reason' => 'no_columns'], $e->context());
+        }
+    }
+
+    /** password_reset's primary key is the reset token: it must never reach the exception context. */
+    private function seedResetTokens(): void
+    {
+        foreach ([['tok-secret-a', 2], ['tok-secret-b', 3]] as [$token, $user]) {
+            $this->a->prepare("INSERT INTO password_reset (token, user_id, date_expiration, date_creation, ip, user_agent, is_active) VALUES (?, ?, 0, 0, '', '', 1)")
+                ->execute([$token, $user]);
+        }
+    }
+
+    public function testTextKeyHashMismatchReportsRowOrdinalNotKey(): void
+    {
+        // Kills: the raw primary key (a reset token) as `id`.
+        $this->seedResetTokens();
+        $this->assertVerifyFailed(['table' => 'password_reset', 'id' => null, 'row' => 2, 'check' => 'hash'],
+            fn () => $this->b->exec("UPDATE password_reset SET ip = 'x' WHERE token = 'tok-secret-b'"));
+    }
+
+    public function testTextKeyMissingRowReportsRowOrdinalNotKey(): void
+    {
+        $this->seedResetTokens();
+        $this->assertVerifyFailed(['table' => 'password_reset', 'id' => null, 'row' => 1, 'check' => 'count'],
+            fn () => $this->b->exec("DELETE FROM password_reset WHERE token = 'tok-secret-a'"));
+    }
+
+    public function testTextKeyOrphanReportsNoKey(): void
+    {
+        $this->seedResetTokens();
+        $this->assertVerifyFailed(['table' => 'password_reset', 'id' => null, 'row' => null, 'check' => 'orphan'],
+            fn () => $this->b->exec("UPDATE password_reset SET user_id = 999 WHERE token = 'tok-secret-a'"));
+    }
+
+    public function testTargetTableOutsideThePlanWithRowsIsRefused(): void
+    {
+        // Kills: deleting tasks cascading into a target-only plugin table (ruling R20).
+        $this->b->exec('CREATE TABLE plugin_notes (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE)');
+        $this->b->exec('INSERT INTO plugin_notes (id, task_id) VALUES (1, 1)');
+        $before = RestoreFixture::dump($this->b);
+        try {
+            $this->restore();
+            $this->fail('table_unowned expected');
+        } catch (LifeboatException $e) {
+            $this->assertSame('table_unowned', $e->code());
+            $this->assertSame(['table' => 'plugin_notes', 'side' => 'target'], $e->context());
+        }
+        $this->assertFalse($this->b->inTransaction());
+        $this->assertSame($before, RestoreFixture::dump($this->b));
+    }
+
+    public function testTargetTableOutsideThePlanIsOrphanChecked(): void
+    {
+        $this->b->exec('CREATE TABLE plugin_notes (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE)');
+        $this->assertVerifyFailed(['table' => 'plugin_notes', 'id' => 7, 'row' => null, 'check' => 'orphan'],
+            fn () => $this->b->exec('INSERT INTO plugin_notes (id, task_id) VALUES (7, 999)'));
+    }
+
+    public function testEmptyTargetTableOutsideThePlanIsFine(): void
+    {
+        $this->b->exec('CREATE TABLE plugin_notes (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE)');
+        $this->restore();
+        $this->assertSame(self::copied(RestoreFixture::dump($this->a)), array_diff_key(self::copied(RestoreFixture::dump($this->b)), ['plugin_notes' => 1]));
+    }
+
+    public function testSessionsOutsideThePlanDoNotBlock(): void
+    {
+        // remember_me references users but restore wipes it anyway (step 7).
+        $this->b->exec("INSERT INTO remember_me (user_id, ip, user_agent, token, sequence, expiration, date_creation) VALUES (2, '', '', 't', 's', 0, 0)");
+        $this->restore();
+        $this->assertSame(self::copied(RestoreFixture::dump($this->a)), self::copied(RestoreFixture::dump($this->b)));
     }
 
     /**
