@@ -10,6 +10,7 @@ use Kanboard\Plugin\Lifeboat\Model\Environment;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
+use Kanboard\Plugin\Lifeboat\Model\Reauth;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Kanboard\Plugin\Lifeboat\Model\SettingsModel;
 use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
@@ -28,6 +29,7 @@ class Plugin extends Base
         $this->container['lifeboatLease'] = fn ($c) => new Lease($c);
         $this->container['lifeboatGate'] = fn ($c) => new MaintenanceGate($c);
         $this->container['lifeboatRestore'] = fn ($c) => new RestoreService($c);
+        $this->container['lifeboatReauth'] = fn ($c) => new Reauth($c);
 
         // The 503 gate runs before every other app.bootstrap listener (other plugins' onStartup included), on
         // index.php, jsonrpc.php, ./cli and the queue worker alike. The gate is looked up per dispatch.

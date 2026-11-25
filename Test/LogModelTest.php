@@ -51,7 +51,7 @@ class LogModelTest extends LifeboatTestCase
 
     public function testSecurityActionsAlsoGoToTheSystemLogger(): void
     {
-        foreach (['restore', 'migrate', 'unlock', 'destination', 'key'] as $action) {
+        foreach (['restore', 'migrate', 'unlock', 'destination', 'key', 'reauth'] as $action) {
             $this->logModel()->add($action, 'ok', ['secretish' => 'never in the system log line'], 1);
         }
         $this->logModel()->add('backup', 'ok', [], 1);
@@ -63,8 +63,9 @@ class LogModelTest extends LifeboatTestCase
             ['info', 'Lifeboat: unlock ok'],
             ['info', 'Lifeboat: destination ok'],
             ['info', 'Lifeboat: key ok'],
+            ['info', 'Lifeboat: reauth ok'],
         ], $lines);
-        $this->assertCount(6, $this->logRows());
+        $this->assertCount(7, $this->logRows());
     }
 
     public function testARowThatCannotBeWrittenThrows(): void
