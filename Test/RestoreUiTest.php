@@ -1,0 +1,269 @@
+<?php
+require_once __DIR__.'/support/LifeboatControllerCase.php';
+
+use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
+use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Model\Lease;
+
+/**
+ * Settings → Lifeboat → Restore (spec: Flows → Restore; Decisions 2, 16, 17; rulings R5, R23, R27): upload,
+ * import tokens, pre-flight, and the run, whose one-time unlock code reaches the browser before the copy and is
+ * never written anywhere.
+ */
+class RestoreUiTest extends LifeboatControllerCase
+{
+    private const CODE = '/<code class="lifeboat-code"[^>]*>([0-9A-Z]{20})<\/code>/';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->assertSame(1, $this->container['projectModel']->create(['name' => 'Lifeboat UI test']));
+        $this->assertSame(1, $this->container['taskCreationModel']->create(['title' => 'archived title', 'project_id' => 1]));
+    }
+
+    private function title(): string
+    {
+        return (string) $this->container['db']->table('tasks')->eq('id', 1)->findOneColumn('title');
+    }
+
+    private function setTitle(string $title): void
+    {
+        $this->container['db']->table('tasks')->eq('id', 1)->update(['title' => $title]);
+    }
+
+    private function run_(array $post): array
+    {
+        return $this->ui('run', [], $post + ['csrf_token' => $this->csrf()]);
+    }
+
+    private function upload(string $bytes, string $name = 'mine.lbx', bool $uploaded = true): array
+    {
+        $tmp = $this->base.'/upload-'.bin2hex(random_bytes(4));
+        file_put_contents($tmp, $bytes);
+        if ($uploaded) {
+            LifeboatTestController::$uploaded[$tmp] = true;
+        }
+
+        return $this->ui('upload', [], ['csrf_token' => $this->csrf()], ['archive' => [
+            'name' => $name, 'type' => 'application/octet-stream', 'tmp_name' => $tmp, 'error' => UPLOAD_ERR_OK, 'size' => strlen($bytes),
+        ]]);
+    }
+
+    private function importNames(): array
+    {
+        return self::names($this->root.'/import');
+    }
+
+    /** The token the restore page offers for each file in import/. */
+    private function importTokens(): array
+    {
+        [, , $out] = $this->ui('restore');
+        preg_match_all('/value="i([0-9a-f]{64})"/', $out, $m);
+
+        return $m[1];
+    }
+
+    public function testRestorePageShowsTheUploadLimitAndSources(): void
+    {
+        $id = $this->backup();
+        [$status, , $out] = $this->ui('restore');
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('enctype="multipart/form-data"', $out);
+        $this->assertStringContainsString('value="a'.$id.'"', $out);
+        $this->assertStringContainsString('lifeboat-upload-limit', $out);
+    }
+
+    public function testUploadRefusesAnUnencryptedFile(): void
+    {
+        [, $response] = $this->upload("PK\x03\x04 a plain zip");
+        $this->assertSame([], $this->importNames(), 'refused before it is stored');
+        $this->assertStringContainsString('unencrypted', strtolower((string) ($this->flash()['failure'] ?? '')));
+        $this->assertStringContainsString('action=restore', $response->headers()['Location']);
+        $rows = $this->logRows();
+        $this->assertSame(['upload', 'fail', ['code' => 'unencrypted_untrusted']], [end($rows)['action'], end($rows)['outcome'], json_decode(end($rows)['detail'], true)]);
+    }
+
+    public function testUploadStoresUnderAGeneratedName(): void
+    {
+        $this->upload('LBX1'.random_bytes(64), '../../evil.php');
+        $names = $this->importNames();
+        $this->assertCount(1, $names);
+        $this->assertMatchesRegularExpression(ArchiveModel::NAME_REGEX, $names[0]);
+        $this->assertSame('0600', sprintf('%04o', fileperms($this->root.'/import/'.$names[0]) & 0777));
+        $this->assertNotEmpty($this->flash()['success'] ?? null);
+
+        // Not an uploaded file (is_uploaded_file false): refused, nothing stored.
+        $this->upload('LBX1'.random_bytes(8), 'x.lbx', false);
+        $this->assertCount(1, $this->importNames());
+    }
+
+    public function testImportIsAddressedByTokenOnly(): void
+    {
+        $id = $this->backup();
+        $name = $this->container['lifeboatArchives']->get($id)['filename'];
+        mkdir($this->root.'/import', 0700, true);
+        copy($this->container['lifeboatArchives']->pathOf($id), $this->root.'/import/'.$name);
+        $tokens = $this->importTokens();
+        $this->assertCount(1, $tokens);
+        $this->assertSame(hash_hmac('sha256', $name, (new KeyStore($this->root, null))->instanceKey()), $tokens[0], 'HMAC of the name under the instance key');
+
+        [$status, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'i'.$tokens[0]]);
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('name="confirm"', $out, 'the pre-flight passed and offers the run form');
+
+        foreach (['i'.$name, $name, 'i../'.$name, 'i'.str_repeat('0', 64), 'a0', 'a'.$id.'x', ''] as $bad) {
+            [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => $bad]);
+            $this->assertStringNotContainsString('name="confirm"', $out, "source '$bad'");
+            $this->assertStringContainsString('Pick an archive', $out, "source '$bad'");
+        }
+    }
+
+    public function testPreflightShowsTheChecklistAndTheWarning(): void
+    {
+        $id = $this->backup();
+        [$status, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id]);
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('lb-admin', $out, 'the archive admins are listed');
+        $this->assertStringContainsString('full control', $out);
+        $this->assertStringContainsString('name="confirm"', $out);
+        $this->assertStringContainsString('name="secret"', $out);
+        $this->assertStringContainsString('RESTORE', $out);
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $this->assertSame('archived title', $this->title());
+    }
+
+    public function testPreflightAsksForAPassphrase(): void
+    {
+        $id = $this->backup(false, 'portable pass');
+        [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id]);
+        $this->assertStringNotContainsString('name="confirm"', $out);
+        $this->assertStringContainsString('name="passphrase"', $out);
+        $this->assertStringNotContainsString('key_missing', $out);
+
+        [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id, 'passphrase' => 'portable pass']);
+        $this->assertStringContainsString('name="confirm"', $out);
+        $this->assertStringNotContainsString('portable pass', $out, 'the passphrase is never echoed back');
+    }
+
+    public function testRunShowsTheUnlockCodeBeforeTheCopyAndStoresItNowhere(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        LifeboatTestController::$onFinish = fn () => [
+            'held' => $this->container['lifeboatLease']->held(),
+            'title' => $this->title(),
+            'body' => $this->container['response']->body(),
+        ];
+
+        [$status, $response, $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+
+        // The code reached the browser while the lease was held and before any row was copied.
+        $this->assertCount(1, LifeboatTestController::$finished, 'the response was finished once, early');
+        $early = LifeboatTestController::$finished[0];
+        $this->assertTrue($early['held']);
+        $this->assertSame('changed title', $early['title']);
+        $this->assertMatchesRegularExpression(self::CODE, $early['body']);
+        preg_match(self::CODE, $early['body'], $m);
+        $code = $m[1];
+        $this->assertSame(1, $response->sends, 'nothing is sent after the early response');
+        $this->assertSame('no-store', $response->headers()['Cache-Control']);
+        $this->assertStringContainsString('data-status-url=', $out);
+
+        // Then the restore finished.
+        $this->assertSame('archived title', $this->title());
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $progress = $this->container['lifeboatProgress']->read('restore');
+        $this->assertSame('done', $progress['state']);
+
+        // The code is in no file, log row or system log line.
+        foreach ($this->filesUnderRoot() as $file) {
+            $this->assertStringNotContainsString($code, (string) file_get_contents($file), substr($file, strlen($this->root)));
+        }
+        $this->assertStringNotContainsString($code, json_encode($this->logRows()).json_encode($this->log->lines));
+    }
+
+    public function testFailureAfterTheCodeGoesToTheProgressFile(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        $this->container['db']->getConnection()->exec("CREATE TRIGGER lb_doctor AFTER INSERT ON tasks BEGIN UPDATE tasks SET title = 'doctored' WHERE id = NEW.id; END");
+
+        [, $response, $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+
+        $this->assertMatchesRegularExpression(self::CODE, $out, 'the code was shown before the copy failed');
+        $this->assertSame(1, $response->sends);
+        $this->assertSame('changed title', $this->title(), 'rolled back');
+        $progress = $this->container['lifeboatProgress']->read('restore');
+        $this->assertSame('failed', $progress['state']);
+        $this->assertSame(['lease' => 'released'], $progress['detail']);
+        $this->assertStringNotContainsString('verify_failed', $progress['message']);
+        $this->assertStringNotContainsString('tasks', $progress['message'], 'wording, not the raw context');
+    }
+
+    public function testRunNeedsTheTypedPhraseFirst(): void
+    {
+        $id = $this->backup();
+        foreach (['', 'restore', 'RESTORE ', 'RESTOR'] as $phrase) {
+            [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => $phrase, 'secret' => self::PASSWORD]);
+            $this->assertStringContainsString('Type RESTORE', $out, "phrase '$phrase'");
+        }
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertCount(1, $this->archiveRows(), 'no safety backup');
+        $this->assertSame([], array_values(array_filter($this->logRows(), fn ($r) => $r['action'] !== 'backup')), 'no re-auth attempt burned, no restore');
+    }
+
+    public function testRunNeedsReauth(): void
+    {
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => 'wrong']);
+        $this->assertStringContainsString('could not be confirmed', $out);
+        $this->assertDoesNotMatchRegularExpression(self::CODE, $out);
+        $this->assertSame('changed title', $this->title());
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertFalse($this->container['lifeboatLease']->held());
+    }
+
+    public function testRefusedBeforeTheLeaseShowsWordingAndChangesNothing(): void
+    {
+        $id = $this->backup(false, 'portable pass');
+        [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD, 'passphrase' => 'not it']);
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertStringNotContainsString('decrypt_failed', $out);
+        $this->assertStringContainsString('lifeboat-error', $out);
+        $this->assertStringContainsString('Nothing was changed', $out);
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $this->assertSame('failed', $this->container['lifeboatProgress']->read('restore')['state']);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testWebRestoreSwitchOff(): void
+    {
+        define('LIFEBOAT_WEB_RESTORE', false);
+        $id = $this->backup();
+        [, , $out] = $this->ui('restore');
+        $this->assertStringNotContainsString('name="source"', $out);
+        $this->assertStringContainsString('command line', $out);
+        foreach (['preflight', 'run', 'upload'] as $action) {
+            [, , $out] = $this->ui($action, [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+            $this->assertDoesNotMatchRegularExpression(self::CODE, $out, $action);
+        }
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertSame([], $this->importNames());
+        $this->assertFalse($this->container['lifeboatLease']->held());
+    }
+
+    public function testLeaseHeldElsewhereIsReported(): void
+    {
+        $id = $this->backup();
+        $this->container['lifeboatLease']->acquire('restore', 1);
+        Lease::disown();
+        [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertStringContainsString('lifeboat-error', $out);
+        $this->assertStringNotContainsString('lease_held', $out);
+    }
+}

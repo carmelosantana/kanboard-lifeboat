@@ -1,0 +1,209 @@
+<?php
+require_once __DIR__.'/support/LifeboatControllerCase.php';
+
+use Kanboard\Plugin\Lifeboat\Controller\LifeboatStatusController;
+use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
+use Kanboard\Plugin\Lifeboat\Model\Progress;
+use Kanboard\Plugin\Lifeboat\Model\RunLock;
+
+/** Settings → Lifeboat → Backups and Key (spec: UI; Encryption layer → instance key). */
+class BackupsUiTest extends LifeboatControllerCase
+{
+    public function testSidebarLinksToLifeboat(): void
+    {
+        $html = $this->container['template']->render('Lifeboat:config/sidebar', []);
+        $this->assertStringContainsString('Lifeboat', $html);
+        $this->assertStringContainsString('controller=LifeboatController', $html);
+        $this->assertStringContainsString('action=backups', $html);
+        $this->assertSame([['template' => 'Lifeboat:config/sidebar']], $this->container['hook']->getListeners('template:config:sidebar'));
+    }
+
+    public function testBackupsTabListsArchivesWithTheWarning(): void
+    {
+        $id = $this->backup();
+        $row = $this->container['lifeboatArchives']->get($id);
+
+        [$status, , $out] = $this->ui('backups');
+
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString($row['filename'], $out);
+        $this->assertStringContainsString('contains password hashes, 2FA secrets and API tokens', $out);
+        // The download link carries the id and a token, never a path.
+        $this->assertMatchesRegularExpression('/action=download&amp;plugin=Lifeboat&amp;id='.$id.'&amp;csrf_token=[0-9a-f]+/', $out);
+        $this->assertStringNotContainsString($this->root, $out, 'no filesystem path on the page');
+        $this->assertStringContainsString('plugins/Lifeboat/Assets/js/lifeboat.js', $out);
+        $this->assertStringNotContainsString('<script>', $out, 'no inline script (CSP)');
+        $this->assertDoesNotMatchRegularExpression('/\son[a-z]+="/i', $out, 'no inline handlers (CSP)');
+        // Form helpers pair labels with controls.
+        preg_match_all('/<label for="([^"]+)"/', $out, $labels);
+        foreach ($labels[1] as $for) {
+            $this->assertStringContainsString('id="'.$for.'"', $out, "label for=$for has its control");
+        }
+    }
+
+    public function testCreateMakesABackupAndRedirects(): void
+    {
+        [$status, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+
+        $this->assertSame(1, count($this->archiveRows()));
+        $this->assertSame('manual', $this->archiveRows()[0]['kind']);
+        $this->assertSame($this->adminId, (int) $this->archiveRows()[0]['created_by']);
+        $this->assertStringContainsString('action=backups', $response->headers()['Location']);
+        $this->assertNotEmpty($this->flash()['success'] ?? null);
+        $progress = $this->container['lifeboatProgress']->read('backup');
+        $this->assertSame('done', $progress['state']);
+        $this->assertSame(['backup'], $progress['steps']);
+    }
+
+    public function testCreateWithoutAFilesDirectoryBacksUpTheDatabase(): void
+    {
+        $this->container['lifeboatEnv']->files = $this->base.'/missing';
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '1']);
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertSame(0, (int) $this->archiveRows()[0]['includes_files']);
+    }
+
+    public function testCreateWithAPassphraseMakesAPortableArchive(): void
+    {
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0', 'passphrase' => 'portable pass']);
+        $this->assertSame('passphrase', $this->archiveRows()[0]['key_kind']);
+        $this->assertStringNotContainsString('portable pass', json_encode($this->logRows()).json_encode($this->filesUnderRoot()));
+    }
+
+    public function testCreateFailureShowsTheCodeWordingOnly(): void
+    {
+        // Another run holds the run lock: lease_held.
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'test');
+        try {
+            [, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '1']);
+        } finally {
+            RunLock::release($lock);
+        }
+
+        $this->assertSame([], $this->archiveRows());
+        $failure = (string) ($this->flash()['failure'] ?? '');
+        $this->assertNotSame('', $failure);
+        $this->assertStringNotContainsString('lease_held', $failure);
+        $this->assertStringNotContainsString($this->base, $failure);
+        $this->assertStringContainsString('action=backups', $response->headers()['Location']);
+        $progress = $this->container['lifeboatProgress']->read('backup');
+        $this->assertSame('failed', $progress['state']);
+        $this->assertSame($failure, $progress['message']);
+    }
+
+    /** Ruling R19: files the export skipped (executable names) are shown, not lost silently. */
+    public function testSkippedFilesAreShown(): void
+    {
+        $files = $this->base.'/files';
+        mkdir($files.'/tasks', 0755, true);
+        file_put_contents($files.'/.htaccess', 'Deny from all');
+        file_put_contents($files.'/tasks/aaaa', 'attachment');
+        $this->container['lifeboatEnv']->files = $files;
+        $this->backup(true);
+
+        [, , $out] = $this->ui('backups');
+        $this->assertStringContainsString('lifeboat-skipped', $out);
+        $this->assertStringContainsString('.htaccess', $out);
+    }
+
+    public function testDeleteRemovesTheArchive(): void
+    {
+        $id = $this->backup();
+        $path = $this->container['lifeboatArchives']->pathOf($id);
+
+        [, $response] = $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => (string) $id]);
+
+        $this->assertSame([], $this->archiveRows());
+        $this->assertFileDoesNotExist($path);
+        $this->assertStringContainsString('action=backups', $response->headers()['Location']);
+        $rows = $this->logRows();
+        $this->assertSame(['delete', 'ok'], [end($rows)['action'], end($rows)['outcome']]);
+
+        // An unknown id deletes nothing and says so.
+        $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => '999']);
+        $this->assertNotEmpty($this->flash()['failure'] ?? null);
+    }
+
+    public function testStatusCarriesTheProgress(): void
+    {
+        $this->container['lifeboatProgress']->start('backup', ['backup']);
+        [$status, , $out] = $this->call(LifeboatStatusController::class, 'status');
+        $this->assertSame(200, $status);
+        $body = json_decode($out, true);
+        $this->assertFalse($body['held']);
+        $this->assertSame('running', $body['progress']['backup']['state']);
+        $this->assertNull($body['progress']['restore']);
+    }
+
+    public function testProgressFilesArePrivateAndHoldNoPaths(): void
+    {
+        $p = $this->container['lifeboatProgress'];
+        $p->start('restore', ['preflight', 'safety']);
+        $p->step('restore', 'safety');
+        $p->finish('restore', 'failed', 'Nope.', ['lease' => 'held', 'database' => 'restored', 'path' => '/etc/passwd']);
+
+        $file = $this->root.'/progress/restore.json';
+        $this->assertSame('0600', sprintf('%04o', fileperms($file) & 0777));
+        $this->assertSame('0700', sprintf('%04o', fileperms(dirname($file)) & 0777));
+        $data = $p->read('restore');
+        $this->assertSame('safety', $data['current']);
+        $this->assertSame(['lease' => 'held', 'database' => 'restored'], $data['detail'], 'only the known detail keys');
+        $this->assertSame([], glob($this->root.'/progress/*.tmp') ?: []);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $p->start('../../config', ['x']);
+    }
+
+    public function testKeyPageNeedsReauth(): void
+    {
+        // GET: the re-auth form only.
+        [$status, , $out] = $this->ui('key');
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('name="secret"', $out);
+        $this->assertStringNotContainsString($this->instanceKeyHex(), $out);
+
+        // A wrong password: one message, no key.
+        [, , $out] = $this->ui('key', [], ['csrf_token' => $this->csrf(), 'secret' => 'wrong']);
+        $this->assertStringNotContainsString($this->instanceKeyHex(), $out);
+        $this->assertStringContainsString('could not be confirmed', $out);
+        $this->assertStringNotContainsString('wrong', strip_tags(preg_replace('/<input[^>]*>/', '', $out)), 'never the raw reason');
+
+        // The right password: the key, once, with the warning; logged without the key.
+        [$status, $response, $out] = $this->ui('key', [], ['csrf_token' => $this->csrf(), 'secret' => self::PASSWORD]);
+        $key = (new KeyStore($this->root, null))->display();
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString($key, $out);
+        $this->assertStringContainsString('save this or your backups cannot be restored anywhere else', $out);
+        $this->assertSame('no-store', $response->headers()['Cache-Control']);
+        $rows = array_values(array_filter($this->logRows(), fn ($r) => $r['action'] === 'key'));
+        $this->assertCount(1, $rows);
+        $this->assertSame('ok', $rows[0]['outcome']);
+        $this->assertStringNotContainsString($key, json_encode($this->logRows()).json_encode($this->log->lines));
+        $this->assertContains([\Psr\Log\LogLevel::INFO, 'Lifeboat: key ok'], $this->log->lines);
+    }
+
+    public function testKeyPageIsCliOnlyWithoutAReauthMethod(): void
+    {
+        $this->container['db']->table('users')->eq('id', $this->adminId)->update(['is_ldap_user' => 1, 'password' => '']);
+        [, , $out] = $this->ui('key');
+        $this->assertStringNotContainsString('name="secret"', $out);
+        $this->assertStringContainsString('command line', $out);
+        [, , $out] = $this->ui('key', [], ['csrf_token' => $this->csrf(), 'secret' => self::PASSWORD]);
+        $this->assertStringNotContainsString($this->instanceKeyHex(), $out);
+    }
+
+    public function testThrottledReauthSaysTryLater(): void
+    {
+        for ($i = 0; $i < 5; $i++) {
+            $this->ui('key', [], ['csrf_token' => $this->csrf(), 'secret' => 'wrong '.$i]);
+        }
+        [, , $out] = $this->ui('key', [], ['csrf_token' => $this->csrf(), 'secret' => self::PASSWORD]);
+        $this->assertStringNotContainsString($this->instanceKeyHex(), $out);
+        $this->assertStringContainsString('15 minutes', $out);
+    }
+
+    public function testProgressOpsAreFixed(): void
+    {
+        $this->assertSame(['backup', 'restore'], Progress::OPS);
+    }
+}

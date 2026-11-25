@@ -1,0 +1,123 @@
+<?php
+namespace Kanboard\Plugin\Lifeboat\Model;
+
+use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
+
+/**
+ * Container key `lifeboatProgress`: the step list of a long web action, in DATA_DIR/lifeboat/progress/<op>.json
+ * (0600, written to a temp file and renamed). The status endpoint returns it and lifeboat.js renders it.
+ *
+ * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
+ * worded, never a raw exception message) and the restore outcome keys `database` and `lease`. Never a secret, a
+ * path, a token or the unlock code. read() creates nothing: the status endpoint calls it during a restore.
+ */
+final class Progress
+{
+    public const OPS = ['backup', 'restore'];
+    public const STATES = ['running', 'done', 'failed'];
+    private const DETAIL_KEYS = ['database', 'lease'];
+    private const STEP = '/^[a-z_]{1,32}$/D';
+
+    public function __construct(private readonly Paths $paths)
+    {
+    }
+
+    /** @param list<string> $steps */
+    public function start(string $op, array $steps): void
+    {
+        self::assertOp($op);
+        foreach ($steps as $step) {
+            self::assertStep($step);
+        }
+        $now = time();
+        $this->write($op, ['op' => $op, 'steps' => array_values($steps), 'current' => $steps[0] ?? null, 'state' => 'running', 'started_at' => $now, 'updated_at' => $now]);
+    }
+
+    public function step(string $op, string $step): void
+    {
+        self::assertStep($step);
+        $data = $this->read($op);
+        if ($data === null) {
+            return;
+        }
+        $data['current'] = $step;
+        $data['updated_at'] = time();
+        $this->write($op, $data);
+    }
+
+    /** @param array<string, string> $detail only `database` and `lease` are kept */
+    public function finish(string $op, string $state, ?string $message = null, array $detail = []): void
+    {
+        if (!in_array($state, self::STATES, true) || $state === 'running') {
+            throw new \InvalidArgumentException('Unknown progress state');
+        }
+        $data = $this->read($op) ?? ['op' => $op, 'steps' => [], 'current' => null, 'started_at' => time()];
+        $data['state'] = $state;
+        $data['updated_at'] = time();
+        if ($message !== null) {
+            $data['message'] = $message;
+        }
+        $kept = array_filter(
+            array_intersect_key($detail, array_flip(self::DETAIL_KEYS)),
+            fn ($v) => is_string($v) && preg_match('/^[a-z_]{1,32}$/D', $v),
+        );
+        if ($kept !== []) {
+            $data['detail'] = $kept;
+        }
+        $this->write($op, $data);
+    }
+
+    public function read(string $op): ?array
+    {
+        self::assertOp($op);
+        $path = $this->paths->root().'/progress/'.$op.'.json';
+        if (is_link($path) || !is_file($path)) {
+            return null;
+        }
+        $data = json_decode((string) @file_get_contents($path), true);
+
+        return is_array($data) ? $data : null;
+    }
+
+    /** @return array<string, ?array> every op's progress */
+    public function all(): array
+    {
+        $out = [];
+        foreach (self::OPS as $op) {
+            $out[$op] = $this->read($op);
+        }
+
+        return $out;
+    }
+
+    private function write(string $op, array $data): void
+    {
+        self::assertOp($op);
+        $dir = $this->paths->progress();
+        $tmp = $dir.'/'.$op.'.'.bin2hex(random_bytes(6)).'.tmp';
+        $fh = PrivateFile::create($tmp);
+        try {
+            PrivateFile::writeAll($fh, json_encode($data, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+        } finally {
+            fclose($fh);
+        }
+        if (!@rename($tmp, $dir.'/'.$op.'.json')) {
+            @unlink($tmp);
+            throw new \RuntimeException('Cannot write the progress file');
+        }
+    }
+
+    private static function assertOp(string $op): void
+    {
+        if (!in_array($op, self::OPS, true)) {
+            throw new \InvalidArgumentException('Unknown progress operation');
+        }
+    }
+
+    private static function assertStep(string $step): void
+    {
+        if (!preg_match(self::STEP, $step)) {
+            throw new \InvalidArgumentException('Malformed progress step');
+        }
+    }
+}

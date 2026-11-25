@@ -7,9 +7,11 @@ use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\Environment;
+use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
+use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Kanboard\Plugin\Lifeboat\Model\SettingsModel;
@@ -19,7 +21,6 @@ class Plugin extends Base
 {
     public function initialize(): void
     {
-        // Routes and hooks arrive with the tasks that use them.
         $this->container['lifeboatEnv'] = fn ($c) => new Environment($c);
         $this->container['lifeboatPaths'] = fn ($c) => new Paths($c['lifeboatEnv']->dataDir().'/lifeboat');
         $this->container['lifeboatArchives'] = fn ($c) => new ArchiveModel($c);
@@ -28,7 +29,13 @@ class Plugin extends Base
         $this->container['lifeboatBackup'] = fn ($c) => new BackupService($c);
         $this->container['lifeboatLease'] = fn ($c) => new Lease($c);
         $this->container['lifeboatGate'] = fn ($c) => new MaintenanceGate($c);
-        $this->container['lifeboatRestore'] = fn ($c) => new RestoreService($c);
+        $this->container['lifeboatExposure'] = fn ($c) => new ExposureCheck($c);
+        $this->container['lifeboatProgress'] = fn ($c) => new Progress($c['lifeboatPaths']);
+        // Ruling R4: the pre-flight's files_in_webroot warning asks the web server for the newest archive.
+        $this->container['lifeboatRestore'] = fn ($c) => new RestoreService(
+            $c,
+            static fn (): bool => $c['lifeboatExposure']->run((string) $c['configModel']->get('application_url')),
+        );
         $this->container['lifeboatReauth'] = fn ($c) => new Reauth($c);
 
         // The 503 gate runs before every other app.bootstrap listener (other plugins' onStartup included), on
@@ -39,8 +46,22 @@ class Plugin extends Base
         // Exempt from the gate while a lease is held (served by the gate itself, without a session); otherwise
         // ordinary admin-only routes.
         $this->route->addRoute('lifeboat/status', 'LifeboatStatusController', 'status', 'Lifeboat');
+        $this->route->addRoute('lifeboat/cancel', 'LifeboatStatusController', 'cancel', 'Lifeboat');
         $this->route->addRoute('lifeboat/unlock', 'LifeboatStatusController', 'unlock', 'Lifeboat');
         $this->applicationAccessMap->add('LifeboatStatusController', MaintenanceGate::EXEMPT_ACTIONS, Role::APP_ADMIN);
+
+        // Settings → Lifeboat: app admin only (each action checks it again), CSRF on every route, POST for changes.
+        $this->route->addRoute('lifeboat/backups', 'LifeboatController', 'backups', 'Lifeboat');
+        $this->route->addRoute('lifeboat/backups/create', 'LifeboatController', 'create', 'Lifeboat');
+        $this->route->addRoute('lifeboat/backups/download', 'LifeboatController', 'download', 'Lifeboat');
+        $this->route->addRoute('lifeboat/backups/delete', 'LifeboatController', 'delete', 'Lifeboat');
+        $this->route->addRoute('lifeboat/restore', 'LifeboatController', 'restore', 'Lifeboat');
+        $this->route->addRoute('lifeboat/restore/upload', 'LifeboatController', 'upload', 'Lifeboat');
+        $this->route->addRoute('lifeboat/restore/preflight', 'LifeboatController', 'preflight', 'Lifeboat');
+        $this->route->addRoute('lifeboat/restore/run', 'LifeboatController', 'run', 'Lifeboat');
+        $this->route->addRoute('lifeboat/key', 'LifeboatController', 'key', 'Lifeboat');
+        $this->applicationAccessMap->add('LifeboatController', '*', Role::APP_ADMIN);
+        $this->hook->on('template:config:sidebar', ['template' => 'Lifeboat:config/sidebar']);
 
         $this->container['cli']->add(new UnlockCommand($this->container));
     }

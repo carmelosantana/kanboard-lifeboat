@@ -51,6 +51,43 @@ class LogModel extends Base
         $this->announce((string) $row['action'], $outcome);
     }
 
+    /** The newest $action row (by $userId when given) with its detail decoded, or null. */
+    public function latest(string $action, ?int $userId = null): ?array
+    {
+        $query = $this->db->table(self::TABLE)->eq('action', $action);
+        if ($userId !== null) {
+            $query->eq('user_id', $userId);
+        }
+        $row = $query->desc('id')->findOne();
+        if (!is_array($row)) {
+            return null;
+        }
+        $row['detail'] = json_decode((string) $row['detail'], true) ?: [];
+
+        return $row;
+    }
+
+    /**
+     * The files each backup left out (ruling R19), from the newest `backup ok` rows: archive id => {skipped:
+     * list<{path, rule}>, count}. Backups that skipped nothing are not listed.
+     *
+     * @return array<int, array{skipped: list<array>, count: int}>
+     */
+    public function skippedByArchive(int $limit = 200): array
+    {
+        $out = [];
+        $rows = $this->db->table(self::TABLE)->eq('action', 'backup')->eq('outcome', 'ok')->desc('id')->limit($limit)->findAll();
+        foreach ($rows as $row) {
+            $detail = json_decode((string) $row['detail'], true);
+            $count = (int) ($detail['skipped_count'] ?? 0);
+            if (is_array($detail) && $count > 0 && is_int($detail['archive'] ?? null) && !isset($out[$detail['archive']])) {
+                $out[$detail['archive']] = ['skipped' => array_values(array_filter((array) ($detail['skipped'] ?? []), 'is_array')), 'count' => $count];
+            }
+        }
+
+        return $out;
+    }
+
     private function insert(string $action, string $outcome, array $detail, ?int $userId): void
     {
         self::assertNames($action, $outcome);

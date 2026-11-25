@@ -1,0 +1,141 @@
+<?php
+/**
+ * Settings → Lifeboat → Restore: upload or pick an archive, then the pre-flight checklist and the run form.
+ * Archives are offered by id ("a<id>"), files in import/ by their opaque token ("i<token>"), never by name.
+ * Params from LifeboatController::renderRestore: $web_restore, $archives, $imports, $upload_limit, $mode, $report
+ * (?PreflightReport), $error, $source, $need_key, $key_field, $phrase.
+ */
+$checkLabels = [
+    'disk_space' => t('Free disk space for the restore'),
+    'version' => t('Same Kanboard version'),
+    'plugin_versions' => t('Plugins with tables at the same versions'),
+    'table_unowned' => t('Every table has an owner here'),
+    'no_usable_admin' => t('The archive has an admin with a local password'),
+    'duplicate_casefold' => t('No values that collide by letter case'),
+    'files_in_webroot' => t('Attachments are not served by the web server'),
+];
+?>
+<?= $this->render('Lifeboat:tabs', ['tab' => 'restore']) ?>
+
+<?php if ($error !== null): ?>
+<p class="alert alert-error lifeboat-error"><?= $this->text->e($error) ?></p>
+<?php endif ?>
+
+<?php if (!$web_restore): ?>
+<p class="alert"><?= $this->text->e(t('Restore from the web is turned off on this instance (LIFEBOAT_WEB_RESTORE). Restore from the command line: ./cli lifeboat:restore')) ?></p>
+
+<?php elseif ($report !== null): ?>
+<?php $r = $report->toArray() ?>
+<h3><?= $this->text->e(t('Pre-flight')) ?></h3>
+<p>
+    <?= $this->text->e(t('Archive made %s with Kanboard %s on %s.', $this->dt->datetime((int) $r['archive']['created_at']), $r['archive']['kanboard_version'], $r['archive']['source_engine'])) ?>
+    <?= $this->text->e($r['archive']['includes_files'] ? t('It holds %d attachment file(s).', (int) $r['archive']['files']) : t('It holds no attachments.')) ?>
+</p>
+<ul class="lifeboat-checklist">
+    <?php foreach ($r['checks'] as $check): ?>
+    <?php $warning = ($check['detail']['level'] ?? null) === 'warning' ?>
+    <li class="<?= $check['ok'] ? 'lifeboat-ok' : ($warning ? 'lifeboat-warn' : 'lifeboat-fail') ?>">
+        <?= $this->text->e($checkLabels[$check['id']] ?? $check['id']) ?>
+        — <?= $this->text->e($check['ok'] ? t('yes') : ($warning ? t('warning') : t('no'))) ?>
+    </li>
+    <?php endforeach ?>
+</ul>
+<?php if ($report->noUsableAdmin): ?>
+<p class="alert alert-error"><?= $this->text->e(t('The archive has no active admin with a local password. After the restore you may not be able to log in with a password.')) ?></p>
+<?php endif ?>
+
+<div class="lifeboat-control">
+    <p><strong><?= $this->text->e(t('Restoring this archive gives whoever made it full control of this Kanboard.')) ?></strong>
+    <?= $this->text->e(t('Its users, passwords, 2FA secrets and API tokens replace the current ones, and every session ends, yours included. Log in afterwards with the archive\'s credentials.')) ?></p>
+    <p><?= $this->text->e(t('Admins in the archive:')) ?> <?= $this->text->e($r['admins'] === [] ? t('none') : implode(', ', $r['admins'])) ?></p>
+    <p><?= $this->text->e(t('Users with an API token or 2FA:')) ?> <?= $this->text->e($r['token_users'] === [] ? t('none') : implode(', ', $r['token_users'])) ?></p>
+    <p><?= $this->text->e(t('Credential settings in the archive:')) ?> <?= $this->text->e($r['credential_settings'] === [] ? t('none') : implode(', ', $r['credential_settings'])) ?></p>
+</div>
+
+<?php if ($report->blocking(array_keys($r['unowned_tables']))): ?>
+<p class="alert alert-error"><?= $this->text->e(t('This archive cannot be restored here. Nothing was changed.')) ?></p>
+<?php elseif ($mode === 'none'): ?>
+<p class="alert"><?= $this->text->e(\Kanboard\Plugin\Lifeboat\Model\ErrorText::cliOnly()) ?></p>
+<?php else: ?>
+<form method="post" action="<?= $this->url->href('LifeboatController', 'run', ['plugin' => 'Lifeboat']) ?>" autocomplete="off">
+    <?= $this->form->csrf() ?>
+    <input type="hidden" name="source" value="<?= $this->text->e($source) ?>">
+    <?php if ($r['unowned_tables'] !== []): ?>
+    <fieldset>
+        <legend><?= $this->text->e(t('Tables no installed plugin owns: tick each one to skip it')) ?></legend>
+        <?php foreach ($r['unowned_tables'] as $table => $plugin): ?>
+        <label><input type="checkbox" name="skip[]" value="<?= $this->text->e($table) ?>"> <?= $this->text->e($table) ?><?= $plugin !== null ? ' ('.$this->text->e($plugin).')' : '' ?></label>
+        <?php endforeach ?>
+    </fieldset>
+    <?php endif ?>
+    <?php if ($key_field === 'passphrase'): ?>
+    <?= $this->form->label(t('The archive\'s passphrase, again'), 'passphrase') ?>
+    <?= $this->form->password('passphrase', [], [], ['required', 'autocomplete="off"']) ?>
+    <?php elseif ($key_field === 'key'): ?>
+    <?= $this->form->label(t('The instance key (64 hex characters), again'), 'key') ?>
+    <?= $this->form->password('key', [], [], ['required', 'autocomplete="off"']) ?>
+    <?php endif ?>
+    <?= $this->form->label($mode === 'password' ? t('Your password') : t('Your current two-factor code'), 'secret') ?>
+    <?= $this->form->password('secret', [], [], ['required', $mode === 'password' ? 'autocomplete="current-password"' : 'autocomplete="one-time-code"']) ?>
+    <?= $this->form->label(t('Type %s to confirm', $phrase), 'confirm') ?>
+    <?= $this->form->text('confirm', [], [], ['required', 'autocomplete="off"', 'spellcheck="false"']) ?>
+    <p class="form-help"><?= $this->text->e(t('A safety backup of the current database is taken first. Then Kanboard goes into maintenance and you get a one-time unlock code: write it down.')) ?></p>
+    <div class="form-actions">
+        <button type="submit" class="btn btn-red"><?= $this->text->e(t('Restore this archive')) ?></button>
+        <?= $this->url->link(t('Cancel'), 'LifeboatController', 'restore', ['plugin' => 'Lifeboat']) ?>
+    </div>
+</form>
+<?php endif ?>
+
+<?php else: ?>
+<form method="post" enctype="multipart/form-data" action="<?= $this->url->href('LifeboatController', 'upload', ['plugin' => 'Lifeboat']) ?>">
+    <?= $this->form->csrf() ?>
+    <fieldset>
+        <legend><?= $this->text->e(t('Upload an archive')) ?></legend>
+        <?= $this->form->label(t('Encrypted Lifeboat archive (.lbx)'), 'archive') ?>
+        <input type="file" name="archive" id="form-archive" accept=".lbx" required>
+        <p class="form-help lifeboat-upload-limit">
+            <?= $this->text->e($upload_limit > 0 ? t('Largest upload this server accepts: %s.', $this->text->bytes($upload_limit)) : t('This server sets no upload limit.')) ?>
+            <?= $this->text->e(t('A larger archive can be copied into data/lifeboat/import/ on the server; it then appears below.')) ?>
+        </p>
+        <div class="form-actions">
+            <button type="submit" class="btn"><?= $this->text->e(t('Upload')) ?></button>
+        </div>
+    </fieldset>
+</form>
+
+<form method="post" action="<?= $this->url->href('LifeboatController', 'preflight', ['plugin' => 'Lifeboat']) ?>" autocomplete="off">
+    <?= $this->form->csrf() ?>
+    <fieldset>
+        <legend><?= $this->text->e(t('Pick an archive')) ?></legend>
+        <?php if (empty($archives) && empty($imports)): ?>
+        <p><?= $this->text->e(t('No archives yet.')) ?></p>
+        <?php endif ?>
+        <?php foreach ($archives as $archive): ?>
+        <?php $value = 'a'.(int) $archive['id'] ?>
+        <label class="lifeboat-source"><input type="radio" name="source" value="<?= $value ?>"<?= $source === $value ? ' checked' : '' ?>>
+            <?= $this->dt->datetime((int) $archive['created_at']) ?> — <?= $this->text->e($archive['kind']) ?>, <?= $this->text->bytes((int) $archive['size']) ?>
+        </label>
+        <?php endforeach ?>
+        <?php foreach ($imports as $token => $file): ?>
+        <?php $value = 'i'.$token ?>
+        <label class="lifeboat-source"><input type="radio" name="source" value="<?= $this->text->e($value) ?>"<?= $source === $value ? ' checked' : '' ?>>
+            <?= $this->text->e(t('Imported:')) ?> <code><?= $this->text->e($file['name']) ?></code>, <?= $this->text->bytes($file['size']) ?>
+        </label>
+        <?php endforeach ?>
+        <?php if ($need_key): ?>
+        <p class="lifeboat-note"><?= $this->text->e(t('Enter the passphrase the archive was made with, or the instance key of the Kanboard that made it.')) ?></p>
+        <?php endif ?>
+        <details<?= $need_key ? ' open' : '' ?>>
+            <summary><?= $this->text->e(t('Passphrase or key (only for an archive made with a passphrase or on another Kanboard)')) ?></summary>
+            <?= $this->form->label(t('Passphrase'), 'passphrase') ?>
+            <?= $this->form->password('passphrase', [], [], ['autocomplete="off"']) ?>
+            <?= $this->form->label(t('Instance key (64 hex characters)'), 'key') ?>
+            <?= $this->form->password('key', [], [], ['autocomplete="off"']) ?>
+        </details>
+        <div class="form-actions">
+            <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Check archive')) ?></button>
+        </div>
+    </fieldset>
+</form>
+<?php endif ?>

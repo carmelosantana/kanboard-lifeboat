@@ -117,15 +117,27 @@ class RestoreService extends Base
     /**
      * @param list<string> $ackSkippedTables the unowned tables the admin agreed to skip; must equal the pre-flight's
      * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
+     * @param ?callable(string): void $onPhase told each phase as it starts (preflight, safety, lease, stage, copy,
+     *     files, sessions), for the progress display; whatever it throws is ignored
      */
-    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null): RestoreReport
+    public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null): RestoreReport
     {
+        $enter = static function (string $next) use (&$phase, $onPhase): void {
+            $phase = $next;
+            if ($onPhase !== null) {
+                try {
+                    $onPhase($next);
+                } catch (\Throwable) {
+                }
+            }
+        };
         if (function_exists('set_time_limit')) {
             @set_time_limit(0);
         }
         // A closed browser tab must not stop a restore between the commit and the session purge.
         ignore_user_abort(true);
-        $phase = 'preflight';
+        $phase = null;
+        $enter('preflight');
         $lock = null;
         $tmp = null;
         $open = null;
@@ -149,7 +161,7 @@ class RestoreService extends Base
                 throw new LifeboatException($blocking['id'], $blocking['detail']);
             }
 
-            $phase = 'safety';
+            $enter('safety');
             if ($this->lease()->held()) {
                 // Another operation's lease: stop before a safety backup rotates the safety pool for nothing.
                 throw new LifeboatException('lease_held', ['operation' => 'restore']);
@@ -159,7 +171,7 @@ class RestoreService extends Base
             $protect = is_int($archiveRef) ? [$archiveRef] : [];
             $safety = $this->backup()->createWithHeldLock(is_dir($filesDir), null, 'safety', $userId, $lock, $protect);
 
-            $phase = 'lease';
+            $enter('lease');
             $code = $this->lease()->acquire('restore', $userId);
             $leased = true;
             Lease::own();
@@ -168,16 +180,16 @@ class RestoreService extends Base
             }
             unset($code);
 
-            $phase = 'stage';
+            $enter('stage');
             $swap = new AttachmentSwap($open['reader'], $tmp->dir().'/files-'.substr($m->archiveId, 0, 16), $filesDir);
             $swap->stage(array_column($m->files, 'path'));
 
-            $phase = 'copy';
+            $enter('copy');
             $pdo = $this->env()->pdo();
             $plan = CopyPlan::forTarget(new Introspector($pdo), $m, $ackSkippedTables);
             $warnings = $this->copy($pdo, $plan, $m, $open['reader'], $committing);
 
-            $phase = 'files';
+            $enter('files');
             try {
                 $restored = $swap->swap();
             } catch (\Throwable $e) {
@@ -190,7 +202,7 @@ class RestoreService extends Base
                 throw $e instanceof LifeboatException ? $e : new LifeboatException('archive_invalid', ['reason' => 'io'], $e);
             }
 
-            $phase = 'sessions';
+            $enter('sessions');
             (new SessionPurge($pdo))->run();
 
             try {

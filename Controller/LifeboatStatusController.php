@@ -12,7 +12,8 @@ use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
  *
  * While the lease is held the gate calls these directly, without Kanboard's middleware, after captureSession()
  * and after it has aborted the PHP session (so nothing is written back). Rulings R23/R24:
- * - status: an admin session (2FA validated when the admin has it), else 403;
+ * - status: an admin session (2FA validated when the admin has it), else 403; it answers the lease state and the
+ *   progress files (Progress: no secret, path or code in them);
  * - cancel: an admin session, POST and a valid CSRF token, else 405/403; then 409 not_cancellable (a stub until
  *   a later task wires cancellation);
  * - unlock: anonymous and without CSRF (the session may be gone mid-restore); the one-time unlock code is the
@@ -43,8 +44,14 @@ class LifeboatStatusController extends BaseController
             return;
         }
         $held = $this->lease()->held();
+        try {
+            // The progress files (Task 13): step ids, state and worded messages only; read without creating.
+            $progress = $this->container['lifeboatProgress']->all();
+        } catch (\Throwable) {
+            $progress = null;
+        }
         $this->response->withHeader('Cache-Control', 'no-store');
-        $this->response->json(['held' => $held] + ($held ? $this->lease()->state() ?? [] : []));
+        $this->response->json(['held' => $held] + ($held ? $this->lease()->state() ?? [] : []) + ['progress' => $progress]);
     }
 
     public function cancel(): void
