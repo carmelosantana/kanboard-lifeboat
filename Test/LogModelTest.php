@@ -80,6 +80,18 @@ class LogModelTest extends LifeboatTestCase
         $this->assertSame([], $this->logRows());
     }
 
+    public function testRetentionLocalFallsBackToTheDefault(): void
+    {
+        $settings = $this->container['lifeboatSettings'];
+        $this->assertSame(5, $settings->retentionLocal());
+        foreach (['0', 'abc', '', '-2'] as $stored) {
+            // A value written behind set()'s back (an older version, a hand edit) never shrinks retention to nothing.
+            $this->container['db']->table('lifeboat_settings')->eq('name', 'retention_local')->remove();
+            $this->container['db']->table('lifeboat_settings')->insert(['name' => 'retention_local', 'value' => $stored]);
+            $this->assertSame(5, $settings->retentionLocal(), "stored '$stored'");
+        }
+    }
+
     public function testSettingsDefaultsAndRoundTrip(): void
     {
         $settings = $this->container['lifeboatSettings'];
@@ -88,6 +100,15 @@ class LogModelTest extends LifeboatTestCase
         $settings->set('retention_local', '8');
         $this->assertSame('8', $settings->get('retention_local', '5'));
         $settings->set('schedule', 'daily');
+        foreach (['0', '-1', 'abc', '', '1.5', ' 3'] as $bad) {
+            try {
+                $settings->set('retention_local', $bad);
+                $this->fail("retention_local accepted '$bad'");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertSame(8, $settings->retentionLocal());
         $this->assertSame('daily', $settings->get('schedule', ''));
         $this->expectException(\InvalidArgumentException::class);
         $settings->set('not_a_setting', 'x');

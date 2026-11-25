@@ -43,8 +43,9 @@ class EnvironmentTest extends LifeboatTestCase
             public function __construct(private array $p) {}
             public function getPlugins(): array { return $this->p; }
         };
-        // Alpha ships no Schema/ file but Kanboard has recorded a schema version for it (an uninstalled schema dir).
-        $this->container['db']->table('plugin_schema_versions')->insert(['plugin' => 'Alpha', 'version' => 3]);
+        // Alpha ships no Schema/ file but Kanboard has recorded a schema version for it; SchemaHandler stores the
+        // name lower-cased.
+        $this->container['db']->table('plugin_schema_versions')->insert(['plugin' => 'alpha', 'version' => 3]);
 
         $this->assertSame([
             ['name' => 'Alpha', 'version' => '1.0.0', 'has_tables' => true],

@@ -50,7 +50,7 @@ class Environment extends Base
     /**
      * The loaded plugins for the manifest, sorted by name (byte order). has_tables is true when the plugin ships
      * a schema file for this engine (Kanboard's own SchemaHandler::hasSchema) or Kanboard has recorded a schema
-     * version for it in plugin_schema_versions.
+     * version for it in plugin_schema_versions (where SchemaHandler stores the name lower-cased).
      *
      * @return list<array{name: string, version: string, has_tables: bool}>
      */
@@ -59,8 +59,9 @@ class Environment extends Base
         if (!isset($this->container['pluginLoader'])) {
             return [];
         }
+        // SchemaHandler records plugin names lower-cased.
         $recorded = array_fill_keys(
-            array_map('strval', $this->db->table(SchemaHandler::TABLE_SCHEMA)->findAllByColumn('plugin')),
+            array_map(fn ($p) => strtolower((string) $p), $this->db->table(SchemaHandler::TABLE_SCHEMA)->findAllByColumn('plugin')),
             true,
         );
         $plugins = $this->container['pluginLoader']->getPlugins();
@@ -71,7 +72,7 @@ class Environment extends Base
             $out[] = [
                 'name' => $name,
                 'version' => (string) $plugins[$name]->getPluginVersion(),
-                'has_tables' => SchemaHandler::hasSchema($name) || isset($recorded[$name]),
+                'has_tables' => SchemaHandler::hasSchema($name) || isset($recorded[strtolower($name)]),
             ];
         }
 

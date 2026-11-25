@@ -9,6 +9,7 @@ use Kanboard\Plugin\Lifeboat\Core\Export\ExportRequest;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
+use Kanboard\Plugin\Lifeboat\Model\LogModel;
 
 /**
  * BackupService on Kanboard's in-memory test database: lock, sweep, export to archives/<name>.part, rename,
@@ -16,9 +17,159 @@ use Kanboard\Plugin\Lifeboat\Model\BackupService;
  */
 class BackupServiceTest extends LifeboatTestCase
 {
-    private function service(?\Closure $exporter = null): BackupService
+    private function service(?\Closure $exporter = null, ?\Closure $freeBytes = null): BackupService
     {
-        return new BackupService($this->container, $exporter);
+        return new BackupService($this->container, $exporter, $freeBytes);
+    }
+
+    /** An exporter stand-in that writes $bytes to the part file, then throws $e. */
+    private static function failingExporter(\Throwable $e, int $bytes = 10): \Closure
+    {
+        return fn (PDO $pdo, TempFiles $tmp): \Closure => function (ExportRequest $r) use ($e, $bytes): never {
+            file_put_contents($r->outPath, str_repeat('x', $bytes));
+            throw $e;
+        };
+    }
+
+    public function testRetentionRunsUnderTheRunLock(): void
+    {
+        $probe = new class ($this->container, $this->root.'/run.lock') extends ArchiveModel {
+            public ?bool $lockFree = null;
+
+            public function __construct($c, private string $lockPath)
+            {
+                parent::__construct($c);
+            }
+
+            public function applyRetention(int $keep, ?int $except = null): array
+            {
+                $fh = fopen($this->lockPath, 'c');
+                $this->lockFree = flock($fh, LOCK_EX | LOCK_NB);
+                fclose($fh);
+
+                return parent::applyRetention($keep, $except);
+            }
+        };
+        unset($this->container['lifeboatArchives']);
+        $this->container['lifeboatArchives'] = $probe;
+
+        $this->service()->create(false, null, 'manual', 1);
+
+        $this->assertFalse($probe->lockFree, 'retention ran while the run lock was free');
+    }
+
+    public function testRetentionFailureIsLoggedNotFatal(): void
+    {
+        // As ArchiveModel::delete does when a file cannot be removed (ArchiveModelTest covers that branch).
+        unset($this->container['lifeboatArchives']);
+        $this->container['lifeboatArchives'] = new class ($this->container) extends ArchiveModel {
+            public function applyRetention(int $keep, ?int $except = null): array
+            {
+                throw new \RuntimeException('Cannot remove the archive file');
+            }
+        };
+
+        $id = $this->service()->create(false, null, 'manual', 1);
+
+        $this->assertNotNull($this->container['lifeboatArchives']->get($id));
+        $actions = array_map(fn ($r) => $r['action'].' '.$r['outcome'], $this->logRows());
+        $this->assertSame(['retention fail', 'backup ok'], $actions);
+        $this->assertSame('{"code":"error"}', $this->logRows()[0]['detail']);
+    }
+
+    public function testStalePartsFromAKilledRunAreRemoved(): void
+    {
+        $archives = $this->container['lifeboatPaths']->archives();
+        $stale = [
+            'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx.part',
+            'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx.part.0123456789ab.part',
+        ];
+        $kept = [
+            'lifeboat-20261124T120001Z-0123456789abcdef.zip.lbx',
+            'notes.part',
+            'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx.part.xyz',
+        ];
+        foreach (array_merge($stale, $kept) as $name) {
+            file_put_contents($archives.'/'.$name, 'x');
+        }
+
+        $id = $this->service()->create(false, null, 'manual', 1);
+
+        $names = self::names($archives);
+        foreach ($stale as $name) {
+            $this->assertNotContains($name, $names);
+        }
+        foreach ($kept as $name) {
+            $this->assertContains($name, $names);
+        }
+        $this->assertContains($this->container['lifeboatArchives']->get($id)['filename'], $names);
+    }
+
+    public function testFailureWithLowDiskIsDiskSpace(): void
+    {
+        $free = fn (string $dir): float => str_ends_with($dir, '/archives') ? 1000.0 : 1e12;
+        try {
+            $this->service(self::failingExporter(new \RuntimeException('write failed')), $free)->create(false, null, 'manual', 1);
+            $this->fail('expected disk_space');
+        } catch (LifeboatException $e) {
+            $this->assertSame('disk_space', $e->code());
+            $this->assertSame(['where' => 'archives'], $e->context());
+        }
+        $this->assertSame('{"code":"disk_space"}', $this->logRows()[0]['detail']);
+        $this->assertSame([], self::names($this->root.'/archives'));
+    }
+
+    public function testFailureWithPlentyOfDiskIsArchiveInvalidIo(): void
+    {
+        try {
+            $this->service(self::failingExporter(new \RuntimeException('write failed')), fn () => 1e12)->create(false, null, 'manual', 1);
+            $this->fail('expected archive_invalid');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame(['reason' => 'io'], $e->context());
+        }
+    }
+
+    public function testLogicErrorsSurfaceUnchanged(): void
+    {
+        $thrown = new \InvalidArgumentException('a bug');
+        try {
+            $this->service(self::failingExporter($thrown), fn () => 1e12)->create(false, null, 'manual', 1);
+            $this->fail('expected the InvalidArgumentException');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertSame($thrown, $e);
+        }
+        $this->assertSame('{"code":"error"}', $this->logRows()[0]['detail']);
+        $this->assertSame([], self::names($this->root.'/archives'));
+    }
+
+    private function brokenLog(): void
+    {
+        unset($this->container['lifeboatLog']);
+        $this->container['lifeboatLog'] = new class ($this->container) extends LogModel {
+            public function add(string $action, string $outcome, array $detail = [], ?int $userId = null): void
+            {
+                throw new \PDOException('log table gone');
+            }
+        };
+    }
+
+    public function testBrokenLogNeverReplacesTheOriginalFailure(): void
+    {
+        $this->brokenLog();
+        try {
+            $this->service(self::failingExporter(new \RuntimeException('write failed')), fn () => 1e12)->create(false, null, 'manual', 1);
+            $this->fail('expected the backup failure');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+        }
+    }
+
+    public function testBrokenLogNeverFailsASuccessfulBackup(): void
+    {
+        $this->brokenLog();
+        $id = $this->service()->create(false, null, 'manual', 1);
+        $this->assertFileExists($this->container['lifeboatArchives']->pathOf($id));
     }
 
     public function testCreateRegistersAndEncrypts(): void

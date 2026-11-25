@@ -82,7 +82,11 @@ class ArchiveModel extends Base
         return $real;
     }
 
-    /** Deletes the archive's file (a symlink itself, never its target) and its row. A missing file is fine. */
+    /**
+     * Deletes the archive's file (a symlink itself, never its target), then its row. A missing file is fine; a
+     * file that is still there after the unlink (permissions) throws and keeps the row, so the list never hides
+     * a full archive. A row whose filename is malformed names no file of ours and is dropped.
+     */
     public function delete(int $id): void
     {
         $row = $this->get($id);
@@ -94,6 +98,10 @@ class ArchiveModel extends Base
             $path = $dir.'/'.$row['filename'];
             if (is_link($path) || is_file($path)) {
                 @unlink($path);
+                clearstatcache(true, $path);
+                if (is_link($path) || file_exists($path)) {
+                    throw new \RuntimeException('Cannot remove the archive file');
+                }
             }
         }
         $this->db->table(self::TABLE)->eq('id', $id)->remove();

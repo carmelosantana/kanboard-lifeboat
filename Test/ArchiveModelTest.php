@@ -134,6 +134,34 @@ class ArchiveModelTest extends LifeboatTestCase
         $this->assertFileDoesNotExist($path);
     }
 
+    public function testDeleteKeepsTheRowWhenTheFileCannotBeRemoved(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('root ignores directory permissions');
+        }
+        $id = $this->add('manual');
+        $path = $this->archives()->pathOf($id);
+        chmod($this->root.'/archives', 0500);
+        try {
+            $this->archives()->delete($id);
+            $this->fail('delete reported success');
+        } catch (\RuntimeException $e) {
+            $this->assertStringNotContainsString('/', $e->getMessage(), 'no path in the message');
+        } finally {
+            chmod($this->root.'/archives', 0700);
+        }
+        $this->assertNotNull($this->archives()->get($id));
+        $this->assertFileExists($path);
+    }
+
+    public function testDeleteDropsTheRowOfAMalformedFilename(): void
+    {
+        $id = $this->add('manual');
+        $this->container['db']->table('lifeboat_archives')->eq('id', $id)->update(['filename' => '../key']);
+        $this->archives()->delete($id);
+        $this->assertNull($this->archives()->get($id));
+    }
+
     public function testDeleteRemovesASymlinkNotItsTarget(): void
     {
         $id = $this->add('manual');

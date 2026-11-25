@@ -28,15 +28,22 @@ use Pimple\Container;
  * A fatal (the host's time limit) skips that catch, so a shutdown function does the same for every run still in
  * flight (Review Focus 2). Its state is static and holds paths only, never the container.
  *
- * Exceptions out of the export other than LifeboatException and PDOException (an unreadable files tree, a write
- * that fails) become archive_invalid {reason: io}; a missing or unreadable files directory is archive_invalid
- * {reason: files_dir} before anything is written.
+ * A \RuntimeException out of the export (an unreadable files tree, a write that fails) becomes disk_space {where}
+ * when tmp/ or archives/ has under max(64 MiB, twice the part written) free, else archive_invalid {reason: io};
+ * LifeboatException, PDOException and logic errors surface unchanged. A missing or unreadable files directory is
+ * archive_invalid {reason: files_dir} before anything is written. After sweep(), part files in archives/ left by
+ * a killed run (no shutdown function ran) are removed. Retention runs inside the lock; log writes never fail
+ * the run or mask its exception.
  */
 class BackupService extends Base
 {
     public const KINDS = ['manual', 'safety', 'scheduled'];
     /** At most this many skipped files are listed in the log row; skipped_count has the total. */
     private const SKIPPED_LOGGED = 50;
+    /** A part file a crashed or killed run left in archives/ (the cipher's own "<part>.<12 hex>.part" too). */
+    private const STALE_PART = '/^lifeboat-\d{8}T\d{6}Z-[0-9a-f]{16}\.zip\.lbx\.part(\.[0-9a-f]{12}\.part)?$/D';
+    /** A failed export with less free space than this (or twice the part written so far) is disk_space. */
+    private const DISK_FLOOR = 64 * 1024 * 1024;
 
     /**
      * Runs in flight, by run id. The lock handle is kept here too, so after a fatal the shutdown function still
@@ -49,15 +56,19 @@ class BackupService extends Base
 
     /** @var \Closure(PDO, TempFiles): \Closure(ExportRequest): ExportResult */
     private readonly \Closure $exporter;
+    /** @var \Closure(string): (int|float|false) */
+    private readonly \Closure $freeBytes;
 
     /**
      * @param ?\Closure(PDO, TempFiles): \Closure(ExportRequest): ExportResult $exporter builds the export
      *     function for one run; defaults to Core's Exporter (tests pass a stand-in)
+     * @param ?\Closure(string): (int|float|false) $freeBytes free bytes under a directory; disk_free_space()
      */
-    public function __construct(Container $container, ?\Closure $exporter = null)
+    public function __construct(Container $container, ?\Closure $exporter = null, ?\Closure $freeBytes = null)
     {
         parent::__construct($container);
         $this->exporter = $exporter ?? static fn (PDO $pdo, TempFiles $tmp): \Closure => (new Exporter($pdo, $tmp))->export(...);
+        $this->freeBytes = $freeBytes ?? static fn (string $dir): float|false => @disk_free_space($dir);
     }
 
     /** Runs one backup and answers the new archive's row id. */
@@ -76,8 +87,9 @@ class BackupService extends Base
             $lock = $this->lock();
             $tmp = $this->tempFiles();
             $tmp->sweep();
-
             $archives = $this->paths()->archives();
+            self::removeStaleParts($archives);
+
             $final = $archives.'/lifeboat-'.gmdate('Ymd\THis\Z').'-'.bin2hex(random_bytes(8)).'.zip.lbx';
             $part = $final.'.part';
             $run = bin2hex(random_bytes(8));
@@ -101,12 +113,26 @@ class BackupService extends Base
             $published = new ExportResult($result->archiveId, $final, $result->size, $result->sha256, $result->manifest, $result->skipped);
             $id = $this->archives()->register($published, $kind, $keyKind, $userId);
             unset(self::$inFlight[$run]);
+
+            // Still under the run lock: no other run's new archive, and no archive a restore is opening, is
+            // deleted. Neither step can fail the backup now that it is registered.
+            $deleted = $this->retention($id, $userId);
+            $this->safeLog('backup', 'ok', [
+                'archive' => $id,
+                'kind' => $kind,
+                'key_kind' => $keyKind,
+                'includes_files' => $includeFiles,
+                'size' => $result->size,
+                'skipped' => array_slice($result->skipped, 0, self::SKIPPED_LOGGED),
+                'skipped_count' => count($result->skipped),
+                'retention_deleted' => $deleted,
+            ], $userId);
         } catch (\Throwable $e) {
             if ($run !== null && isset(self::$inFlight[$run])) {
                 self::discard(self::$inFlight[$run]);
                 unset(self::$inFlight[$run]);
             }
-            $this->log()->add('backup', 'fail', ['code' => self::errorCode($e)], $userId);
+            $this->safeLog('backup', 'fail', ['code' => self::errorCode($e)], $userId);
             throw $e;
         } finally {
             if ($lock !== null) {
@@ -115,19 +141,31 @@ class BackupService extends Base
             }
         }
 
-        $deleted = $this->retention($id, $userId);
-        $this->log()->add('backup', 'ok', [
-            'archive' => $id,
-            'kind' => $kind,
-            'key_kind' => $keyKind,
-            'includes_files' => $includeFiles,
-            'size' => $result->size,
-            'skipped' => array_slice($result->skipped, 0, self::SKIPPED_LOGGED),
-            'skipped_count' => count($result->skipped),
-            'retention_deleted' => $deleted,
-        ], $userId);
-
         return $id;
+    }
+
+    /** Writes a log row; a failing log write never replaces the run's own outcome or exception. */
+    private function safeLog(string $action, string $outcome, array $detail, ?int $userId): void
+    {
+        try {
+            $this->log()->add($action, $outcome, $detail, $userId);
+        } catch (\Throwable) {
+            try {
+                $this->logger->error('Lifeboat: cannot write the log row for '.$action.' '.$outcome);
+            } catch (\Throwable) {
+            }
+        }
+    }
+
+    /** Under the run lock any part file in archives/ belongs to a run that died without its shutdown function. */
+    private static function removeStaleParts(string $archives): void
+    {
+        foreach (scandir($archives) ?: [] as $name) {
+            $path = $archives.'/'.$name;
+            if (preg_match(self::STALE_PART, $name) && (is_link($path) || is_file($path))) {
+                @unlink($path);
+            }
+        }
     }
 
     /**
@@ -238,20 +276,42 @@ class BackupService extends Base
             return (($this->exporter)($this->env()->pdo(), $tmp))($request);
         } catch (LifeboatException | \PDOException $e) {
             throw $e;
-        } catch (\RuntimeException | \InvalidArgumentException $e) {
+        } catch (\RuntimeException $e) {
+            // An I/O failure: disk_space when tmp/ or archives/ is (nearly) full, else archive_invalid {reason: io}.
+            $need = max(self::DISK_FLOOR, 2 * self::partBytes($request->outPath));
+            foreach (['tmp' => $tmp->dir(), 'archives' => dirname($request->outPath)] as $where => $dir) {
+                $free = ($this->freeBytes)($dir);
+                if ($free !== false && $free < $need) {
+                    throw new LifeboatException('disk_space', ['where' => $where], $e);
+                }
+            }
             throw new LifeboatException('archive_invalid', ['reason' => 'io'], $e);
         }
+    }
+
+    /** The bytes written so far to the part file or the cipher's own part file, whichever is larger. */
+    private static function partBytes(string $part): int
+    {
+        $bytes = 0;
+        $dir = dirname($part);
+        $prefix = basename($part);
+        foreach (scandir($dir) ?: [] as $name) {
+            if ($name === $prefix || (str_starts_with($name, $prefix.'.') && str_ends_with($name, '.part'))) {
+                clearstatcache(true, $dir.'/'.$name);
+                $bytes = max($bytes, (int) @filesize($dir.'/'.$name));
+            }
+        }
+
+        return $bytes;
     }
 
     /** @return int[] archives retention deleted; a retention failure is logged, never fails the backup */
     private function retention(int $id, ?int $userId): array
     {
         try {
-            $keep = (int) $this->settings()->get(SettingsModel::RETENTION_LOCAL, SettingsModel::RETENTION_DEFAULT);
-
-            return $this->archives()->applyRetention($keep, $id);
+            return $this->archives()->applyRetention($this->settings()->retentionLocal(), $id);
         } catch (\Throwable $e) {
-            $this->log()->add('retention', 'fail', ['code' => self::errorCode($e)], $userId);
+            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e)], $userId);
 
             return [];
         }
