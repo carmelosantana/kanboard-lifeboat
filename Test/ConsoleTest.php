@@ -624,6 +624,17 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertStringNotContainsString("\x07", $t->getDisplay());
         $this->assertStringNotContainsString("\u{9B}", $t->getDisplay());
         $this->assertStringNotContainsString("\u{85}", $t->getDisplay());
+
+        // Invalid UTF-8 cannot rebuild a C1 control once a C0 byte between its halves is gone, and a lone 8-bit
+        // C1 byte never passes. (A backup refuses invalid UTF-8, so text() is called directly.)
+        $text = new \ReflectionMethod(RestoreCommand::class, 'text');
+        foreach (["\xC2\x07\x9B", "\xC2\xC2\x9B\x9B", "\x9B2J", "a\xC2\x1b\x85b"] as $hostile) {
+            $out = $text->invoke(null, $hostile);
+            $this->assertTrue(mb_check_encoding($out, 'UTF-8'), bin2hex($hostile));
+            $this->assertDoesNotMatchRegularExpression('/[\x00-\x1F\x7F\x{80}-\x{9F}]/u', $out, bin2hex($hostile));
+            $this->assertStringNotContainsString("\x9B", $out, bin2hex($hostile));
+        }
+        $this->assertSame('café ¢5 €9', $text->invoke(null, 'café ¢5 €9'));
     }
 
     /** R32: the spec's inner name (`.zip`) is also addressable in import/; the content still decides. */

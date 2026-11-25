@@ -240,10 +240,14 @@ class RestoreCommand extends BaseCommand
         }
     }
 
-    /** An archive-derived string as plain console text: C0 controls, DEL and UTF-8 C1 controls removed, console markup escaped. */
+    /**
+     * An archive-derived string as plain console text: scrubbed to valid UTF-8 first (each invalid byte becomes `?`,
+     * so a lone 8-bit C1 byte never passes and removing a byte cannot join two halves into a new C1 sequence),
+     * then C0 controls, DEL and C1 controls (U+0080–U+009F) removed in one pass, then console markup escaped.
+     */
     private static function text(string $value): string
     {
-        return OutputFormatter::escape((string) preg_replace('/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]/', '', $value));
+        return OutputFormatter::escape((string) preg_replace('/[\x00-\x1F\x7F\x{80}-\x{9F}]/u', '', mb_scrub($value, 'UTF-8')));
     }
 
     /** @param list<string> $values */
