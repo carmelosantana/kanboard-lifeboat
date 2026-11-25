@@ -384,7 +384,7 @@ class RestoreServiceTest extends LifeboatTestCase
 
         // The restoring request's own shared lock (taken at its bootstrap) never blocks its drain.
         try {
-            $this->assertTrue(InFlight::enter($path));
+            $this->assertSame(InFlight::HELD, InFlight::enter($path));
             (new RestoreService($this->container, drainSeconds: 0.2))->restore($id, null, [], 1);
         } finally {
             InFlight::leave();

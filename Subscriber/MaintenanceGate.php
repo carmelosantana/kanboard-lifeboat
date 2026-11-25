@@ -32,9 +32,10 @@ use Symfony\Component\Console\Input\ArgvInput;
  *   status needs an admin session, cancel an admin session plus POST and CSRF; unlock is anonymous (R23, R24).
  * - The process running the restore that holds the lease (Lease::ownedHere()) passes: its own app.bootstrap
  *   re-dispatch (a synchronous queue job) must not stop it mid-restore.
- * - In flight (ruling R38): before anything else every request and command (but `./cli worker`, which runs for
- *   days) takes the shared in-flight lock and keeps it to its end (Core\Fs\InFlight); a request that finds a
- *   restore draining is turned away as under the lease.
+ * - In flight (ruling R38): before anything else every request and command (the queue worker for its whole
+ *   life) takes the shared in-flight lock and keeps it to its end (Core\Fs\InFlight); a request that finds a
+ *   restore draining is turned away as under the lease, and one that cannot take the lock at all is turned
+ *   away too (CLI exit 75), since it would run invisible to the drain.
  * - CLI: any command that does not resolve to a `lifeboat:*` command exits 75 with `error: lease_held` on stderr
  *   (ruling R22). Lifeboat's own commands make their own check (Console\BaseCommand); lifeboat:unlock is exempt.
  */
@@ -81,9 +82,19 @@ class MaintenanceGate extends Base
     {
         // Ruling R38: hold the in-flight lock to this process's end, so a restore drains this request before its
         // safety snapshot; while a drain holds it, the request is turned away like under the lease.
-        $draining = !$this->queueWorker() && !InFlight::enter($this->container['lifeboatPaths']->inFlight());
+        $path = $this->container['lifeboatPaths']->inFlight();
+        $inFlight = InFlight::enter($path);
         // The restoring process itself (ruling R25): a synchronous job it dispatches must not 503 the restore.
-        if (Lease::ownedHere() || (!$draining && !$this->lease()->held())) {
+        if (Lease::ownedHere()) {
+            return;
+        }
+        if ($inFlight === InFlight::UNAVAILABLE) {
+            // Running without the lock would be invisible to a restore's drain.
+            $this->turnAway(sprintf('Lifeboat cannot lock %s: run ./cli as the web server\'s user, and keep the data directory writable for it.', basename($path)));
+
+            return;
+        }
+        if ($inFlight === InFlight::HELD && !$this->lease()->held()) {
             return;
         }
         if ($this->sapi === 'cli') {
@@ -142,10 +153,17 @@ class MaintenanceGate extends Base
     }
 
     /** True when argv names a command that resolves (abbreviations included) to a lifeboat:* command. */
-    /** `./cli worker` runs for days: holding the in-flight lock would keep every restore from draining. */
-    private function queueWorker(): bool
+    /** A process that cannot take the in-flight lock: CLI exit 75 with $why, web 503 with it as the notice. */
+    private function turnAway(string $why): void
     {
-        return $this->sapi === 'cli' && (new ArgvInput($this->argv ?? ($_SERVER['argv'] ?? [])))->getFirstArgument() === 'worker';
+        if ($this->sapi === 'cli') {
+            ($this->exit)(BaseCommand::EXIT_LEASE_HELD, BaseCommand::LEASE_HELD_MESSAGE.' ('.$why.")\n");
+
+            return;
+        }
+        ($this->endSession)();
+        $this->respond($why);
+        ($this->exit)(0, '');
     }
 
     private function cliExempt(): bool

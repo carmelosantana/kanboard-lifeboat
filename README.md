@@ -179,11 +179,12 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 - **The unlock code in container logs.** `./cli lifeboat:restore` writes the code to stderr. `docker logs`,
   journald or a log collector may keep it. It works once only, but treat such logs accordingly.
 - **Queue workers.** A Kanboard queue worker that runs a job during a maintenance lease exits 75 like other
-  `./cli` commands, and the job it had reserved may be lost. Restart the worker after the lease ends. A
-  restore does not wait for `./cli worker` (it runs for days), so a job already running when the lease is
-  taken is not drained.
-- **Long-running requests.** Every request holds a shared lock on `data/lifeboat/inflight.lock` until it
-  ends, and a restore waits for them. A page that keeps a request open (a server-sent-event chat stream, for
+  `./cli` commands, and the job it had reserved may be lost. A running worker also stops a restore ("other
+  requests were still running"): stop `./cli worker` before restoring and restart it afterwards.
+- **Long-running requests.** Every request and `./cli` command holds a shared lock on
+  `data/lifeboat-inflight.lock` until it ends, and a restore waits for them. A process that cannot take the
+  lock (a `./cli` run as another user that cannot read it, a data directory the web server cannot write) is
+  turned away with exit 75 or the maintenance page, because a restore could not see it. A page that keeps a request open (a server-sent-event chat stream, for
   example) makes a restore stop with "other requests were still running". Close such pages first. A plugin
   that streams can let go of the lock once it no longer writes:
   `if (class_exists(\Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::class)) { \Kanboard\Plugin\Lifeboat\Core\Fs\InFlight::leave(); }`

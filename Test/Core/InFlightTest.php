@@ -27,6 +27,7 @@ class InFlightTest extends TestCase
     {
         InFlight::leave();
         foreach (glob($this->root.'/*') ?: [] as $f) {
+            @chmod($f, 0644);
             unlink($f);
         }
         rmdir($this->root);
@@ -43,11 +44,13 @@ class InFlightTest extends TestCase
 
     public function testEnterHoldsASharedLockUntilLeave(): void
     {
-        $this->assertTrue(InFlight::enter($this->path));
-        $this->assertSame(0600, fileperms($this->path) & 0777);
+        $this->assertSame(InFlight::HELD, InFlight::enter($this->path));
+        // 0644 and empty: any user who runs ./cli can lock it (read-only), so no process runs undrained (R38).
+        $this->assertSame(0644, fileperms($this->path) & 0777);
+        $this->assertSame(0, filesize($this->path));
         $probe = fopen($this->path, 'c');
         $this->assertFalse(flock($probe, LOCK_EX | LOCK_NB), 'the request holds it');
-        $this->assertTrue(InFlight::enter($this->path), 'entering twice is one lock');
+        $this->assertSame(InFlight::HELD, InFlight::enter($this->path), 'entering twice is one lock');
 
         InFlight::leave();
 
@@ -55,10 +58,33 @@ class InFlightTest extends TestCase
         fclose($probe);
     }
 
-    public function testNoLifeboatDirectoryMeansNothingToDrain(): void
+    /** Codex re-review: a process that cannot take the lock would be invisible to the drain, so it never runs. */
+    public function testALockThatCannotBeTakenIsUnavailable(): void
     {
-        $this->assertTrue(InFlight::enter($this->root.'/missing/inflight.lock'));
+        $this->assertSame(InFlight::UNAVAILABLE, InFlight::enter($this->root.'/missing/inflight.lock'));
         $this->assertDirectoryDoesNotExist($this->root.'/missing');
+
+        symlink($this->root.'/elsewhere', $this->path);
+        $this->assertSame(InFlight::UNAVAILABLE, InFlight::enter($this->path), 'a symlink is refused');
+        unlink($this->path);
+
+        if (posix_geteuid() !== 0) {
+            touch($this->path);
+            chmod($this->path, 0000);
+            $this->assertSame(InFlight::UNAVAILABLE, InFlight::enter($this->path), 'unreadable');
+            chmod($this->path, 0644);
+        }
+    }
+
+    public function testAReadOnlyLockFileStillLocks(): void
+    {
+        // Created by another user (root's ./cli): this process can only read it, which is enough for flock().
+        touch($this->path);
+        chmod($this->path, 0444);
+
+        $this->assertSame(InFlight::HELD, InFlight::enter($this->path));
+        InFlight::leave();
+        InFlight::end(InFlight::drain($this->path, 0.2));
     }
 
     public function testDrainRefusesWhileAnotherRequestRuns(): void
@@ -83,16 +109,16 @@ class InFlightTest extends TestCase
     {
         $drain = InFlight::drain($this->path, 0.2);
 
-        $this->assertFalse(InFlight::enter($this->path), 'a new request sees the drain and never blocks');
+        $this->assertSame(InFlight::DRAINING, InFlight::enter($this->path), 'a new request sees the drain and never blocks');
 
         InFlight::end($drain);
-        $this->assertTrue(InFlight::enter($this->path));
+        $this->assertSame(InFlight::HELD, InFlight::enter($this->path));
     }
 
     public function testDrainLetsGoOfThisProcessOwnRequest(): void
     {
         // The restoring request took the shared lock at its own bootstrap; it must not wait for itself.
-        $this->assertTrue(InFlight::enter($this->path));
+        $this->assertSame(InFlight::HELD, InFlight::enter($this->path));
 
         InFlight::end(InFlight::drain($this->path, 0.2));
         $this->addToAssertionCount(1);

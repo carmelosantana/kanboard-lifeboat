@@ -54,10 +54,13 @@ final class Paths
         return $this->root;
     }
 
-    /** The in-flight lock (ruling R38). Creates nothing: the gate asks for it on every request. */
+    /**
+     * The in-flight lock (ruling R38), beside the Lifeboat directory in DATA_DIR so that every user who runs
+     * Kanboard can lock it. Creates nothing: the gate asks for it on every request.
+     */
     public function inFlight(): string
     {
-        return $this->root.'/inflight.lock';
+        return dirname($this->root).'/lifeboat-inflight.lock';
     }
 
     /** Creates nothing: the gate asks for it on every request, and the lease creates the root when it writes. */

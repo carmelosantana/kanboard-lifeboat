@@ -505,7 +505,7 @@ class LeaseTest extends LifeboatTestCase
     public function testGateHoldsTheInFlightLockAndTurnsAwayDuringADrain(): void
     {
         $path = $this->container['lifeboatPaths']->inFlight();
-        is_dir(dirname($path)) || mkdir(dirname($path), 0700, true);
+        $this->assertSame(dirname($this->container['lifeboatPaths']->root()).'/lifeboat-inflight.lock', $path, 'in DATA_DIR, reachable without the 0700 Lifeboat directory');
         $this->gate();
         $this->request(['controller' => 'DashboardController', 'action' => 'show']);
 
@@ -526,17 +526,39 @@ class LeaseTest extends LifeboatTestCase
         }
     }
 
-    /** A queue worker runs for days: it never holds the in-flight lock, or no restore could ever drain (R38). */
-    public function testQueueWorkerTakesNoInFlightLock(): void
+    /**
+     * Codex re-review: the queue worker holds the lock from its start to its exit (each job's app.bootstrap
+     * re-dispatch included), so a restore refuses while a worker runs instead of copying under a running job.
+     */
+    public function testQueueWorkerHoldsTheInFlightLock(): void
     {
         $path = $this->container['lifeboatPaths']->inFlight();
-        is_dir(dirname($path)) || mkdir(dirname($path), 0700, true);
-        $this->gate('cli', ['./cli', 'worker'])->onBootstrap();
+        try {
+            $this->gate('cli', ['./cli', 'worker'])->onBootstrap();
 
-        $probe = fopen($path, 'c');
-        $this->assertTrue(flock($probe, LOCK_EX | LOCK_NB));
-        fclose($probe);
-        $this->assertSame([], $this->exits);
+            $probe = fopen($path, 'c');
+            $this->assertFalse(flock($probe, LOCK_EX | LOCK_NB));
+            fclose($probe);
+            $this->assertSame([], $this->exits);
+        } finally {
+            InFlight::leave();
+        }
+    }
+
+    /** Codex re-review: a process that cannot take the lock is never invisible to the drain: it is turned away. */
+    public function testALockThatCannotBeTakenTurnsTheProcessAway(): void
+    {
+        $path = $this->container['lifeboatPaths']->inFlight();
+        @unlink($path);
+        symlink('/nonexistent', $path);
+        try {
+            $this->gate('cli', ['./cli', 'cronjob'])->onBootstrap();
+        } catch (LeaseTestExit) {
+        } finally {
+            unlink($path);
+        }
+        $this->assertSame(BaseCommand::EXIT_LEASE_HELD, $this->exits[0][0]);
+        $this->assertStringContainsString('lifeboat-inflight.lock', $this->exits[0][1]);
     }
 
     public function testListenerIsOnAppBootstrapAtTheTopPriority(): void

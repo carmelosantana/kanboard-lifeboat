@@ -15,8 +15,8 @@ First release: encrypted backup and same-engine restore on SQLite, MySQL/MariaDB
 - Restore from an archive, an upload or `data/lifeboat/import/`, from the web or `./cli lifeboat:restore`:
   pre-flight checklist, maintenance lease with a one-time unlock code, a wait for running requests, safety
   backup, row copy in one transaction verified against the manifest before commit, attachments swapped whole,
-  and every session ended
-  afterwards. Executable attachment names (`.php`, `.phtml`, `.phar`, `.htaccess`) are refused.
+  and every session ended afterwards. Executable attachment names (`.php`, `.phtml`, `.phar`, `.htaccess`) are
+  refused.
 - Maintenance lease: other web requests, the API and other `./cli` commands wait (503 / exit 75). It is cleared with
   the unlock code or with `./cli lifeboat:unlock`, and unlock attempts are throttled per client.
 - Re-authentication (password, or a 2FA code without a local password) for restore and key display. Setting
