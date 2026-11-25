@@ -311,7 +311,7 @@ class BackupService extends Base
         try {
             return $this->archives()->applyRetention($this->settings()->retentionLocal(), $id);
         } catch (RetentionIncomplete $e) {
-            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e), 'failed' => $e->failed], $userId);
+            $this->safeLog('retention', 'fail', ['code' => self::errorCode($e->getPrevious() ?? $e), 'failed' => $e->failed], $userId);
 
             return $e->deleted;
         } catch (\Throwable $e) {

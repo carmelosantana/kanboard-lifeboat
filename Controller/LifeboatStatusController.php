@@ -7,19 +7,40 @@ use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
 /**
  * The actions MaintenanceGate leaves open while the lease is held (spec: Restore steps 3 and 7). They read the
- * lease file (and Lifeboat's own lease row) only, never Kanboard's tables, which may be mid-restore.
+ * lease file (and Lifeboat's own lease row) and $_SESSION only, never Kanboard's tables, which may be mid-restore.
  *
- * While the lease is held the gate calls these directly, without Kanboard's authentication middleware: the
- * restoring admin's session may be gone. The unlock form therefore carries no CSRF token; the one-time unlock
- * code (96 random bits, throttled, shown only to the admin who started the run) is the credential. Without a
- * lease the routes go through Kanboard's middleware as admin-only routes (Plugin.php).
- *
- * Task 13 extends status with progress; cancel answers 409 not_cancellable until a later task wires it.
+ * While the lease is held the gate calls these directly, without Kanboard's middleware, after captureSession()
+ * and after it has aborted the PHP session (so nothing is written back). Rulings R23/R24:
+ * - status: an admin session (2FA validated when the admin has it), else 403;
+ * - cancel: an admin session, POST and a valid CSRF token, else 405/403; then 409 not_cancellable (a stub until
+ *   a later task wires cancellation);
+ * - unlock: anonymous and without CSRF (the session may be gone mid-restore); the one-time unlock code is the
+ *   credential, throttled per client (REMOTE_ADDR).
+ * Without a lease the routes go through Kanboard's middleware as admin-only routes (Plugin.php).
  */
 class LifeboatStatusController extends BaseController
 {
+    /** @var ?array{admin: bool, user_id: ?int, csrf: bool} */
+    private ?array $session = null;
+
+    /** Reads what the actions need from $_SESSION (no database), before the gate aborts the session. */
+    public function captureSession(): void
+    {
+        $us = $this->userSession;
+        $this->session = [
+            'admin' => $us->isAdmin() && (!$us->hasPostAuthentication() || $us->isPostAuthenticationValidated()),
+            'user_id' => $us->isLogged() ? (int) $us->getId() : null,
+            'csrf' => $this->request->isPost() && $this->token->validateCSRFToken($this->request->getRawValue('csrf_token')),
+        ];
+    }
+
     public function status(): void
     {
+        if (!$this->session()['admin']) {
+            $this->forbidden();
+
+            return;
+        }
         $held = $this->lease()->held();
         $this->response->withHeader('Cache-Control', 'no-store');
         $this->response->json(['held' => $held] + ($held ? $this->lease()->state() ?? [] : []));
@@ -27,6 +48,16 @@ class LifeboatStatusController extends BaseController
 
     public function cancel(): void
     {
+        if (!$this->request->isPost()) {
+            $this->methodNotAllowed();
+
+            return;
+        }
+        if (!$this->session()['admin'] || !$this->session()['csrf']) {
+            $this->forbidden();
+
+            return;
+        }
         $this->response->withHeader('Cache-Control', 'no-store');
         $this->response->json(['error' => 'not_cancellable'], 409);
     }
@@ -34,8 +65,7 @@ class LifeboatStatusController extends BaseController
     public function unlock(): void
     {
         if (!$this->request->isPost()) {
-            $this->response->withHeader('Allow', 'POST');
-            $this->response->text('Method Not Allowed', 405);
+            $this->methodNotAllowed();
 
             return;
         }
@@ -45,13 +75,35 @@ class LifeboatStatusController extends BaseController
             return;
         }
         $code = $this->request->getRawValue('code');
-        $userId = $this->userSession->isLogged() ? (int) $this->userSession->getId() : null;
-        if (is_string($code) && $this->lease()->unlockWithCode($code, $userId)) {
+        $client = $this->request->getServerVariable('REMOTE_ADDR');
+        if (is_string($code) && $this->lease()->unlockWithCode($code, $this->session()['user_id'], is_string($client) ? $client : null)) {
             $this->gate()->respond(t('The maintenance lease is cleared.'), 200, true);
 
             return;
         }
         $this->gate()->respond(t('That unlock code was not accepted.'));
+    }
+
+    /** @return array{admin: bool, user_id: ?int, csrf: bool} */
+    private function session(): array
+    {
+        if ($this->session === null) {
+            $this->captureSession();
+        }
+
+        return $this->session;
+    }
+
+    private function forbidden(): void
+    {
+        $this->response->withHeader('Cache-Control', 'no-store');
+        $this->response->json(['error' => 'forbidden'], 403);
+    }
+
+    private function methodNotAllowed(): void
+    {
+        $this->response->withHeader('Allow', 'POST');
+        $this->response->text('Method Not Allowed', 405);
     }
 
     private function lease(): Lease

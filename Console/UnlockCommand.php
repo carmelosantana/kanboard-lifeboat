@@ -26,7 +26,15 @@ class UnlockCommand extends BaseCommand
 
             return 0;
         }
-        $lease->forceUnlock(null);
+        $result = $lease->forceUnlock(null);
+        foreach (['row' => 'lease row', 'file' => 'lease file'] as $part => $label) {
+            $output->writeln($label.': '.($result[$part] ? 'cleared' : 'not cleared'));
+        }
+        if (!$result['row'] || !$result['file']) {
+            $output->writeln('The maintenance lease is still held; fix the cause and run lifeboat:unlock again.');
+
+            return 1;
+        }
         $output->writeln('Maintenance lease cleared.');
 
         return 0;

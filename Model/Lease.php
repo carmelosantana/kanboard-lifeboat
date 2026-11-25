@@ -16,10 +16,19 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * Nothing about the lease lives in memory: a request that dies after acquire() (the host's time limit) leaves
  * the lease set, and the code still opens it from any later request (Review Focus 2).
  *
- * Unlock attempts are throttled per lease: at most THROTTLE_MAX in THROTTLE_WINDOW seconds, counted from
- * lifeboat_log `unlock attempt` rows. The attempt row is written before the code is checked; when that write
- * (or the count) fails, the code is not checked at all, so a database that refuses writes mid-restore never
- * grants unlimited guesses. The CLI (`./cli lifeboat:unlock`) needs no code.
+ * Unlock attempts are throttled per client and per lease (ruling R24): at most THROTTLE_MAX in THROTTLE_WINDOW
+ * seconds from one client, counted from lifeboat_log `unlock attempt` rows. There is no global cap, so one client
+ * cannot lock everyone else out. The client is the connection's REMOTE_ADDR only (never X-Forwarded-For, which
+ * anyone can send); IPv6 addresses are collapsed to their /64 and IPv4-mapped IPv6 to the IPv4 address. Rows
+ * store only the first 16 hex of an HMAC-SHA256 of that client keyed with the lease's unlock hash (a per-lease
+ * secret that never leaves the lease file and row), never the address. Behind a reverse proxy every client has
+ * the proxy's address, so the throttle degrades to one shared bucket; `./cli lifeboat:unlock` remains.
+ * `unlock throttled` is logged at most once per client per window.
+ *
+ * The attempt row is written before the code is checked; when that write (or the count) fails, the code is not
+ * checked at all, so a database that refuses writes mid-restore never grants uncounted guesses. Count-then-insert
+ * is not atomic: concurrent requests from one client can each pass the count, a few attempts over the limit at
+ * most (the code has 96 bits).
  */
 class Lease extends Base
 {
@@ -42,7 +51,8 @@ class Lease extends Base
         if (!preg_match('/^[a-z_]{1,16}$/D', $operation)) {
             throw new \InvalidArgumentException('Malformed lease operation');
         }
-        if ($this->held()) {
+        // Not held(): a row that cannot be read is the database's error here, not a lease.
+        if ($this->fileExists() || $this->readRow() !== []) {
             throw new LifeboatException('lease_held', ['operation' => $operation]);
         }
 
@@ -98,13 +108,14 @@ class Lease extends Base
      */
     public function held(): bool
     {
-        $path = $this->path();
-        clearstatcache(true, $path);
-        if (file_exists($path) || is_link($path)) {
+        if ($this->fileExists()) {
             return true;
         }
-
-        return $this->row() !== [];
+        try {
+            return $this->readRow() !== [];
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     /**
@@ -127,80 +138,127 @@ class Lease extends Base
     public function release(): void
     {
         $this->db->table(self::TABLE)->eq('id', 1)->remove();
-        $path = $this->path();
-        clearstatcache(true, $path);
-        if (file_exists($path) || is_link($path)) {
-            @unlink($path);
-            clearstatcache(true, $path);
-            if (file_exists($path) || is_link($path)) {
-                throw new \RuntimeException('Cannot remove the lease file');
-            }
+        if (!$this->removeFile()) {
+            throw new \RuntimeException('Cannot remove the lease file');
         }
     }
 
     /**
      * Opens the lease with its one-time code (spaces, hyphens, case and the Crockford look-alikes I, L, O are
      * forgiven). Logs `unlock attempt`, then `unlock ok` or `unlock fail` (or `unlock throttled`); never the
-     * code. False when no lease is held, the code is wrong, the throttle is full or the attempt cannot be
-     * recorded.
+     * code. False when no lease is held, the code is wrong, this client's throttle is full or the attempt cannot
+     * be recorded. $client is the connection's REMOTE_ADDR (null: one shared bucket).
      */
-    public function unlockWithCode(#[\SensitiveParameter] string $code, ?int $userId): bool
+    public function unlockWithCode(#[\SensitiveParameter] string $code, ?int $userId, ?string $client = null): bool
     {
         $record = $this->record();
         if ($record === null) {
             return false;
         }
+        $tag = ['client' => self::clientTag($client, $record['unlock_hash'])];
+        $since = max(time() - self::THROTTLE_WINDOW, $record['started_at']);
         try {
-            $since = max(time() - self::THROTTLE_WINDOW, $record['started_at']);
-            $attempts = $this->db->table(LogModel::TABLE)
-                ->eq('action', 'unlock')->eq('outcome', 'attempt')->gte('created_at', $since)->count();
+            $attempts = $this->countLog('attempt', $tag, $since);
         } catch (\Throwable) {
             return false;
         }
         if ($attempts >= self::THROTTLE_MAX) {
-            $this->safeLog('throttled', [], $userId);
+            try {
+                if ($this->countLog('throttled', $tag, $since) === 0) {
+                    $this->safeLog('throttled', $tag, $userId);
+                }
+            } catch (\Throwable) {
+            }
 
             return false;
         }
         try {
-            $this->log()->add('unlock', 'attempt', [], $userId);
+            $this->log()->add('unlock', 'attempt', $tag, $userId);
         } catch (\Throwable) {
             return false;
         }
 
         $normal = strtr(strtoupper((string) preg_replace('/[\s-]+/', '', $code)), 'ILO', '110');
         if (!preg_match('/^['.self::ALPHABET.']{'.self::CODE_LENGTH.'}$/D', $normal) || !password_verify($normal, $record['unlock_hash'])) {
-            $this->safeLog('fail', [], $userId);
+            $this->safeLog('fail', $tag, $userId);
 
             return false;
         }
         try {
             $this->release();
         } catch (\Throwable) {
-            $this->safeLog('fail', ['reason' => 'release'], $userId);
+            $this->safeLog('fail', $tag + ['reason' => 'release'], $userId);
 
             return false;
         }
-        $this->safeLog('ok', [], $userId);
+        $this->safeLog('ok', $tag, $userId);
 
         return true;
     }
 
-    /** The CLI path (`./cli lifeboat:unlock`): releases without a code and logs `unlock ok|fail`. */
-    public function forceUnlock(?int $userId): void
+    /**
+     * The CLI path (`./cli lifeboat:unlock`): no code. Tries both records independently — the file goes even when
+     * the row cannot be deleted (database down, table missing) — and answers which are now gone. Logs `unlock ok`
+     * when both are, else `unlock fail`, with the same two flags.
+     *
+     * @return array{row: bool, file: bool}
+     */
+    public function forceUnlock(?int $userId): array
     {
         try {
-            $this->release();
-        } catch (\Throwable $e) {
-            $this->safeLog('fail', ['via' => 'cli'], $userId);
-            throw $e;
+            $this->db->table(self::TABLE)->eq('id', 1)->remove();
+            $row = $this->readRow() === [];
+        } catch (\Throwable) {
+            $row = false;
         }
-        $this->safeLog('ok', ['via' => 'cli'], $userId);
+        $result = ['row' => $row, 'file' => $this->removeFile()];
+        $this->safeLog($row && $result['file'] ? 'ok' : 'fail', ['via' => 'cli'] + $result, $userId);
+
+        return $result;
     }
 
     private function path(): string
     {
         return $this->paths()->leaseFile();
+    }
+
+    private function fileExists(): bool
+    {
+        $path = $this->path();
+        clearstatcache(true, $path);
+
+        return file_exists($path) || is_link($path);
+    }
+
+    /** Unlinks the lease file (a symlink itself); true when it is gone afterwards. */
+    private function removeFile(): bool
+    {
+        if ($this->fileExists()) {
+            @unlink($this->path());
+        }
+
+        return !$this->fileExists();
+    }
+
+    /** @param array{client: string} $tag */
+    private function countLog(string $outcome, array $tag, int $since): int
+    {
+        return (int) $this->db->table(LogModel::TABLE)->eq('action', 'unlock')->eq('outcome', $outcome)
+            ->eq('detail', json_encode($tag, JSON_UNESCAPED_SLASHES))->gte('created_at', $since)->count();
+    }
+
+    /**
+     * The throttle key for a client: IPv4 as is, IPv4-mapped IPv6 as its IPv4, other IPv6 as its /64; anything
+     * unparsable (or null) shares one key. Stored as 16 hex of HMAC-SHA256 keyed with the lease's unlock hash.
+     */
+    private static function clientTag(?string $addr, string $key): string
+    {
+        $bin = $addr === null ? false : @inet_pton($addr);
+        if ($bin !== false && strlen($bin) === 16) {
+            $bin = str_starts_with($bin, str_repeat("\0", 10)."\xff\xff") ? substr($bin, 12) : substr($bin, 0, 8);
+        }
+
+        return substr(hash_hmac('sha256', $bin === false ? 'unknown' : $bin, $key), 0, 16);
     }
 
     /**
@@ -220,17 +278,17 @@ class Lease extends Base
             }
         }
 
-        return self::wellFormed($this->row());
+        try {
+            return self::wellFormed($this->readRow());
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
-    /** The lease row, [] when there is none; a row that cannot be read is reported as a malformed one. */
-    private function row(): array
+    /** The lease row, [] when there is none. Throws when the table cannot be read. */
+    private function readRow(): array
     {
-        try {
-            return $this->db->table(self::TABLE)->eq('id', 1)->findOne() ?: [];
-        } catch (\Throwable) {
-            return ['unreadable' => true];
-        }
+        return $this->db->table(self::TABLE)->eq('id', 1)->findOne() ?: [];
     }
 
     private static function wellFormed(mixed $r): ?array

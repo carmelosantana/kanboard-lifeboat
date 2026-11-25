@@ -3,6 +3,7 @@ require_once __DIR__.'/support/LifeboatTestCase.php';
 
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Http\Response;
+use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
@@ -61,6 +62,27 @@ class LeaseTest extends LifeboatTestCase
 
     /** @var list<array{int, string}> */
     private array $exits = [];
+    /** @var list<bool> one entry per session end: was a response already sent at that moment? */
+    private array $sessionEnds = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $_SESSION = [];
+    }
+
+    protected function tearDown(): void
+    {
+        $_SESSION = [];
+        parent::tearDown();
+    }
+
+    /** A logged-in admin's session, as Kanboard keeps it in $_SESSION. */
+    private function admin(bool $pending2fa = false): void
+    {
+        $_SESSION = [];
+        $this->container['userSession']->initialize(['id' => 1, 'username' => 'admin', 'role' => Role::APP_ADMIN, 'twofactor_activated' => $pending2fa]);
+    }
 
     private function lease(): Lease
     {
@@ -73,6 +95,10 @@ class LeaseTest extends LifeboatTestCase
         $gate = new MaintenanceGate($this->container, $sapi, $argv, function (int $status, string $stderr): never {
             $this->exits[] = [$status, $stderr];
             throw new LeaseTestExit();
+        }, function (): void {
+            // session_abort() discards the session; wiping $_SESSION proves nothing reads it afterwards.
+            $this->sessionEnds[] = $this->container['response']->isResponseAlreadySent();
+            $_SESSION = [];
         });
         unset($this->container['lifeboatGate']);
         $this->container['lifeboatGate'] = $gate;
@@ -251,15 +277,66 @@ class LeaseTest extends LifeboatTestCase
     {
         $code = $this->lease()->acquire('restore', 1);
         for ($i = 0; $i < Lease::THROTTLE_MAX; $i++) {
-            $this->assertFalse($this->lease()->unlockWithCode(str_repeat('Z', 20), null));
+            $this->assertFalse($this->lease()->unlockWithCode(str_repeat('Z', 20), null, '203.0.113.7'));
         }
-        $this->assertFalse($this->lease()->unlockWithCode($code, null), 'the right code is refused while throttled');
+        $this->assertFalse($this->lease()->unlockWithCode($code, null, '203.0.113.7'), 'the right code is refused while throttled');
         $this->assertTrue($this->lease()->held());
         $this->assertSame('unlock throttled', array_slice($this->actions(), -1)[0]);
 
         // Attempts older than the window no longer count.
         $this->container['db']->table('lifeboat_log')->eq('outcome', 'attempt')->update(['created_at' => time() - Lease::THROTTLE_WINDOW - 1]);
-        $this->assertTrue($this->lease()->unlockWithCode($code, null));
+        $this->assertTrue($this->lease()->unlockWithCode($code, null, '203.0.113.7'));
+    }
+
+    public function testUnlockThrottleIsPerClient(): void
+    {
+        $code = $this->lease()->acquire('restore', 1);
+        $wrong = str_repeat('Z', 20);
+        for ($i = 0; $i < Lease::THROTTLE_MAX; $i++) {
+            $this->assertFalse($this->lease()->unlockWithCode($wrong, null, '203.0.113.7'));
+            $this->assertFalse($this->lease()->unlockWithCode($wrong, null, '2001:db8:1:2::1'));
+        }
+        $rows = count($this->logRows());
+        foreach (['203.0.113.7', '::ffff:203.0.113.7', '2001:db8:1:2::ffff', '2001:db8:1:2:aaaa:bbbb:cccc:dddd'] as $sameClient) {
+            $this->assertFalse($this->lease()->unlockWithCode($code, null, $sameClient), $sameClient);
+        }
+        $this->assertTrue($this->lease()->held());
+        $this->assertSame($rows + 2, count($this->logRows()), 'throttled logged once per client per window, nothing else written');
+        $this->assertSame(2, count(array_keys($this->actions(), 'unlock throttled')));
+
+        // Another client (another /64 too) is not blocked by them.
+        $this->assertFalse($this->lease()->unlockWithCode($wrong, null, '2001:db8:1:3::1'));
+        $this->assertTrue($this->lease()->unlockWithCode($code, null, '198.51.100.9'));
+        $this->assertFalse($this->lease()->held());
+
+        $all = json_encode($this->logRows());
+        foreach (['203.0.113', '2001:db8', '198.51.100', 'ffff'] as $raw) {
+            $this->assertStringNotContainsString($raw, $all, 'no raw address in the log');
+        }
+        foreach ($this->logRows() as $row) {
+            if ($row['outcome'] === 'attempt') {
+                $this->assertMatchesRegularExpression('/^\{"client":"[0-9a-f]{16}"\}$/D', $row['detail']);
+            }
+        }
+    }
+
+    public function testGateThrottlesByRemoteAddrNotForwardedFor(): void
+    {
+        $code = $this->lease()->acquire('restore', 1);
+        $this->gate();
+        $post = fn (string $c, int $i) => $this->request(
+            ['controller' => 'LifeboatStatusController', 'action' => 'unlock', 'plugin' => 'Lifeboat'],
+            ['code' => $c],
+            ['REMOTE_ADDR' => '203.0.113.7', 'HTTP_X_FORWARDED_FOR' => '192.0.2.'.$i, 'HTTP_X_REAL_IP' => '192.0.2.'.$i]
+        );
+        for ($i = 0; $i < Lease::THROTTLE_MAX; $i++) {
+            $post(str_repeat('Z', 20), $i);
+            $this->bootstrap();
+        }
+        $post($code, 99);
+        $this->bootstrap();
+        $this->assertTrue($this->lease()->held(), 'a forwarded-for header bought a fresh throttle bucket');
+        $this->assertSame(503, $this->sent()['status']);
     }
 
     public function testUnlockFailsClosedWhenTheAttemptCannotBeLogged(): void
@@ -276,10 +353,43 @@ class LeaseTest extends LifeboatTestCase
     public function testForceUnlockReleasesAndLogs(): void
     {
         $this->lease()->acquire('migrate', 1);
-        $this->lease()->forceUnlock(null);
+        $this->assertSame(['row' => true, 'file' => true], $this->lease()->forceUnlock(null));
         $this->assertFalse($this->lease()->held());
         $this->assertSame(['unlock ok'], $this->actions());
-        $this->assertSame('{"via":"cli"}', $this->logRows()[0]['detail']);
+        $this->assertSame('{"via":"cli","row":true,"file":true}', $this->logRows()[0]['detail']);
+    }
+
+    public function testForceUnlockRemovesTheFileWhenTheRowCannotBeDeleted(): void
+    {
+        $this->lease()->acquire('restore', 1);
+        $this->container['db']->getConnection()->exec('DROP TABLE lifeboat_lease');
+
+        $this->assertSame(['row' => false, 'file' => true], $this->lease()->forceUnlock(null));
+        $this->assertFileDoesNotExist($this->root.'/lease.lock');
+        $this->assertSame(['unlock fail'], $this->actions());
+        $this->assertSame('{"via":"cli","row":false,"file":true}', $this->logRows()[0]['detail']);
+
+        $app = new Application();
+        $app->add(new UnlockCommand($this->container));
+        $tester = new CommandTester($app->find('lifeboat:unlock'));
+        $this->assertSame(1, $tester->execute([]));
+        $this->assertStringContainsString('lease row: not cleared', $tester->getDisplay());
+        $this->assertStringContainsString('lease file: cleared', $tester->getDisplay());
+    }
+
+    public function testAcquireReportsAnUnreadableRowAsTheDatabaseError(): void
+    {
+        // held() fails closed, but acquire() must not blame a lease that does not exist.
+        $this->container['db']->getConnection()->exec('DROP TABLE lifeboat_lease');
+        try {
+            $this->lease()->acquire('restore', 1);
+            $this->fail('acquire succeeded without a lease table');
+        } catch (LifeboatException $e) {
+            $this->fail('reported as '.$e->code());
+        } catch (\Exception $e) {
+            $this->assertInstanceOf(\PicoDb\SQLException::class, $e);
+        }
+        $this->assertFileDoesNotExist($this->root.'/lease.lock');
     }
 
     public function testWebRequestGets503WhileHeld(): void
@@ -294,12 +404,14 @@ class LeaseTest extends LifeboatTestCase
         $this->assertSame('', $this->bootstrap(), 'not held: the gate lets the request through');
         $this->assertSame(['eager', 'startup'], $ran);
         $this->assertSame([], $this->exits);
+        $this->assertSame([], $this->sessionEnds, 'not held: the session is left alone');
 
         $ran = [];
         $this->lease()->acquire('restore', 1);
         $page = $this->bootstrap();
 
         $this->assertSame([[0, '']], $this->exits);
+        $this->assertSame([false], $this->sessionEnds, 'the session is ended, before the response, so it is never written back');
         $this->assertSame([], $ran);
         $sent = $this->sent();
         $this->assertSame(503, $sent['status']);
@@ -345,6 +457,7 @@ class LeaseTest extends LifeboatTestCase
         }
 
         $this->assertSame([[0, '']], $this->exits);
+        $this->assertSame([false], $this->sessionEnds);
         $this->assertSame(503, $this->sent()['status']);
         $this->assertSame('30', $this->sent()['headers']['Retry-After']);
         $this->assertStringContainsString('name="code"', $page);
@@ -355,16 +468,44 @@ class LeaseTest extends LifeboatTestCase
         $code = $this->lease()->acquire('restore', 1);
         $this->gate();
 
-        $this->request(['controller' => 'LifeboatStatusController', 'action' => 'status', 'plugin' => 'Lifeboat']);
+        $status = ['controller' => 'LifeboatStatusController', 'action' => 'status', 'plugin' => 'Lifeboat'];
+        $cancel = ['controller' => 'LifeboatStatusController', 'action' => 'cancel', 'plugin' => 'Lifeboat'];
+
+        // Status needs an admin session (R24): anonymous and 2FA-pending sessions get 403.
+        foreach (['anonymous' => fn () => $_SESSION = [], '2fa pending' => fn () => $this->admin(true)] as $who => $session) {
+            $session();
+            $this->request($status);
+            $this->assertSame(['error' => 'forbidden'], json_decode($this->bootstrap(), true), $who);
+            $this->assertSame(403, $this->sent()['status'], $who);
+        }
+        $this->admin();
+        $this->request($status);
         $body = $this->bootstrap();
         $this->assertSame(200, $this->sent()['status']);
-        $status = json_decode($body, true);
-        $this->assertTrue($status['held']);
-        $this->assertSame('restore', $status['operation']);
+        $decoded = json_decode($body, true);
+        $this->assertTrue($decoded['held']);
+        $this->assertSame('restore', $decoded['operation']);
         $this->assertStringNotContainsString('$2y$', $body);
         $this->assertStringNotContainsString('hash', $body);
 
-        $this->request(['controller' => 'LifeboatStatusController', 'action' => 'cancel', 'plugin' => 'Lifeboat']);
+        // Cancel: admin, POST and a valid CSRF token, else 405/403; then the 409 stub.
+        $this->admin();
+        $this->request($cancel);
+        $this->bootstrap();
+        $this->assertSame(405, $this->sent()['status']);
+        $this->admin();
+        $this->request($cancel, ['csrf_token' => 'x']);
+        $this->bootstrap();
+        $this->assertSame(403, $this->sent()['status'], 'bad token');
+        $this->admin();
+        $token = $this->container['token']->getCSRFToken();
+        $keep = $_SESSION;
+        unset($_SESSION['user']);
+        $this->request($cancel, ['csrf_token' => $token]);
+        $this->bootstrap();
+        $this->assertSame(403, $this->sent()['status'], 'valid token, no admin');
+        $_SESSION = $keep;
+        $this->request($cancel, ['csrf_token' => $token]);
         $this->assertSame(['error' => 'not_cancellable'], json_decode($this->bootstrap(), true));
         $this->assertSame(409, $this->sent()['status']);
         $this->assertTrue($this->lease()->held());
@@ -404,8 +545,9 @@ class LeaseTest extends LifeboatTestCase
         $this->bootstrap();
         $this->assertSame(200, $this->sent()['status']);
         $this->assertFalse($this->lease()->held());
-        $this->assertCount(11, $this->exits, "every request, exempt or not, ended the process");
-        $this->assertSame([[0, ""]], array_unique($this->exits, SORT_REGULAR));
+        $this->assertCount(16, $this->exits, 'every request, exempt or not, ended the process');
+        $this->assertSame([[0, '']], array_unique($this->exits, SORT_REGULAR));
+        $this->assertSame(array_fill(0, 16, false), $this->sessionEnds, 'every one ended its session before responding');
     }
 
     public function testCleanUrlRoutesAreExempt(): void
@@ -421,6 +563,7 @@ class LeaseTest extends LifeboatTestCase
         $this->lease()->acquire('restore', 1);
         $this->gate();
 
+        $this->admin();
         $this->request([], [], ['REQUEST_URI' => '/lifeboat/status']);
         $this->assertTrue(json_decode($this->bootstrap(), true)['held']);
         $this->assertSame(200, $this->sent()['status']);

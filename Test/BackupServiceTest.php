@@ -84,7 +84,7 @@ class BackupServiceTest extends LifeboatTestCase
         $this->container['lifeboatArchives'] = new class ($this->container) extends ArchiveModel {
             public function applyRetention(int $keep, ?int $except = null): array
             {
-                throw new RetentionIncomplete([4, 2], [3], new \RuntimeException('Cannot remove the archive file'));
+                throw new RetentionIncomplete([4, 2], [3], new LifeboatException('disk_space'));
             }
         };
 
@@ -92,7 +92,7 @@ class BackupServiceTest extends LifeboatTestCase
 
         $rows = $this->logRows();
         $this->assertSame(['retention fail', 'backup ok'], array_map(fn ($r) => $r['action'].' '.$r['outcome'], $rows));
-        $this->assertSame('{"code":"error","failed":[3]}', $rows[0]['detail']);
+        $this->assertSame('{"code":"disk_space","failed":[3]}', $rows[0]['detail'], 'the first failure\'s code');
         $this->assertSame([4, 2], json_decode($rows[1]['detail'], true)['retention_deleted']);
     }
 

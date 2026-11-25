@@ -17,13 +17,18 @@ use Symfony\Component\Console\Input\ArgvInput;
  * JobHandler, so this one listener covers every entry point except ./cli db:migrate and db:version, which
  * Kanboard starts without the event.
  *
- * - Web and API: every request gets HTTP 503, Retry-After: 30 and the maintenance page, then the process exits.
+ * - Web and API: the PHP session Kanboard opened before app.bootstrap is aborted first, so nothing writes it
+ *   back at shutdown (the default database session handler would re-insert a session restore step 7 deleted,
+ *   with its pre-restore role). Then every request gets HTTP 503, Retry-After: 30 and the maintenance page, and
+ *   the process exits.
  *   The page is plain HTML (no script) and is built without the database: mid-restore Kanboard's tables may be
  *   empty or locked.
  * - Exempt: LifeboatStatusController's status, cancel and unlock, as Kanboard's Router resolved them from the
  *   request (controller/action/plugin parameters or the clean-URL route) — the same resolution the Runner uses
  *   to pick the method, never a substring of the URI. While the lease is held the gate serves them itself and
- *   exits, so no session check, login redirect or role lookup (all database reads) runs first.
+ *   exits, so no session check, login redirect or role lookup (all database reads) runs first. What they need
+ *   from the session (admin role, user id, CSRF check) is read from $_SESSION before the session is aborted.
+ *   status needs an admin session, cancel an admin session plus POST and CSRF; unlock is anonymous (R23, R24).
  * - CLI: any command that does not resolve to a `lifeboat:*` command exits 75 with `error: lease_held` on stderr
  *   (ruling R22). Lifeboat's own commands make their own check (Console\BaseCommand); lifeboat:unlock is exempt.
  */
@@ -39,13 +44,16 @@ class MaintenanceGate extends Base
     private readonly ?array $argv;
     /** @var \Closure(int, string): void */
     private readonly \Closure $exit;
+    /** @var \Closure(): void */
+    private readonly \Closure $endSession;
 
     /**
      * @param ?string $sapi PHP_SAPI unless a test says otherwise
      * @param ?array $argv the CLI arguments; $_SERVER['argv'] by default
      * @param ?\Closure(int, string): void $exit writes the string to stderr and exits with the status
+     * @param ?\Closure(): void $endSession aborts the active PHP session (discarding it, no write-back)
      */
-    public function __construct(Container $container, ?string $sapi = null, ?array $argv = null, ?\Closure $exit = null)
+    public function __construct(Container $container, ?string $sapi = null, ?array $argv = null, ?\Closure $exit = null, ?\Closure $endSession = null)
     {
         parent::__construct($container);
         $this->sapi = $sapi ?? PHP_SAPI;
@@ -55,6 +63,11 @@ class MaintenanceGate extends Base
                 file_put_contents('php://stderr', $stderr);
             }
             exit($status);
+        };
+        $this->endSession = $endSession ?? static function (): void {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_abort();
+            }
         };
     }
 
@@ -70,8 +83,14 @@ class MaintenanceGate extends Base
             return;
         }
         $action = $this->exemptAction();
+        $controller = null;
         if ($action !== null) {
-            (new LifeboatStatusController($this->container))->{$action}();
+            $controller = new LifeboatStatusController($this->container);
+            $controller->captureSession();
+        }
+        ($this->endSession)();
+        if ($controller !== null) {
+            $controller->{$action}();
         } else {
             $this->respond();
         }
