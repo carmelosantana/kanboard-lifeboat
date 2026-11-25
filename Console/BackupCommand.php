@@ -50,7 +50,7 @@ class BackupCommand extends BaseCommand
             }
             if ($referenced) {
                 // The database names attachments but their directory is gone: a backup without them would lose data.
-                self::stderr($output)->writeln(sprintf('Refused: the database references attachments, but the attachments directory (FILES_DIR: %s) does not exist. Fix FILES_DIR, or back up the database alone with --no-files. Nothing was changed.', $filesDir));
+                self::stderr($output)->writeln(sprintf('Refused: the database references attachments, but the attachments directory (FILES_DIR: %s) does not exist. Fix FILES_DIR, or back up the database alone with --no-files. Nothing was changed.', self::text($filesDir)));
 
                 return self::EXIT_REFUSED;
             }

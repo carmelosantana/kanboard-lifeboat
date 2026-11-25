@@ -565,6 +565,18 @@ class ConsoleTest extends LifeboatTestCase
     }
 
     /** FILES_DIR is checked on its own: a data directory we own does not excuse attachments owned by another. */
+    public function testMissingFilesDirIsPrintedWithoutControlCharacters(): void
+    {
+        // Codex security review: FILES_DIR went to stderr unfiltered; a path with terminal escapes could rewrite
+        // the admin's terminal.
+        $this->container['lifeboatEnv']->files = $this->files."/missing\e]0;pwned\x07\e[2J";
+        $this->container['db']->table('task_has_files')->insert(['name' => 'a.txt', 'path' => 'tasks/1/x', 'task_id' => 1]);
+        $t = $this->cli('lifeboat:backup');
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString($this->files.'/missing', $t->getErrorOutput());
+        $this->assertDoesNotMatchRegularExpression('/[\x00-\x08\x0B-\x1F\x7F]/', $t->getErrorOutput());
+    }
+
     public function testRestoreRefusesAnotherUsersFilesDir(): void
     {
         $owner = fileowner($this->files);
