@@ -10,6 +10,7 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\ErrorText;
+use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
@@ -45,13 +46,24 @@ class LifeboatController extends BaseController
     public function backups(): void
     {
         $this->requireAdmin();
-        $applicationUrl = (string) $this->configModel->get('application_url');
         $this->render('Lifeboat:backups', [
             'archives' => $this->archives()->all(),
-            'exposed' => $this->container['lifeboatExposure']->run($applicationUrl),
-            'application_url_set' => trim($applicationUrl) !== '',
+            'exposure' => $this->exposureCheck()->status(),
+            'application_url_set' => trim((string) $this->configModel->get('application_url')) !== '',
             'skipped' => $this->container['lifeboatLog']->skippedByArchive(),
         ]);
+    }
+
+    /** "Check now": asks the web server again, whatever the cache says (ruling R31). */
+    public function exposure(): void
+    {
+        $this->requireAdmin();
+        if (!$this->postOnly()) {
+            return;
+        }
+        $this->checkCSRFForm();
+        $this->exposureCheck()->status(true);
+        $this->response->redirect($this->helper->url->to('LifeboatController', 'backups', ['plugin' => 'Lifeboat']));
     }
 
     public function create(): void
@@ -62,7 +74,8 @@ class LifeboatController extends BaseController
         }
         $this->checkCSRFForm();
         $passphrase = $this->rawString('passphrase');
-        $this->track(fn (Progress $p) => $p->start('backup', ['backup']));
+        // Progress only once this run holds the run lock: a run that loses it never touches the other's (R29).
+        $started = false;
         try {
             $this->container['lifeboatBackup']->create(
                 // As the restore's safety backup does: no files directory yet means no attachments to include.
@@ -70,13 +83,19 @@ class LifeboatController extends BaseController
                 $passphrase === '' ? null : $passphrase,
                 'manual',
                 $this->userId(),
+                function () use (&$started): void {
+                    $started = true;
+                    $this->track(fn (Progress $p) => $p->start('backup', ['backup']));
+                },
             );
             unset($passphrase);
             $this->track(fn (Progress $p) => $p->finish('backup', 'done'));
             $this->flash->success(t('Backup created.'));
         } catch (\Throwable $e) {
             $message = ErrorText::of($e);
-            $this->track(fn (Progress $p) => $p->finish('backup', 'failed', $message));
+            if ($started) {
+                $this->track(fn (Progress $p) => $p->finish('backup', 'failed', $message));
+            }
             $this->flash->failure($message);
         }
         $this->response->redirect($this->helper->url->to('LifeboatController', 'backups', ['plugin' => 'Lifeboat']));
@@ -158,8 +177,18 @@ class LifeboatController extends BaseController
         if (!$this->postOnly()) {
             return;
         }
-        $this->checkCSRFForm();
         $back = $this->helper->url->to('LifeboatController', 'restore', ['plugin' => 'Lifeboat']);
+        // Over post_max_size PHP drops the whole body, CSRF token included: say so instead of a bare 403. Nothing
+        // is changed on this path, so it needs no token.
+        $length = (int) $this->request->getServerVariable('CONTENT_LENGTH');
+        $postMax = self::iniBytes((string) ini_get('post_max_size'));
+        if ($this->request->getRawFormValues() === [] && $postMax > 0 && $length > $postMax) {
+            $this->flash->failure(e('That file is larger than this server accepts (%s). Copy it into data/lifeboat/import/ on the server instead.', $this->helper->text->bytes($postMax)));
+            $this->response->redirect($back);
+
+            return;
+        }
+        $this->checkCSRFForm();
         if (!$this->reauth()->webRestoreAllowed()) {
             $this->flash->failure(ErrorText::code('web_restore_disabled'));
             $this->response->redirect($back);
@@ -237,7 +266,7 @@ class LifeboatController extends BaseController
             return;
         }
         try {
-            $report = $this->restoreService()->preflight($ref, $this->keyFromForm($ref));
+            $report = $this->restoreService()->preflight($ref, $this->keyFromForm($ref, $this->rawString('passphrase'), $this->rawString('key')));
         } catch (\Throwable $e) {
             $code = $e instanceof LifeboatException ? $e->code() : null;
             $this->renderRestore([
@@ -250,6 +279,7 @@ class LifeboatController extends BaseController
         }
         $this->renderRestore([
             'report' => $report,
+            'can_finish_early' => $this->canFinishEarly(),
             'source' => $source,
             'key_field' => $this->rawString('passphrase') !== '' ? 'passphrase' : ($this->rawString('key') !== '' ? 'key' : null),
         ]);
@@ -272,6 +302,13 @@ class LifeboatController extends BaseController
 
             return;
         }
+        // Ruling R28: the unlock code must reach the browser before the copy; without a way to finish the response
+        // early (FPM, LiteSpeed) it could arrive only afterwards, or never. Refused before anything happens.
+        if (!$this->canFinishEarly()) {
+            $this->renderRestore(['error' => self::noEarlyResponse()]);
+
+            return;
+        }
         // The phrase first, so a typo never spends a re-auth attempt.
         if ($this->rawString('confirm') !== self::CONFIRM_PHRASE) {
             $this->renderRestore(['error' => t('Type RESTORE, in capitals, to confirm. Nothing was changed.')]);
@@ -285,7 +322,7 @@ class LifeboatController extends BaseController
         }
         try {
             $this->reauth()->verify($userId, $this->rawString('secret'));
-        } catch (LifeboatException $e) {
+        } catch (\Throwable $e) {
             $this->renderRestore(['error' => ErrorText::of($e)]);
 
             return;
@@ -299,18 +336,25 @@ class LifeboatController extends BaseController
         $ack = array_values(array_filter((array) $this->request->getRawValue('skip'), 'is_string'));
 
         $sent = false;
-        $this->track(fn (Progress $p) => $p->start('restore', self::RESTORE_STEPS));
+        // Progress starts at the first phase, which RestoreService reports only once it holds the run lock (R29).
+        $started = false;
         try {
             $this->restoreService()->restore(
                 $ref,
-                $this->keyFromForm($ref),
+                $this->keyFromForm($ref, $this->rawString('passphrase'), $this->rawString('key')),
                 $ack,
                 $userId,
                 function (#[\SensitiveParameter] string $code) use (&$sent): void {
                     $this->sendProgressPage($code);
                     $sent = true;
                 },
-                fn (string $phase) => $this->track(fn (Progress $p) => $p->step('restore', $phase)),
+                function (string $phase) use (&$started): void {
+                    if (!$started) {
+                        $started = true;
+                        $this->track(fn (Progress $p) => $p->start('restore', self::RESTORE_STEPS));
+                    }
+                    $this->track(fn (Progress $p) => $p->step('restore', $phase));
+                },
             );
             $this->track(fn (Progress $p) => $p->finish('restore', 'done'));
         } catch (\Throwable $e) {
@@ -324,7 +368,9 @@ class LifeboatController extends BaseController
                 } catch (\Throwable) {
                 }
             }
-            $this->track(fn (Progress $p) => $p->finish('restore', 'failed', $message, $detail));
+            if ($started) {
+                $this->track(fn (Progress $p) => $p->finish('restore', 'failed', $message, $detail));
+            }
             if (!$sent) {
                 $this->renderRestore(['error' => $message.' '.t('Nothing was changed.')]);
             }
@@ -365,20 +411,30 @@ class LifeboatController extends BaseController
 
     // --- Seams (tests replace them) --------------------------------------------------------------------------
 
+    /**
+     * True when this SAPI can end the HTTP response while PHP carries on (PHP-FPM, LiteSpeed). Elsewhere
+     * (mod_php with mod_deflate, zlib.output_compression, a buffering proxy) no flush is sure to reach the browser
+     * before the restore ends, so web restore is refused (ruling R28).
+     */
+    protected function canFinishEarly(): bool
+    {
+        return function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request');
+    }
+
     /** Ends the HTTP response the client is waiting for; the PHP process carries on. */
     protected function finishResponse(): void
     {
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        }
+    }
 
-            return;
-        }
-        while (ob_get_level() > 0) {
-            if (!@ob_end_flush()) {
-                break;
-            }
-        }
-        flush();
+    /** The CLI notice for a server that cannot finish a response early (ruling R28). */
+    public static function noEarlyResponse(): string
+    {
+        return e('This web server cannot send the one-time unlock code before the restore starts copying, so restore from the web is not available here. Restore from the command line: ./cli lifeboat:restore');
     }
 
     protected function isUploadedFile(string $path): bool
@@ -442,10 +498,11 @@ class LifeboatController extends BaseController
             'need_key' => false,
             'key_field' => null,
             'phrase' => self::CONFIRM_PHRASE,
+            'can_finish_early' => $this->canFinishEarly(),
         ]);
     }
 
-    private function renderKey(string $mode, ?string $error = null, ?string $key = null): void
+    private function renderKey(string $mode, ?string $error = null, #[\SensitiveParameter] ?string $key = null): void
     {
         $this->render('Lifeboat:key', ['mode' => $mode, 'error' => $error, 'key' => $key]);
     }
@@ -471,8 +528,9 @@ class LifeboatController extends BaseController
 
     /**
      * The archive files in import/ (archive-name pattern, regular files, no symlinks), keyed by their token:
-     * hash_hmac('sha256', name, instance key). Without an instance key yet (a fresh install), a random secret
-     * kept in the session stands in, so the restore page never creates a key that would open nothing.
+     * hash_hmac('sha256', name, HKDF(instance key, 'lifeboat import token')). Without an instance key yet (a fresh
+     * install), a random secret kept in the session stands in, so the restore page never creates a key that
+     * would open nothing.
      *
      * @return array<string, array{name: string, size: int, mtime: int}>
      */
@@ -501,7 +559,7 @@ class LifeboatController extends BaseController
         $store = new KeyStore($this->paths()->root(), $this->container['lifeboatEnv']->envKey());
         if ($store->exists()) {
             try {
-                return $store->instanceKey();
+                return hash_hkdf('sha256', $store->instanceKey(), 32, 'lifeboat import token');
             } catch (LifeboatException) {
             }
         }
@@ -513,13 +571,12 @@ class LifeboatController extends BaseController
     }
 
     /** The key the admin typed for this archive: a passphrase, or an instance key as 64 hex; null for neither. */
-    private function keyFromForm(int|string $ref): ?Key
+    private function keyFromForm(int|string $ref, #[\SensitiveParameter] string $passphrase, #[\SensitiveParameter] string $hex): ?Key
     {
-        $passphrase = $this->rawString('passphrase');
         if ($passphrase !== '') {
             return $this->restoreService()->passphraseKey($ref, $passphrase);
         }
-        $hex = preg_replace('/\s+/', '', $this->rawString('key'));
+        $hex = preg_replace('/\s+/', '', $hex);
         if ($hex === '') {
             return null;
         }
@@ -602,6 +659,11 @@ class LifeboatController extends BaseController
     private function paths(): Paths
     {
         return $this->container['lifeboatPaths'];
+    }
+
+    private function exposureCheck(): ExposureCheck
+    {
+        return $this->container['lifeboatExposure'];
     }
 
     private function reauth(): Reauth

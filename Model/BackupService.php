@@ -74,10 +74,16 @@ class BackupService extends Base
         $this->freeBytes = $freeBytes ?? static fn (string $dir): float|false => @disk_free_space($dir);
     }
 
-    /** Runs one backup and answers the new archive's row id. */
-    public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId): int
+    /**
+     * Runs one backup and answers the new archive's row id.
+     *
+     * @param ?callable(): void $onLocked called once the run lock is held (the progress display starts there, so
+     *     a run that loses the lock never touches the progress of the run that holds it; ruling R29); whatever it
+     *     throws is ignored
+     */
+    public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, ?callable $onLocked = null): int
     {
-        return $this->run($includeFiles, $passphrase, $kind, $userId, null, []);
+        return $this->run($includeFiles, $passphrase, $kind, $userId, null, [], $onLocked);
     }
 
     /**
@@ -101,7 +107,7 @@ class BackupService extends Base
      * @param ?resource $heldLock null: take (and release) the run lock here
      * @param list<int> $protect archives retention keeps besides the new one
      */
-    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect): int
+    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect, ?callable $onLocked = null): int
     {
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
@@ -114,6 +120,12 @@ class BackupService extends Base
         $run = null;
         try {
             $lock = $heldLock ?? RunLock::acquire($this->paths()->runLock(), 'backup');
+            if ($onLocked !== null) {
+                try {
+                    $onLocked();
+                } catch (\Throwable) {
+                }
+            }
             $tmp = $this->tempFiles();
             $own = $heldLock === null;
             if ($own) {

@@ -16,7 +16,7 @@ class LogModel extends Base
 {
     public const TABLE = 'lifeboat_log';
     public const MAX_VALUE = 512;
-    public const SECURITY_ACTIONS = ['restore', 'migrate', 'unlock', 'destination', 'key', 'reauth'];
+    public const SECURITY_ACTIONS = ['restore', 'migrate', 'unlock', 'destination', 'key', 'reauth', 'download'];
 
     public function add(string $action, string $outcome, array $detail = [], ?int $userId = null): void
     {

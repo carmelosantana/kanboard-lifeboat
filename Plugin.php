@@ -31,10 +31,10 @@ class Plugin extends Base
         $this->container['lifeboatGate'] = fn ($c) => new MaintenanceGate($c);
         $this->container['lifeboatExposure'] = fn ($c) => new ExposureCheck($c);
         $this->container['lifeboatProgress'] = fn ($c) => new Progress($c['lifeboatPaths']);
-        // Ruling R4: the pre-flight's files_in_webroot warning asks the web server for the newest archive.
+        // Ruling R4: the pre-flight's files_in_webroot warning uses the (cached, R31) exposure check.
         $this->container['lifeboatRestore'] = fn ($c) => new RestoreService(
             $c,
-            static fn (): bool => $c['lifeboatExposure']->run((string) $c['configModel']->get('application_url')),
+            static fn (): bool => $c['lifeboatExposure']->status()['state'] === ExposureCheck::SERVED,
         );
         $this->container['lifeboatReauth'] = fn ($c) => new Reauth($c);
 
@@ -55,6 +55,7 @@ class Plugin extends Base
         $this->route->addRoute('lifeboat/backups/create', 'LifeboatController', 'create', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/download', 'LifeboatController', 'download', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/delete', 'LifeboatController', 'delete', 'Lifeboat');
+        $this->route->addRoute('lifeboat/backups/exposure', 'LifeboatController', 'exposure', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore', 'LifeboatController', 'restore', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore/upload', 'LifeboatController', 'upload', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore/preflight', 'LifeboatController', 'preflight', 'Lifeboat');

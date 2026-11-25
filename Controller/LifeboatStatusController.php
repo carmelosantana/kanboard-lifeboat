@@ -4,6 +4,7 @@ namespace Kanboard\Plugin\Lifeboat\Controller;
 use Kanboard\Controller\BaseController;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
+use Kanboard\Plugin\Lifeboat\Model\RunLock;
 use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
 /**
@@ -13,7 +14,7 @@ use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
  * While the lease is held the gate calls these directly, without Kanboard's middleware, after captureSession()
  * and after it has aborted the PHP session (so nothing is written back). Rulings R23/R24:
  * - status: an admin session (2FA validated when the admin has it), else 403; it answers the lease state and the
- *   progress files (Progress: no secret, path or code in them);
+ *   progress files (Progress: no secret, path or code in them) and whether a run holds run.lock (R29);
  * - cancel: an admin session, POST and a valid CSRF token, else 405/403; then 409 not_cancellable (a stub until
  *   a later task wires cancellation);
  * - unlock: anonymous and without CSRF (the session may be gone mid-restore); the one-time unlock code is the
@@ -51,7 +52,10 @@ class LifeboatStatusController extends BaseController
             $progress = null;
         }
         $this->response->withHeader('Cache-Control', 'no-store');
-        $this->response->json(['held' => $held] + ($held ? $this->lease()->state() ?? [] : []) + ['progress' => $progress]);
+        // Ruling R29: whether a run holds run.lock (a non-blocking probe), so the page can tell a dead run (FPM
+        // timeout, fatal, OOM) whose progress still says running from a slow one.
+        $active = RunLock::heldByARun($this->container['lifeboatPaths']->runLock());
+        $this->response->json(['held' => $held] + ($held ? $this->lease()->state() ?? [] : []) + ['progress' => $progress, 'run_active' => $active]);
     }
 
     public function cancel(): void

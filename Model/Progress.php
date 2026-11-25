@@ -9,7 +9,7 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
  *
  * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
  * worded, never a raw exception message) and the restore outcome keys `database` and `lease`. Never a secret, a
- * path, a token or the unlock code. read() creates nothing: the status endpoint calls it during a restore.
+ * path, a token or the unlock code.
  */
 final class Progress
 {
@@ -70,7 +70,7 @@ final class Progress
     public function read(string $op): ?array
     {
         self::assertOp($op);
-        $path = $this->paths->root().'/progress/'.$op.'.json';
+        $path = $this->paths->progress().'/'.$op.'.json';
         if (is_link($path) || !is_file($path)) {
             return null;
         }

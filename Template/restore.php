@@ -3,7 +3,7 @@
  * Settings → Lifeboat → Restore: upload or pick an archive, then the pre-flight checklist and the run form.
  * Archives are offered by id ("a<id>"), files in import/ by their opaque token ("i<token>"), never by name.
  * Params from LifeboatController::renderRestore: $web_restore, $archives, $imports, $upload_limit, $mode, $report
- * (?PreflightReport), $error, $source, $need_key, $key_field, $phrase.
+ * (?PreflightReport), $error, $source, $need_key, $key_field, $phrase, $can_finish_early.
  */
 $checkLabels = [
     'disk_space' => t('Free disk space for the restore'),
@@ -54,6 +54,8 @@ $checkLabels = [
 
 <?php if ($report->blocking(array_keys($r['unowned_tables']))): ?>
 <p class="alert alert-error"><?= $this->text->e(t('This archive cannot be restored here. Nothing was changed.')) ?></p>
+<?php elseif (!$can_finish_early): ?>
+<p class="alert alert-error lifeboat-no-early"><?= $this->text->e(\Kanboard\Plugin\Lifeboat\Controller\LifeboatController::noEarlyResponse()) ?></p>
 <?php elseif ($mode === 'none'): ?>
 <p class="alert"><?= $this->text->e(\Kanboard\Plugin\Lifeboat\Model\ErrorText::cliOnly()) ?></p>
 <?php else: ?>

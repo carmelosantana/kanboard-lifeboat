@@ -1,19 +1,32 @@
 <?php
 /**
  * Settings → Lifeboat → Backups: the exposure warning, the create form (lifeboat.js posts it and shows the steps)
- * and the archive list. $archives, $exposed, $application_url_set, $skipped come from LifeboatController::backups.
+ * and the archive list. $archives, $exposure (ExposureCheck::status()), $application_url_set, $skipped come from
+ * LifeboatController::backups.
  */
 ?>
 <?= $this->render('Lifeboat:tabs', ['tab' => 'backups']) ?>
 
-<?php if ($exposed): ?>
+<?php $exposureState = $exposure['state'] ?? 'none' ?>
+<?php if ($exposureState === 'served'): ?>
 <p class="alert alert-error lifeboat-exposed">
     <?= $this->text->e(t('Your web server serves Lifeboat\'s archive directory: anyone can download your backups. Block the data/ directory in the web server now (Kanboard\'s own nginx and .htaccess rules do).')) ?>
+</p>
+<?php elseif ($exposureState === 'unknown'): ?>
+<p class="alert lifeboat-exposure-unknown">
+    <?= $this->text->e(t('Lifeboat could not check whether the web server serves its archives (the application URL did not answer).')) ?>
 </p>
 <?php elseif (!$application_url_set): ?>
 <p class="alert lifeboat-note">
     <?= $this->text->e(t('Set the application URL in the application settings so Lifeboat can check that the web server does not serve its archives.')) ?>
 </p>
+<?php endif ?>
+<?php if ($exposureState !== 'none'): ?>
+<form method="post" class="lifeboat-inline lifeboat-exposure-check" action="<?= $this->url->href('LifeboatController', 'exposure', ['plugin' => 'Lifeboat']) ?>">
+    <?= $this->form->csrf() ?>
+    <span class="form-help"><?= $this->text->e(t('Archive exposure checked %s.', $this->dt->datetime((int) $exposure['checked_at']))) ?></span>
+    <button type="submit" class="btn"><?= $this->text->e(t('Check now')) ?></button>
+</form>
 <?php endif ?>
 
 <form method="post" class="lifeboat-action" data-op="backup"

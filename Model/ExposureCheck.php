@@ -4,33 +4,64 @@ namespace Kanboard\Plugin\Lifeboat\Model;
 use Kanboard\Core\Base;
 
 /**
- * Container key `lifeboatExposure` (spec: Security rules → Archive storage): asks the web server, anonymously,
- * for the newest archive at <application_url>/data/lifeboat/archives/<filename>. A 200 means DATA_DIR is served
- * over HTTP; the Backups tab warns in red and the restore pre-flight's files_in_webroot check uses it (ruling R4).
+ * Container key `lifeboatExposure` (spec: Security rules → Archive storage; ruling R31): asks the web server,
+ * anonymously, for the newest archive at <application_url>/data/lifeboat/archives/<filename>.
  *
- * curl only: no cookies, no redirects, http/https only, 5 s for the whole request, the body never read past
- * its first bytes. With no archive, no application_url or a URL that is not http(s), nothing is requested and
- * the answer is false.
+ * probe() answers one of three states: SERVED (HTTP 200: DATA_DIR is served, the Backups tab warns in red and the
+ * restore pre-flight's files_in_webroot check fails, ruling R4), NOT_SERVED (any other HTTP answer) or UNKNOWN
+ * (no HTTP answer at all: a connect, DNS or TLS failure, or a URL that is not http(s)). curl only: no cookies,
+ * no redirects, http/https only, 5 s for the whole request, the body never read past its first bytes.
+ *
+ * status() caches the answer in lifeboat_settings (`exposure`) for TTL seconds, keyed on the newest archive's
+ * filename and the application URL, so a new backup is checked again; status(true) ("Check now") always asks.
+ * With no archive, or no http(s) application_url, there is nothing to check: NONE, and nothing is requested.
  */
 class ExposureCheck extends Base
 {
     public const TIMEOUT = 5;
+    public const TTL = 3600;
+    public const SERVED = 'served';
+    public const NOT_SERVED = 'not_served';
+    public const UNKNOWN = 'unknown';
+    public const NONE = 'none';
 
-    public function run(string $applicationUrl): bool
+    /** @return array{state: string, checked_at: ?int} */
+    public function status(bool $force = false): array
     {
-        $base = rtrim(trim($applicationUrl), '/');
-        $scheme = strtolower((string) parse_url($base, PHP_URL_SCHEME));
-        if ($base === '' || !in_array($scheme, ['http', 'https'], true) || !function_exists('curl_init')) {
-            return false;
-        }
+        $url = self::base((string) $this->configModel->get('application_url'));
         $newest = $this->container['lifeboatArchives']->all()[0]['filename'] ?? null;
-        if (!is_string($newest) || !preg_match(ArchiveModel::NAME_REGEX, $newest)) {
-            return false;
+        if ($url === null || !is_string($newest) || !preg_match(ArchiveModel::NAME_REGEX, $newest)) {
+            return ['state' => self::NONE, 'checked_at' => null];
+        }
+        $key = hash('sha256', $url."\n".$newest);
+        $settings = $this->settings();
+        $cached = json_decode($settings->get(SettingsModel::EXPOSURE, '{}'), true);
+        if (!$force && is_array($cached) && ($cached['key'] ?? null) === $key
+            && in_array($cached['state'] ?? null, [self::SERVED, self::NOT_SERVED, self::UNKNOWN], true)
+            && (int) ($cached['checked_at'] ?? 0) > time() - self::TTL) {
+            return ['state' => $cached['state'], 'checked_at' => (int) $cached['checked_at']];
         }
 
-        $ch = curl_init($base.'/data/lifeboat/archives/'.rawurlencode($newest));
+        $state = $this->probe($url, $newest);
+        $now = time();
+        try {
+            $settings->set(SettingsModel::EXPOSURE, json_encode(['key' => $key, 'state' => $state, 'checked_at' => $now]));
+        } catch (\Throwable) {
+            // An uncached answer is still an answer.
+        }
+
+        return ['state' => $state, 'checked_at' => $now];
+    }
+
+    public function probe(string $applicationUrl, string $filename): string
+    {
+        $base = self::base($applicationUrl);
+        if ($base === null || !function_exists('curl_init') || !preg_match(ArchiveModel::NAME_REGEX, $filename)) {
+            return self::UNKNOWN;
+        }
+        $ch = curl_init($base.'/data/lifeboat/archives/'.rawurlencode($filename));
         if ($ch === false) {
-            return false;
+            return self::UNKNOWN;
         }
         curl_setopt_array($ch, [
             CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
@@ -45,7 +76,24 @@ class ExposureCheck extends Base
         $ok = curl_exec($ch) !== false || curl_errno($ch) === CURLE_WRITE_ERROR;
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);
+        if (!$ok || $status === 0) {
+            return self::UNKNOWN;
+        }
 
-        return $ok && $status === 200;
+        return $status === 200 ? self::SERVED : self::NOT_SERVED;
+    }
+
+    /** The application URL without its trailing slash, or null when it is not an http(s) URL. */
+    private static function base(string $url): ?string
+    {
+        $base = rtrim(trim($url), '/');
+        $scheme = strtolower((string) parse_url($base, PHP_URL_SCHEME));
+
+        return $base !== '' && in_array($scheme, ['http', 'https'], true) ? $base : null;
+    }
+
+    private function settings(): SettingsModel
+    {
+        return $this->container['lifeboatSettings'];
     }
 }

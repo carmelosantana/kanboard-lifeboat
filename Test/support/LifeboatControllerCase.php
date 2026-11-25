@@ -56,23 +56,25 @@ class LifeboatBodyOnlyLayoutHelper extends \Kanboard\Helper\LayoutHelper
     }
 }
 
-/** ExposureCheck answering a fixed value, with no network. */
+/** ExposureCheck whose probe answers a fixed state, with no network; status() and its cache are the real ones. */
 class LifeboatStubExposure extends ExposureCheck
 {
-    public bool $exposed = false;
-    public array $urls = [];
+    public string $state = ExposureCheck::NOT_SERVED;
+    /** @var list<array{0: string, 1: string}> url, filename per probe */
+    public array $probes = [];
 
-    public function run(string $applicationUrl): bool
+    public function probe(string $applicationUrl, string $filename): string
     {
-        $this->urls[] = $applicationUrl;
+        $this->probes[] = [$applicationUrl, $filename];
 
-        return $this->exposed;
+        return $this->state;
     }
 }
 
 /**
- * LifeboatController with its two process seams replaced: the end-of-response flush (recorded with whatever the
- * test wants to observe at that moment) and the uploaded-file check (true for files the test marks).
+ * LifeboatController with its process seams replaced: whether the response can be finished early, the
+ * end-of-response call (recorded with whatever the test wants to observe at that moment) and the uploaded-file
+ * check (true for files the test marks).
  */
 class LifeboatTestController extends LifeboatController
 {
@@ -82,6 +84,12 @@ class LifeboatTestController extends LifeboatController
     public static ?\Closure $onFinish = null;
     /** @var array<string, true> */
     public static array $uploaded = [];
+    public static bool $canFinishEarly = true;
+
+    protected function canFinishEarly(): bool
+    {
+        return self::$canFinishEarly;
+    }
 
     protected function finishResponse(): void
     {
@@ -114,6 +122,7 @@ abstract class LifeboatControllerCase extends LifeboatTestCase
         LifeboatTestController::$finished = [];
         LifeboatTestController::$onFinish = null;
         LifeboatTestController::$uploaded = [];
+        LifeboatTestController::$canFinishEarly = true;
         $this->loginAs($this->adminId);
     }
 
@@ -152,10 +161,10 @@ abstract class LifeboatControllerCase extends LifeboatTestCase
      *
      * @return array{0: int, 1: LifeboatRecordingResponse, 2: string}
      */
-    protected function call(string $class, string $action, array $get = [], ?array $post = null, array $files = []): array
+    protected function call(string $class, string $action, array $get = [], ?array $post = null, array $files = [], array $server = []): array
     {
         unset($this->container['request'], $this->container['response']);
-        $this->container['request'] = new Request($this->container, [
+        $this->container['request'] = new Request($this->container, $server + [
             'REQUEST_METHOD' => $post === null ? 'GET' : 'POST',
             'SERVER_PROTOCOL' => 'HTTP/1.1',
             'REQUEST_URI' => '/index.php',
@@ -180,9 +189,9 @@ abstract class LifeboatControllerCase extends LifeboatTestCase
     }
 
     /** @return array{0: int, 1: LifeboatRecordingResponse, 2: string} */
-    protected function ui(string $action, array $get = [], ?array $post = null, array $files = []): array
+    protected function ui(string $action, array $get = [], ?array $post = null, array $files = [], array $server = []): array
     {
-        return $this->call(LifeboatTestController::class, $action, $get, $post, $files);
+        return $this->call(LifeboatTestController::class, $action, $get, $post, $files, $server);
     }
 
     protected function flash(): array

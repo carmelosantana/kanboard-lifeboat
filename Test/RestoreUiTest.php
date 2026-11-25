@@ -3,7 +3,9 @@ require_once __DIR__.'/support/LifeboatControllerCase.php';
 
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Controller\LifeboatController;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
+use Kanboard\Plugin\Lifeboat\Model\RunLock;
 
 /**
  * Settings → Lifeboat → Restore (spec: Flows → Restore; Decisions 2, 16, 17; rulings R5, R23, R27): upload,
@@ -105,7 +107,8 @@ class RestoreUiTest extends LifeboatControllerCase
         copy($this->container['lifeboatArchives']->pathOf($id), $this->root.'/import/'.$name);
         $tokens = $this->importTokens();
         $this->assertCount(1, $tokens);
-        $this->assertSame(hash_hmac('sha256', $name, (new KeyStore($this->root, null))->instanceKey()), $tokens[0], 'HMAC of the name under the instance key');
+        $subkey = hash_hkdf('sha256', (new KeyStore($this->root, null))->instanceKey(), 32, 'lifeboat import token');
+        $this->assertSame(hash_hmac('sha256', $name, $subkey), $tokens[0], 'HMAC of the name under an HKDF subkey of the instance key');
 
         [$status, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'i'.$tokens[0]]);
         $this->assertSame(200, $status);
@@ -166,6 +169,7 @@ class RestoreUiTest extends LifeboatControllerCase
         preg_match(self::CODE, $early['body'], $m);
         $code = $m[1];
         $this->assertSame(1, $response->sends, 'nothing is sent after the early response');
+        $this->assertStringContainsString('Do not reload this page', $early['body']);
         $this->assertSame('no-store', $response->headers()['Cache-Control']);
         $this->assertStringContainsString('data-status-url=', $out);
 
@@ -180,6 +184,7 @@ class RestoreUiTest extends LifeboatControllerCase
             $this->assertStringNotContainsString($code, (string) file_get_contents($file), substr($file, strlen($this->root)));
         }
         $this->assertStringNotContainsString($code, json_encode($this->logRows()).json_encode($this->log->lines));
+        $this->assertStringNotContainsString($code, json_encode($_SESSION), 'not in the session either');
     }
 
     public function testFailureAfterTheCodeGoesToTheProgressFile(): void
@@ -265,5 +270,98 @@ class RestoreUiTest extends LifeboatControllerCase
         $this->assertSame([], LifeboatTestController::$finished);
         $this->assertStringContainsString('lifeboat-error', $out);
         $this->assertStringNotContainsString('lease_held', $out);
+    }
+
+    /** Ruling R28: without a way to finish the response early, web restore is refused before anything happens. */
+    public function testRunRefusedWhenTheResponseCannotFinishEarly(): void
+    {
+        $id = $this->backup();
+        LifeboatTestController::$canFinishEarly = false;
+
+        [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id]);
+        $this->assertStringContainsString('lifeboat-no-early', $out, 'the pre-flight warns');
+        $this->assertStringContainsString('./cli lifeboat:restore', $out);
+        $this->assertStringNotContainsString('name="confirm"', $out);
+
+        [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+        $this->assertStringContainsString('./cli lifeboat:restore', $out);
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertCount(1, $this->archiveRows(), 'no safety backup');
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $this->assertSame([], array_values(array_filter($this->logRows(), fn ($r) => $r['action'] !== 'backup')), 'no re-auth spent, no restore');
+        $this->assertNull($this->container['lifeboatProgress']->read('restore'));
+    }
+
+    /** Ruling R29: a run that cannot take the run lock never writes the progress of the run that holds it. */
+    public function testConcurrentRunLeavesTheOtherRunsProgress(): void
+    {
+        $id = $this->backup();
+        $progress = $this->container['lifeboatProgress'];
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'restore');
+        try {
+            [, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+            $this->assertStringContainsString('lifeboat-error', $out);
+            $this->assertNull($progress->read('restore'), 'nothing written on contention');
+
+            // Run A is copying; run B is refused and A's progress stays as it was.
+            $progress->start('restore', LifeboatController::RESTORE_STEPS);
+            $progress->step('restore', 'copy');
+            $before = $progress->read('restore');
+            $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+            $this->assertSame($before, $progress->read('restore'));
+        } finally {
+            RunLock::release($lock);
+        }
+        $this->assertSame([], LifeboatTestController::$finished);
+    }
+
+    /** The progress starts only once the run holds the lock, and the restore's phases follow. */
+    public function testProgressStartsUnderTheLock(): void
+    {
+        $id = $this->backup();
+        $seen = [];
+        LifeboatTestController::$onFinish = function () use (&$seen) {
+            $seen[] = [
+                RunLock::heldByARun($this->container['lifeboatPaths']->runLock()),
+                $this->container['lifeboatProgress']->read('restore')['current'] ?? null,
+            ];
+
+            return true;
+        };
+        $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+        $this->assertSame([[true, 'lease']], $seen);
+        $this->assertSame('done', $this->container['lifeboatProgress']->read('restore')['state']);
+    }
+
+    /** Re-auth errors of any kind get worded text only (as on the key page). */
+    public function testReauthErrorOfAnyKindIsWorded(): void
+    {
+        $id = $this->backup();
+        unset($this->container['lifeboatReauth']);
+        $this->container['lifeboatReauth'] = new class ($this->container) extends \Kanboard\Plugin\Lifeboat\Model\Reauth {
+            public function verify(int $userId, #[\SensitiveParameter] string $secret): void
+            {
+                throw new \RuntimeException('boom at /srv/secret');
+            }
+        };
+        [$status, , $out] = $this->run_(['source' => 'a'.$id, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]);
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('lifeboat-error', $out);
+        $this->assertStringNotContainsString('boom', $out);
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertCount(1, $this->archiveRows());
+    }
+
+    /** An upload over post_max_size arrives with an empty POST: a worded flash, not a CSRF 403. */
+    public function testUploadOverThePostLimitIsWorded(): void
+    {
+        [, $response] = $this->ui('upload', [], [], [], ['CONTENT_LENGTH' => (string) (PHP_INT_MAX >> 1)]);
+        $this->assertStringContainsString('action=restore', $response->headers()['Location']);
+        $this->assertStringContainsString('larger than', (string) ($this->flash()['failure'] ?? ''));
+        $this->assertSame([], $this->importNames());
+
+        // An empty POST within the limit is still a CSRF refusal.
+        [$status] = $this->ui('upload', [], [], [], ['CONTENT_LENGTH' => '10']);
+        $this->assertSame(403, $status);
     }
 }

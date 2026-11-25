@@ -16,6 +16,8 @@ class ErrorTextTest extends LifeboatTestCase
             $this->assertStringNotContainsString($code, $text);
             $this->assertStringNotContainsString('secret_table', $text);
             $this->assertStringNotContainsString('/srv/x', $text);
+            $this->assertStringNotContainsString('&#039;', $text, 'plain text, not HTML');
+            $this->assertStringNotContainsString('&amp;', $text);
             $seen[$text] = $code;
         }
         $this->assertCount(count(LifeboatException::CODES), $seen, 'one distinct message per code');

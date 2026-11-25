@@ -12,7 +12,7 @@ class CoreIsolationTest extends TestCase
     private const CORE_FORBIDDEN_TEXT = ['PicoDb', '$this->container', 'DATA_DIR', 'FILES_DIR', 'DB_DRIVER', 'APP_VERSION'];
 
     // Global functions the plugin never calls (spec Security rules; the plan's Global Constraints).
-    private const FORBIDDEN_CALLS = ['unserialize', 'eval', 'exec', 'proc_open', 'shell_exec', 'system', 'passthru'];
+    private const FORBIDDEN_CALLS = ['unserialize', 'eval', 'exec', 'proc_open', 'shell_exec', 'system', 'passthru', 'pcntl_exec', 'popen'];
 
     /** @return list<string> every *.php under $dir, recursively. */
     private static function phpFiles(string $dir): array
@@ -111,6 +111,7 @@ class CoreIsolationTest extends TestCase
             '<?php eval($code);' => ['eval:1'],
             '<?php shell_exec("ls"); passthru("ls"); proc_open("ls", [], $p);' => ['shell_exec:1', 'passthru:1', 'proc_open:1'],
             '<?php $out = `ls`;' => ['backtick:1', 'backtick:1'],
+            '<?php pcntl_exec("/bin/sh", []); $h = popen("ls", "r");' => ['pcntl_exec:1', 'popen:1'],
         ];
         foreach ($flagged as $src => $expected) {
             $this->assertSame($expected, self::forbiddenCalls($src), $src);

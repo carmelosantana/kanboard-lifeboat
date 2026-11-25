@@ -118,7 +118,8 @@ class RestoreService extends Base
      * @param list<string> $ackSkippedTables the unowned tables the admin agreed to skip; must equal the pre-flight's
      * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
      * @param ?callable(string): void $onPhase told each phase as it starts (preflight, safety, lease, stage, copy,
-     *     files, sessions), for the progress display; whatever it throws is ignored
+     *     files, sessions), for the progress display; first called once the run lock is held, never when it is
+     *     not (ruling R29); whatever it throws is ignored
      */
     public function restore(int|string $archiveRef, ?Key $key, array $ackSkippedTables, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null): RestoreReport
     {
@@ -136,8 +137,8 @@ class RestoreService extends Base
         }
         // A closed browser tab must not stop a restore between the commit and the session purge.
         ignore_user_abort(true);
-        $phase = null;
-        $enter('preflight');
+        // The phase is preflight from the start; $onPhase hears it only once the run lock is held (ruling R29).
+        $phase = 'preflight';
         $lock = null;
         $tmp = null;
         $open = null;
@@ -148,6 +149,7 @@ class RestoreService extends Base
         $undo = [];
         try {
             $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
+            $enter('preflight');
             $tmp = $this->tempFiles();
             $tmp->sweep();
             $run = self::track($tmp);

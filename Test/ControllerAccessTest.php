@@ -18,6 +18,7 @@ class ControllerAccessTest extends LifeboatControllerCase
         'lifeboat/backups/create' => ['LifeboatController', 'create', 'POST'],
         'lifeboat/backups/download' => ['LifeboatController', 'download', 'GET'],
         'lifeboat/backups/delete' => ['LifeboatController', 'delete', 'POST'],
+        'lifeboat/backups/exposure' => ['LifeboatController', 'exposure', 'POST'],
         'lifeboat/restore' => ['LifeboatController', 'restore', 'GET'],
         'lifeboat/restore/upload' => ['LifeboatController', 'upload', 'POST'],
         'lifeboat/restore/preflight' => ['LifeboatController', 'preflight', 'POST'],

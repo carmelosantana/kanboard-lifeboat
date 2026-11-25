@@ -4,15 +4,19 @@ require_once __DIR__.'/support/LifeboatControllerCase.php';
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 
 /**
- * ExposureCheck (spec: Security rules → Archive storage): an anonymous request for the newest archive under
- * <application_url>/data/lifeboat/archives/; a 200 means the web server serves Lifeboat's directory.
+ * ExposureCheck (spec: Security rules → Archive storage; ruling R31): an anonymous request for the newest archive
+ * under <application_url>/data/lifeboat/archives/, answered as served (200), not served (any other HTTP answer)
+ * or could not check (no HTTP answer: connect, DNS or TLS failure). The result is cached for an hour per newest
+ * archive; a new backup or "Check now" checks again.
  *
- * The stub server is PHP's own (`php -S` on 127.0.0.1, a free port), started with pcntl_fork + pcntl_exec: the
- * plugin's forbidden-call scan covers Test/ too, so no shell or proc_open.
+ * The stub HTTP server (ruling R30) is a pcntl_fork child running a stream_socket_server accept loop on
+ * 127.0.0.1 that writes canned responses: 200 with the file for the archive path when the file exists, a 302 to
+ * the archive for any other path when the redirect marker exists, else 404. No exec of any kind.
  */
 class ExposureCheckTest extends LifeboatControllerCase
 {
     private const NAME = 'lifeboat-20261124T120000Z-0123456789abcdef.zip.lbx';
+    private const ARCHIVE_PATH = '/data/lifeboat/archives/'.self::NAME;
 
     private ?int $pid = null;
     private string $docroot;
@@ -22,14 +26,13 @@ class ExposureCheckTest extends LifeboatControllerCase
         parent::setUp();
         $this->docroot = $this->base.'/web';
         mkdir($this->docroot.'/data/lifeboat/archives', 0755, true);
-        // Redirects anything outside /data/ to the archive when the marker exists; otherwise the built-in server serves the file (or 404s).
-        file_put_contents($this->docroot.'/router.php', '<?php if (is_file(__DIR__."/redirect") && !str_starts_with($_SERVER["REQUEST_URI"], "/data/")) { header("Location: /data/lifeboat/archives/'.self::NAME.'", true, 302); return true; } return false;');
     }
 
     protected function tearDown(): void
     {
         if ($this->pid !== null) {
-            posix_kill($this->pid, SIGTERM);
+            // SIGKILL: the child must never run PHPUnit's or Kanboard's shutdown code.
+            posix_kill($this->pid, SIGKILL);
             pcntl_waitpid($this->pid, $status);
             $this->pid = null;
         }
@@ -38,43 +41,61 @@ class ExposureCheckTest extends LifeboatControllerCase
 
     private function server(): string
     {
-        if (!function_exists('pcntl_fork') || !function_exists('pcntl_exec') || !function_exists('posix_kill')) {
-            $this->markTestSkipped('pcntl and posix are needed to start the stub server');
+        foreach (['pcntl_fork', 'pcntl_waitpid', 'posix_kill'] as $fn) {
+            if (!function_exists($fn)) {
+                $this->markTestSkipped("ExposureCheckTest needs ext-pcntl and ext-posix for its stub HTTP server ($fn is missing); the exposure check itself is NOT tested on this PHP.");
+            }
         }
-        $probe = stream_socket_server('tcp://127.0.0.1:0');
-        $port = (int) substr(strrchr(stream_socket_get_name($probe, false), ':'), 1);
-        fclose($probe);
+        $sock = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+        $this->assertNotFalse($sock, "listen: $errstr");
+        $port = (int) substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
 
         $pid = pcntl_fork();
         if ($pid === 0) {
-            // The child: become `php -S`, its stdout and stderr on /dev/null (closing them alone would let a client
-            // socket take fd 2 and receive the server's log lines). open() takes the lowest free descriptors, so
-            // the two fopen() calls land on 1 and 2. If exec fails, die without the parent's shutdown functions.
-            fclose(STDOUT);
-            fclose(STDERR);
-            $null = [fopen('/dev/null', 'w'), fopen('/dev/null', 'w')];
-            pcntl_exec(PHP_BINARY, ['-n', '-q', '-S', '127.0.0.1:'.$port, '-t', $this->docroot, $this->docroot.'/router.php']);
-            posix_kill(getmypid(), SIGKILL);
+            try {
+                $this->serve($sock);
+            } finally {
+                posix_kill(getmypid(), SIGKILL);
+            }
         }
+        fclose($sock);
         $this->assertGreaterThan(0, $pid, 'fork');
         $this->pid = $pid;
-        for ($i = 0; $i < 100; $i++) {
-            $fh = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.1);
-            if ($fh !== false) {
-                fclose($fh);
 
-                return 'http://127.0.0.1:'.$port;
-            }
-            usleep(50000);
-        }
-        $this->fail('the stub server did not start');
+        return 'http://127.0.0.1:'.$port;
     }
 
-    private function register(string $name = self::NAME): void
+    /** The child: answer requests until killed. */
+    private function serve($sock): void
+    {
+        while (true) {
+            $conn = @stream_socket_accept($sock, 30);
+            if ($conn === false) {
+                continue;
+            }
+            $line = (string) fgets($conn);
+            while (($header = fgets($conn)) !== false && rtrim($header) !== '') {
+            }
+            $path = explode(' ', $line)[1] ?? '';
+            $file = $this->docroot.self::ARCHIVE_PATH;
+            if (is_file($this->docroot.'/redirect') && !str_starts_with($path, '/data/')) {
+                $response = "HTTP/1.1 302 Found\r\nLocation: ".self::ARCHIVE_PATH."\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            } elseif ($path === self::ARCHIVE_PATH && is_file($file)) {
+                $body = (string) file_get_contents($file);
+                $response = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ".strlen($body)."\r\nConnection: close\r\n\r\n".$body;
+            } else {
+                $response = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+            }
+            @fwrite($conn, $response);
+            fclose($conn);
+        }
+    }
+
+    private function register(string $name = self::NAME, int $createdAt = 0): void
     {
         $this->container['db']->table('lifeboat_archives')->insert([
-            'archive_id' => str_repeat('a', 32), 'filename' => $name, 'size' => 1, 'sha256' => str_repeat('b', 64),
-            'created_at' => time(), 'kind' => 'manual', 'key_kind' => 'instance', 'includes_files' => 0,
+            'archive_id' => bin2hex(random_bytes(16)), 'filename' => $name, 'size' => 1, 'sha256' => str_repeat('b', 64),
+            'created_at' => $createdAt ?: time(), 'kind' => 'manual', 'key_kind' => 'instance', 'includes_files' => 0,
             'kanboard_version' => 'test', 'engine' => 'sqlite', 'created_by' => null,
         ]);
     }
@@ -86,52 +107,120 @@ class ExposureCheckTest extends LifeboatControllerCase
 
     public function testWarnsOn200(): void
     {
-        $this->register();
-        file_put_contents($this->docroot.'/data/lifeboat/archives/'.self::NAME, 'LBX1 served');
+        file_put_contents($this->docroot.self::ARCHIVE_PATH, 'LBX1 served');
         $url = $this->server();
 
-        $this->assertTrue($this->check()->run($url));
-        $this->assertTrue($this->check()->run($url.'/'), 'a trailing slash on application_url');
+        $this->assertSame(ExposureCheck::SERVED, $this->check()->probe($url, self::NAME));
+        $this->assertSame(ExposureCheck::SERVED, $this->check()->probe($url.'/', self::NAME), 'a trailing slash on application_url');
     }
 
     public function testQuietWhenNotServed(): void
     {
-        $this->register();
         $url = $this->server();
 
-        $this->assertFalse($this->check()->run($url), '404');
+        $this->assertSame(ExposureCheck::NOT_SERVED, $this->check()->probe($url, self::NAME), '404');
 
-        // A redirect is not followed, even to the file itself.
-        file_put_contents($this->docroot.'/data/lifeboat/archives/'.self::NAME, 'LBX1 served');
+        // A redirect is not followed, even to the archive itself, which is servable now.
+        file_put_contents($this->docroot.self::ARCHIVE_PATH, 'LBX1 served');
         touch($this->docroot.'/redirect');
-        $this->assertFalse($this->check()->run($url.'/sub'), '302 to the archive');
+        $this->assertSame(ExposureCheck::NOT_SERVED, $this->check()->probe($url.'/sub', self::NAME), '302 to the archive');
+    }
+
+    public function testNoAnswerIsCouldNotCheck(): void
+    {
+        // A port nobody listens on: the connection is refused, so there is no HTTP answer at all.
+        $probe = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) substr(strrchr(stream_socket_get_name($probe, false), ':'), 1);
+        fclose($probe);
+        $this->assertSame(ExposureCheck::UNKNOWN, $this->check()->probe('http://127.0.0.1:'.$port, self::NAME));
+        $this->assertSame(ExposureCheck::UNKNOWN, $this->check()->probe('http://lifeboat-no-such-host.invalid', self::NAME), 'DNS');
     }
 
     public function testNothingToCheck(): void
     {
-        // No archive, no URL, or a URL that is not http(s): no request, false.
-        $this->assertFalse($this->check()->run('http://127.0.0.1:9'));
+        $check = $this->check();
+        // No archive, no URL, or a URL that is not http(s): nothing is requested.
+        $this->container['configModel']->save(['application_url' => 'http://127.0.0.1:9/']);
+        $this->assertSame(ExposureCheck::NONE, $check->status()['state']);
         $this->register();
-        $this->assertFalse($this->check()->run(''));
-        $this->assertFalse($this->check()->run('file:///etc'));
-        $this->assertFalse($this->check()->run('ftp://127.0.0.1/'));
+        foreach (['', 'file:///etc', 'ftp://127.0.0.1/'] as $url) {
+            $this->container['configModel']->save(['application_url' => $url]);
+            $this->container['memoryCache']->flush();
+            $this->assertSame(ExposureCheck::NONE, $check->status()['state'], $url);
+        }
+        $this->assertSame(ExposureCheck::UNKNOWN, $check->probe('file:///etc', self::NAME), 'probe refuses other schemes itself');
     }
 
-    public function testBackupsTabWarnsInRed(): void
+    /** Ruling R31: cached for an hour per newest archive; a new archive or force checks again. */
+    public function testResultIsCachedPerNewestArchive(): void
     {
         $this->container['configModel']->save(['application_url' => 'http://kanboard.test/']);
-        $this->exposure->exposed = true;
+        $this->register(self::NAME, time() - 10);
+        $this->exposure->state = ExposureCheck::SERVED;
+        $this->assertSame(ExposureCheck::SERVED, $this->exposure->status()['state']);
+        $this->exposure->state = ExposureCheck::NOT_SERVED;
+        $this->assertSame(ExposureCheck::SERVED, $this->exposure->status()['state'], 'cached');
+        $this->assertCount(1, $this->exposure->probes);
+
+        $this->assertSame(ExposureCheck::NOT_SERVED, $this->exposure->status(true)['state'], 'forced');
+        $this->assertCount(2, $this->exposure->probes);
+
+        $newer = 'lifeboat-20261124T130000Z-fedcba9876543210.zip.lbx';
+        $this->register($newer);
+        $this->exposure->state = ExposureCheck::UNKNOWN;
+        $this->assertSame(ExposureCheck::UNKNOWN, $this->exposure->status()['state'], 'a new archive is checked again');
+        $this->assertSame(['http://kanboard.test', $newer], end($this->exposure->probes));
+
+        // An hour later the cached answer is stale.
+        $row = json_decode($this->container['lifeboatSettings']->get('exposure', '{}'), true);
+        $row['checked_at'] -= ExposureCheck::TTL + 1;
+        $this->container['lifeboatSettings']->set('exposure', json_encode($row));
+        $this->exposure->status();
+        $this->assertCount(4, $this->exposure->probes);
+    }
+
+    public function testBackupsTabShowsTheThreeStates(): void
+    {
+        $this->container['configModel']->save(['application_url' => 'http://kanboard.test/']);
+        $this->backup();
+
+        $this->exposure->state = ExposureCheck::SERVED;
         [$status, , $out] = $this->ui('backups');
         $this->assertSame(200, $status);
         $this->assertStringContainsString('lifeboat-exposed', $out);
-        $this->assertSame(['http://kanboard.test/'], $this->exposure->urls);
+        $this->assertStringContainsString('action=exposure', $out, 'a Check now form');
 
-        $this->exposure->exposed = false;
+        // Cached: still served until Check now.
+        $this->exposure->state = ExposureCheck::UNKNOWN;
+        [, , $out] = $this->ui('backups');
+        $this->assertStringContainsString('lifeboat-exposed', $out);
+
+        [, $response] = $this->ui('exposure', [], ['csrf_token' => $this->csrf()]);
+        $this->assertStringContainsString('action=backups', $response->headers()['Location']);
         [, , $out] = $this->ui('backups');
         $this->assertStringNotContainsString('lifeboat-exposed', $out);
+        $this->assertStringContainsString('lifeboat-exposure-unknown', $out);
+
+        $this->exposure->state = ExposureCheck::NOT_SERVED;
+        $this->ui('exposure', [], ['csrf_token' => $this->csrf()]);
+        [, , $out] = $this->ui('backups');
+        $this->assertStringNotContainsString('lifeboat-exposed', $out);
+        $this->assertStringNotContainsString('lifeboat-exposure-unknown', $out);
     }
 
-    /** Ruling R4: the restore pre-flight's files_in_webroot warning runs the exposure check. */
+    public function testANewBackupIsCheckedAgain(): void
+    {
+        $this->container['configModel']->save(['application_url' => 'http://kanboard.test/']);
+        $this->backup();
+        $this->ui('backups');
+        $this->assertCount(1, $this->exposure->probes);
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+        $this->ui('backups');
+        $this->assertCount(2, $this->exposure->probes);
+        $this->assertSame($this->archiveRows()[1]['filename'], end($this->exposure->probes)[1]);
+    }
+
+    /** Ruling R4: the restore pre-flight's files_in_webroot warning uses the (cached) exposure check. */
     public function testRestorePreflightUsesTheCheck(): void
     {
         $this->container['configModel']->save(['application_url' => 'http://kanboard.test/']);
@@ -140,13 +229,16 @@ class ExposureCheckTest extends LifeboatControllerCase
         mkdir($this->base.'/files', 0755);
         $id = $this->backup();
 
-        $this->exposure->exposed = true;
+        $this->exposure->state = ExposureCheck::SERVED;
         $checks = array_column($this->container['lifeboatRestore']->preflight($id, null)->checks, null, 'id');
         $this->assertFalse($checks['files_in_webroot']['ok']);
-        $this->assertContains('http://kanboard.test/', $this->exposure->urls);
+        $this->assertCount(1, $this->exposure->probes);
 
-        $this->exposure->exposed = false;
+        $this->exposure->status(true);
+        $this->exposure->state = ExposureCheck::NOT_SERVED;
+        $this->exposure->status(true);
         $checks = array_column($this->container['lifeboatRestore']->preflight($id, null)->checks, null, 'id');
         $this->assertTrue($checks['files_in_webroot']['ok']);
+        $this->assertCount(3, $this->exposure->probes, 'the pre-flight reused the recent result');
     }
 }

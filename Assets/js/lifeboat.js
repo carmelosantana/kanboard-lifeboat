@@ -3,7 +3,8 @@
  *  - form.lifeboat-action: posted with fetch; the step list polls the status endpoint every 2 s meanwhile, and
  *    the page follows Kanboard's X-Ajax-Redirect when the post answers.
  *  - ol.lifeboat-steps[data-op=restore] (the restore's progress page): polls status until the restore is done or
- *    failed, or the session ends (a restore ends every session, so status stops answering JSON).
+ *    failed, the session ends (a restore ends every session, so status stops answering JSON), or the run is
+ *    gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
  *  - form[data-lifeboat-confirm]: asks before submitting.
  */
 (function () {
@@ -45,6 +46,9 @@
     function poll(list, op, onStop) {
         var url = list.getAttribute('data-status-url');
         var stopped = false;
+        // Polls in a row that saw "running" with no run holding run.lock. Two are needed: a finished run releases
+        // the lock a moment before it writes "done" (ruling R29).
+        var idle = 0;
         function tick() {
             if (stopped) {
                 return;
@@ -63,6 +67,13 @@
                     if (progress && progress.state !== 'running') {
                         stopped = true;
                         onStop(progress.state);
+                        return;
+                    }
+                    idle = progress && body.run_active === false ? idle + 1 : 0;
+                    if (idle >= 2) {
+                        // The run died (FPM timeout, fatal error, out of memory) and left its progress at running.
+                        stopped = true;
+                        onStop('stopped');
                         return;
                     }
                     setTimeout(tick, INTERVAL);
@@ -118,6 +129,18 @@
             return;
         }
         poll(list, 'restore', function (state) {
+            if (state === 'stopped') {
+                var message = list.parentNode.querySelector('.lifeboat-progress-message');
+                if (message) {
+                    message.textContent = list.getAttribute('data-msg-stopped') || '';
+                    message.hidden = false;
+                    message.classList.add('alert', 'alert-error');
+                }
+                Array.prototype.forEach.call(list.querySelectorAll('li.lifeboat-current'), function (li) {
+                    li.classList.remove('lifeboat-current');
+                    li.classList.add('lifeboat-failed');
+                });
+            }
             if (state === 'gone') {
                 var ended = list.parentNode.querySelector('.lifeboat-session-ended');
                 if (ended) {

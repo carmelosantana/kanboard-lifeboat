@@ -32,6 +32,7 @@ class DownloadTest extends LifeboatControllerCase
         $rows = $this->logRows();
         $last = end($rows);
         $this->assertSame(['download', 'ok', ['archive' => $id]], [$last['action'], $last['outcome'], json_decode($last['detail'], true)]);
+        $this->assertContains([\Psr\Log\LogLevel::INFO, 'Lifeboat: download ok'], $this->log->lines, 'a download reaches the system log');
     }
 
     public function testUnknownIdIs404(): void

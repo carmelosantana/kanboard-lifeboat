@@ -11,7 +11,9 @@ class SettingsModel extends Base
     public const RETENTION_LOCAL = 'retention_local';
     public const RETENTION_DEFAULT = '5';
     public const SCHEDULE = 'schedule';
-    private const NAMES = [self::RETENTION_LOCAL, self::SCHEDULE];
+    /** The cached ExposureCheck answer (JSON: key, state, checked_at). */
+    public const EXPOSURE = 'exposure';
+    private const NAMES = [self::RETENTION_LOCAL, self::SCHEDULE, self::EXPOSURE];
     private const POSITIVE_INT = '/^[1-9][0-9]{0,5}$/D';
 
     public function get(string $name, string $default): string

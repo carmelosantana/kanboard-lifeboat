@@ -4,6 +4,7 @@ require_once __DIR__.'/support/LifeboatControllerCase.php';
 use Kanboard\Plugin\Lifeboat\Controller\LifeboatStatusController;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
+use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\RunLock;
 
 /** Settings → Lifeboat → Backups and Key (spec: UI; Encryption layer → instance key). */
@@ -86,9 +87,7 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertStringNotContainsString('lease_held', $failure);
         $this->assertStringNotContainsString($this->base, $failure);
         $this->assertStringContainsString('action=backups', $response->headers()['Location']);
-        $progress = $this->container['lifeboatProgress']->read('backup');
-        $this->assertSame('failed', $progress['state']);
-        $this->assertSame($failure, $progress['message']);
+        $this->assertNull($this->container['lifeboatProgress']->read('backup'), 'a run that lost the lock writes no progress (R29)');
     }
 
     /** Ruling R19: files the export skipped (executable names) are shown, not lost silently. */
@@ -205,5 +204,56 @@ class BackupsUiTest extends LifeboatControllerCase
     public function testProgressOpsAreFixed(): void
     {
         $this->assertSame(['backup', 'restore'], Progress::OPS);
+    }
+
+    /** Ruling R29: status says whether a run holds run.lock, so the page can tell a dead run from a slow one. */
+    public function testStatusReportsWhetherARunIsAlive(): void
+    {
+        [, , $out] = $this->call(LifeboatStatusController::class, 'status');
+        $this->assertFalse(json_decode($out, true)['run_active']);
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'restore');
+        try {
+            [, , $out] = $this->call(LifeboatStatusController::class, 'status');
+            $this->assertTrue(json_decode($out, true)['run_active']);
+        } finally {
+            RunLock::release($lock);
+        }
+    }
+
+    /** Ruling R29: a create that cannot take the run lock leaves the running backup's progress alone. */
+    public function testConcurrentCreateLeavesTheOtherRunsProgress(): void
+    {
+        $progress = $this->container['lifeboatProgress'];
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'backup');
+        try {
+            $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+            $this->assertNull($progress->read('backup'), 'nothing written on contention');
+            $this->assertNotEmpty($this->flash()['failure'] ?? null);
+
+            $progress->start('backup', ['backup']);
+            $before = $progress->read('backup');
+            $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+            $this->assertSame($before, $progress->read('backup'));
+        } finally {
+            RunLock::release($lock);
+        }
+    }
+
+    /** Progress text is plain text for textContent: no HTML entities (Kanboard's t() escapes). */
+    public function testProgressMessageHasNoEntities(): void
+    {
+        unset($this->container['lifeboatBackup']);
+        $this->container['lifeboatBackup'] = new BackupService(
+            $this->container,
+            static fn () => static fn () => throw new \RuntimeException('write failed'),
+            static fn () => 0,
+        );
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+        $progress = $this->container['lifeboatProgress']->read('backup');
+        $this->assertSame('failed', $progress['state']);
+        $this->assertStringContainsString("Lifeboat's", $progress['message']);
+        [, , $out] = $this->call(LifeboatStatusController::class, 'status');
+        $this->assertStringNotContainsString('&#039;', $out);
+        $this->assertStringNotContainsString('&amp;', $out);
     }
 }
