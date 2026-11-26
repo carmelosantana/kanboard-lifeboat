@@ -19,15 +19,20 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  *   Also length_exceeded with `reason: float_range`: a value a 4-byte float column (the target's `float` is
  *   single: MySQL FLOAT, Postgres real) cannot hold: a number past FLT_MAX in size, an infinity or NaN. A MySQL
  *   DOUBLE holds no infinity or NaN either (a Postgres double precision can), so those refuse there too.
+ *   Also length_exceeded with `reason: not_integer` or `not_number` (final review I3, ruling R52), on a MySQL or
+ *   Postgres target: text in an integer column that is not a whole number it holds ('12a', '', '1.5', past the
+ *   64-bit range), or text in a float column that is not a number ('abc', ''; an infinity or NaN is float_range's).
+ *   SQLite keeps such text in any column; MySQL (strict) and Postgres refuse it at INSERT.
  * - nul_in_text (Postgres target only): a value holding "\0". Postgres text cannot hold one, and pdo_pgsql would cut
  *   the value at it without an error.
  * - invalid_utf8 (any target): a value that fails mb_check_encoding. Its length means nothing, so it is not also
  *   length-checked.
  *
  * Only the target's columns are scanned (a dropped column is never copied). A finding is {code, table, column, id}
- * (plus `reason` for trailing_space) and never the value. `id` is the row's key only when the target's primary key
- * is one integer column; a text key may be a secret (password_reset.token, invites' token), so it is null then. At
- * most $limit (LIMIT by default) findings per code: the scan stops once every code it can raise has reached it.
+ * (plus `reason`: trailing_space, float_range, not_integer, not_number) and never the value. `id` is the row's key
+ * only when the target's primary key is one integer column; a text key may be a secret (password_reset.token,
+ * invites' token), so it is null then. At most $limit (LIMIT by default) findings per code: the scan stops once
+ * every code it can raise has reached it.
  */
 final class ValueChecks
 {
@@ -111,6 +116,14 @@ final class ValueChecks
             || ($float === 'double' && $engine === 'mysql' && !self::isFinite($value))) {
             return [['length_exceeded', 'float_range']];
         }
+        if ($engine !== 'sqlite') {
+            if ($float !== null && !is_numeric($value) && self::isFinite($value)) {
+                return [['length_exceeded', 'not_number']];
+            }
+            if ($float === null && ($column['int'] ?? false) && !self::isInteger($value)) {
+                return [['length_exceeded', 'not_integer']];
+            }
+        }
         $found = [];
         if ($engine === 'postgres' && $column['type'] !== 'bytea' && str_contains($value, "\0")) {
             $found[] = ['nul_in_text', null];
@@ -127,6 +140,12 @@ final class ValueChecks
         }
 
         return $found;
+    }
+
+    /** Text an integer column holds as the same number: canonical digits within PHP's (64-bit) integer range. */
+    private static function isInteger(string $value): bool
+    {
+        return preg_match('/^-?(0|[1-9][0-9]*)$/D', $value) === 1 && (string) (int) $value === $value;
     }
 
     /**

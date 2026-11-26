@@ -245,6 +245,31 @@ class MoveEngineTest extends TestCase
         self::assertCode('target_not_empty', fn () => (new MoveService($c))->check($settings));
     }
 
+    public function testTextInANumberColumnRefusedBeforeTheCopy(): void
+    {
+        // Final review I3 / ruling R52: SQLite keeps '12a' in an INTEGER column and 'abc' in a float one as text;
+        // MySQL (strict) and Postgres would refuse the INSERT part-way with an unlocated database error. The
+        // pre-flight names table, column and id instead, never the value.
+        EngineFixture::skipUnlessEngine($this, 'sqlite');
+        [$source, $c] = $this->source('sqlite');
+        $source->prepare('UPDATE tasks SET position = ?, time_spent = ? WHERE id = 2')->execute(['12a-lb-value', 'abc-lb-value']);
+
+        foreach (['mysql', 'postgres'] as $engine) {
+            $settings = $this->targetSettings($engine);
+            $identity = (new MoveService($c))->check($settings)['identity'];
+            $e = self::assertCode('length_exceeded', fn () => (new MoveService($c))->run($settings, $identity, true, 1));
+
+            $this->assertSame([
+                ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'position', 'id' => 2, 'reason' => 'not_integer'],
+                ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'time_spent', 'id' => 2, 'reason' => 'not_number'],
+            ], $e->context()['findings'], $engine);
+            $this->assertSame(['tasks.position, row id 2 (not a whole number this column holds)', 'tasks.time_spent, row id 2 (not a number, which this column needs)'], ErrorText::details($e), $engine);
+            $this->assertStringNotContainsString('lb-value', json_encode($e->context()).ErrorText::of($e, 'move'), $engine);
+            $this->assertSame(0, (int) $this->open($engine, $settings)->query('SELECT COUNT(*) FROM tasks')->fetchColumn(), "$engine: no row copied");
+        }
+        $this->assertFalse($c['lifeboatLease']->held());
+    }
+
     public function testMariaDbIdentityFallsBackToTheServersOwnName(): void
     {
         // MariaDB has no @@server_uuid: the identity is the server's hostname, port and server_id.

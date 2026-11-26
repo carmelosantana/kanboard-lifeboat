@@ -157,6 +157,40 @@ class ValueChecksTest extends TestCase
         $this->assertSame([], ValueChecks::scan($t, $rows, 'sqlite'));
     }
 
+    public function testTextInAnIntegerColumnRefusedOnServerTargets(): void
+    {
+        // Final review I3 / ruling R52: SQLite keeps '12a', '' or 1.5 in an INTEGER column as text (the Normaliser
+        // leaves it a string); MySQL (strict) and Postgres refuse it at INSERT, so the pre-flight names it first.
+        $t = self::table(['id' => ['int', null], 'position' => ['int', null], 'title' => ['varchar', 50]]);
+        $rows = [
+            ['id' => 1, 'position' => '12a', 'title' => 'x'], ['id' => 2, 'position' => '', 'title' => 'x'],
+            ['id' => 3, 'position' => '1.5', 'title' => 'x'], ['id' => 4, 'position' => '99999999999999999999', 'title' => 'x'],
+            ['id' => 5, 'position' => 12, 'title' => '12a'], ['id' => 6, 'position' => '7', 'title' => 'x'], ['id' => 7, 'position' => null, 'title' => 'x'],
+        ];
+        $finding = fn (int $id) => ['code' => 'length_exceeded', 'table' => 't', 'column' => 'position', 'id' => $id, 'reason' => 'not_integer'];
+
+        foreach (['mysql', 'postgres'] as $engine) {
+            $this->assertSame(array_map($finding, [1, 2, 3, 4]), ValueChecks::scan($t, $rows, $engine), $engine);
+        }
+        $this->assertSame([], ValueChecks::scan($t, $rows, 'sqlite'), 'SQLite stores it as it is');
+    }
+
+    public function testTextInAFloatColumnRefusedOnServerTargets(): void
+    {
+        // Final review I3: 'abc' in a REAL column; an infinity or NaN as text is float_range's, not this check's.
+        $t = self::table(['id' => ['int', null], 'rate' => ['float', null, 'single'], 'big' => ['double', null, 'double']]);
+        $rows = [
+            ['id' => 1, 'rate' => 'abc', 'big' => '0'], ['id' => 2, 'rate' => '0.5', 'big' => ''],
+            ['id' => 3, 'rate' => '1e3', 'big' => 'Infinity'], ['id' => 4, 'rate' => null, 'big' => '2.5'],
+        ];
+        $notNumber = fn (int $id, string $column) => ['code' => 'length_exceeded', 'table' => 't', 'column' => $column, 'id' => $id, 'reason' => 'not_number'];
+
+        $this->assertSame([$notNumber(1, 'rate'), $notNumber(2, 'big')], ValueChecks::scan($t, $rows, 'postgres'));
+        $this->assertSame([$notNumber(1, 'rate'), $notNumber(2, 'big'),
+            ['code' => 'length_exceeded', 'table' => 't', 'column' => 'big', 'id' => 3, 'reason' => 'float_range']], ValueChecks::scan($t, $rows, 'mysql'));
+        $this->assertSame([], ValueChecks::scan($t, $rows, 'sqlite'));
+    }
+
     public function testLimitCanBeRaised(): void
     {
         $t = self::table(['id' => ['integer', null], 'b' => ['text', null]]);

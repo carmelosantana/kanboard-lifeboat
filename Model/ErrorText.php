@@ -52,7 +52,7 @@ final class ErrorText
                 if ($table === null || $column === null) {
                     continue;
                 }
-                $reason = in_array($f['reason'] ?? null, ['trailing_space', 'float_range'], true) ? ['reason' => $f['reason']] : [];
+                $reason = in_array($f['reason'] ?? null, PreflightReport::REASONS, true) ? ['reason' => $f['reason']] : [];
                 $findings[] = ['table' => $table, 'column' => $column, 'id' => is_int($f['id'] ?? null) ? $f['id'] : null] + $reason;
             }
 
@@ -107,7 +107,7 @@ final class ErrorText
             'version_mismatch' => e('The archive was made by another Kanboard version, so it cannot be restored here.'),
             'plugin_version_mismatch' => e('A plugin with its own tables is installed here at another version than in the archive.'),
             'table_unowned' => e('The archive has tables no installed plugin owns. Tick each one to skip it.'),
-            'length_exceeded' => e('A value in the archive is longer than its column allows in this database, and Lifeboat never shortens one. The pre-flight lists the table, column and row id. Nothing was changed.'),
+            'length_exceeded' => e('A value in the archive does not fit its column in this database (too long, or not a number the column holds), and Lifeboat never shortens or converts one. The pre-flight lists the table, column and row id. Nothing was changed.'),
             'nul_in_text' => e('A text value in the archive holds a NUL byte, which this database cannot store, and Lifeboat never removes one. The pre-flight lists the table, column and row id. Nothing was changed.'),
             'invalid_utf8' => e('A text value in the archive is not valid UTF-8. The pre-flight lists the table, column and row id. Nothing was changed.'),
             'duplicate_casefold' => e('Two values in the archive differ only by letter case, and the target database treats them as the same.'),
@@ -151,7 +151,7 @@ final class ErrorText
     private static function moveCode(string $code): ?string
     {
         return match ($code) {
-            'length_exceeded' => e('A value in the current database is longer than its column allows in the target database, and Lifeboat never shortens one. The rows are listed below. Nothing was copied.'),
+            'length_exceeded' => e('A value in the current database does not fit its column in the target database (too long, or not a number the column holds), and Lifeboat never shortens or converts one. The rows are listed below. Nothing was copied.'),
             'nul_in_text' => e('A text value in the current database holds a NUL byte, which the target database cannot store, and Lifeboat never removes one. The rows are listed below. Nothing was copied.'),
             'invalid_utf8' => e('A text value in the current database is not valid UTF-8, so it cannot be copied as it is. The rows are listed below. Nothing was copied.'),
             'duplicate_casefold' => e('Two values in the current database differ only by letter case, and the target database treats them as the same. The row is listed below. Nothing was copied.'),

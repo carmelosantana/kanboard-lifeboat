@@ -139,4 +139,21 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertSame([], ErrorText::details(new LifeboatException('target_unreachable', ['engine' => 'mysql'])));
         $this->assertSame([], ErrorText::details(new \RuntimeException('tasks.title')));
     }
+
+    /** Final review I3 / ruling R52: text in a number column reads as its reason, never the value. */
+    public function testDetailsNameTheNumberReasons(): void
+    {
+        $e = new LifeboatException('length_exceeded', ['findings' => [
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'position', 'id' => 3, 'reason' => 'not_integer'],
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'time_spent', 'id' => 4, 'reason' => 'not_number'],
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'title', 'id' => 5, 'reason' => 'SECRET-REASON'],
+        ], 'truncated' => false]);
+        $lines = ErrorText::details($e);
+
+        $this->assertSame('tasks.position, row id 3 (not a whole number this column holds)', $lines[0]);
+        $this->assertSame('tasks.time_spent, row id 4 (not a number, which this column needs)', $lines[1]);
+        $this->assertSame('tasks.title, row id 5', $lines[2], 'a reason off the allow-list is dropped');
+        $this->assertStringNotContainsString('longer than', ErrorText::code('length_exceeded', ['op' => 'move']), 'the wording covers a value that is not a number');
+        $this->assertStringNotContainsString('longer than', ErrorText::code('length_exceeded'));
+    }
 }

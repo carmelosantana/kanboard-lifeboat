@@ -7,12 +7,15 @@ namespace Kanboard\Plugin\Lifeboat\Model;
  * A check is {id, ok, detail}. A failing check with detail level `warning` informs only. A failing check otherwise
  * blocks, and its id is the frozen error code the restore refuses with: `table_unowned` (lifted by acknowledging
  * exactly the unowned tables), `duplicate_casefold` and, for an archive from another engine, `length_exceeded`,
- * `nul_in_text` and `invalid_utf8` (detail `findings`: {code, table, column, id} each, plus `reason` trailing_space
- * or float_range for some, at most 50 per code, and `truncated` when there were more). Names only: usernames,
+ * `nul_in_text` and `invalid_utf8` (detail `findings`: {code, table, column, id} each, plus a `reason` from REASONS
+ * for some, at most 50 per code, and `truncated` when there were more). Names only: usernames,
  * table, column and setting names and integer row ids, never a value, token, hash or secret.
  */
 final readonly class PreflightReport
 {
+    /** A value finding's reasons (allow-listed wherever a finding is shown). */
+    public const REASONS = ['trailing_space', 'float_range', 'not_integer', 'not_number'];
+
     /**
      * @param list<array{id: string, ok: bool, detail: array}> $checks
      * @param array<string, ?string> $unownedTables archive table => the archive plugin that would own it (null: unknown)
@@ -72,6 +75,8 @@ final readonly class PreflightReport
             $line .= match ($f['reason'] ?? null) {
                 'trailing_space' => ' '.t('(ends in spaces this database would drop)'),
                 'float_range' => ' '.t('(a number too large for this column, or not a number)'),
+                'not_integer' => ' '.t('(not a whole number this column holds)'),
+                'not_number' => ' '.t('(not a number, which this column needs)'),
                 default => '',
             };
             $lines[] = $line;
