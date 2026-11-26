@@ -171,4 +171,24 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertSame(['bigboard_stale'], ErrorText::details(new LifeboatException('table_unowned', ['table' => 'bigboard_stale'])));
         $this->assertSame(['bigboard_stale'], ErrorText::details(new LifeboatException('table_unowned', ['table' => 'bigboard_stale', 'side' => 'skip_exists'])));
     }
+
+    /** Final review M2: a schema file the builder will not load reads as that, for the move, naming the plugin. */
+    public function testSchemaBuilderRefusalsReadAsSuchForTheMove(): void
+    {
+        foreach (['unexpected statement', 'plugin require', 'cache copy is a link'] as $reason) {
+            $text = ErrorText::code('archive_invalid', ['op' => 'move', 'reason' => $reason]);
+            $this->assertStringContainsString('schema file', $text, $reason);
+            $this->assertStringNotContainsStringIgnoringCase('archive', $text, $reason);
+        }
+        $changed = ErrorText::code('archive_invalid', ['op' => 'move', 'reason' => 'cache copy changed']);
+        $this->assertStringContainsString('data/lifeboat/schema-cache/', $changed);
+        $this->assertStringNotContainsStringIgnoringCase('archive', $changed);
+        $this->assertStringNotContainsStringIgnoringCase('archive', ErrorText::code('archive_invalid', ['op' => 'move', 'reason' => 'pdo_errmode']));
+        // A move's I/O failure keeps its data/lifeboat/ wording; the restore keeps "damaged".
+        $this->assertStringContainsString('data/lifeboat/', ErrorText::code('archive_invalid', ['op' => 'move', 'reason' => 'io', 'where' => 'lifeboat']));
+        $this->assertStringContainsString('damaged', ErrorText::code('archive_invalid', ['reason' => 'unexpected statement']));
+
+        $this->assertSame(['Agents'], ErrorText::details(new LifeboatException('archive_invalid', ['reason' => 'plugin require', 'plugin' => 'Agents'])));
+        $this->assertSame([], ErrorText::details(new LifeboatException('archive_invalid', ['reason' => 'unexpected statement', 'plugin' => '../x'])));
+    }
 }

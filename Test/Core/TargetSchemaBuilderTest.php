@@ -201,7 +201,7 @@ class TargetSchemaBuilderTest extends TestCase
         file_put_contents("$root/app/Schema/Sqlite.php", $sqlite);
         file_put_contents("$root/app/Schema/Migration.php", $migration ?? file_get_contents(self::kanboardRoot().'/app/Schema/Migration.php'));
 
-        $this->assertRefused(new TargetSchemaBuilder($root, $this->cache()), []);
+        $this->assertRefused(new TargetSchemaBuilder($root, $this->cache()), [], null);
     }
 
     /** @return array<string, array{0: string}> a plugin's Schema/Sqlite.php */
@@ -226,7 +226,8 @@ class TargetSchemaBuilderTest extends TestCase
         $this->assertRefused(new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()), [self::lifeboat(), ['name' => 'LbProbe', 'dir' => $plugin]]);
     }
 
-    private function assertRefused(TargetSchemaBuilder $builder, array $plugins): void
+    /** @param ?string $plugin the plugin the refusal names (final review M2); null for Kanboard's own schema */
+    private function assertRefused(TargetSchemaBuilder $builder, array $plugins, ?string $plugin = 'LbProbe'): void
     {
         $target = $this->target();
         try {
@@ -234,6 +235,7 @@ class TargetSchemaBuilderTest extends TestCase
             $this->fail('an unexpected statement was accepted');
         } catch (LifeboatException $e) {
             $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame($plugin, $e->context()['plugin'] ?? null);
         }
         $this->assertSame([], self::tables($target), 'nothing ran on the target');
         $this->assertFalse(function_exists('Lifeboat\\TargetSchema\\Sqlite\\lb_probe_migration'), 'nothing was included');
@@ -370,6 +372,24 @@ class TargetSchemaBuilderTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()))->build($this->target(), 'mysql', [self::lifeboat()]);
+    }
+
+    public function testATamperedPluginCopyNamesThePlugin(): void
+    {
+        // Final review M2: the refusal says whose schema file it is.
+        $builder = new TargetSchemaBuilder(self::kanboardRoot(), $this->cache());
+        $builder->build($this->target('a'), 'sqlite', [self::lifeboat()]);
+        $copies = glob($this->cache().'/sqlite/*.php');
+        usort($copies, fn (string $a, string $b) => filesize($a) <=> filesize($b));
+        $lifeboat = array_values(array_filter($copies, fn (string $c) => str_contains(file_get_contents($c), 'Plugin\\Lifeboat;')))[0];
+        file_put_contents($lifeboat, "\n// changed", FILE_APPEND);
+
+        try {
+            $builder->build($this->target('b'), 'sqlite', [self::lifeboat()]);
+            $this->fail('a tampered cache copy was used');
+        } catch (LifeboatException $e) {
+            $this->assertSame(['reason' => 'cache copy changed', 'plugin' => 'Lifeboat'], $e->context());
+        }
     }
 
     public function testRefusesASymlinkedCacheCopy(): void

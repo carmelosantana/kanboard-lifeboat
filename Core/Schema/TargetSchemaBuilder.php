@@ -22,7 +22,7 @@ use RuntimeException;
  * `require_once __DIR__.'/../<rel>.php';` line, inside a function body too, becomes the absolute path literal,
  * which must be a regular .php file inside that plugin's directory, outside Schema/, reached through no symlink.
  * A copy is named for the sha256 of its own content and checked against that hash again right before it is
- * included.
+ * included. A refusal in a plugin's schema names it: archive_invalid {reason, plugin} (final review M2).
  *
  * The migrations then run the way Kanboard's database layer runs them (ruling R40): core per version (foreign keys
  * off, begin, version_<i>(), record the version, commit, foreign keys on), with the version in a schema_version
@@ -95,30 +95,33 @@ final class TargetSchemaBuilder
         }
         $dir = $this->engineDir($dialect);
         if ($migration !== null) {
-            $copies[] = [$this->store($dir, $migration), $namespace.'\\Migration'];
+            $copies[] = [$this->store($dir, $migration), $namespace.'\\Migration', null];
         }
         $rewritten = self::rewrite($core, 'Schema', $namespace);
         if ($hasMigration) {
             $rewritten = preg_replace('/^'.preg_quote(self::MIGRATION_REQUIRE, '/').'$/m',
                 "require_once __DIR__.'/".hash('sha256', $migration).".php';", $rewritten, 1);
         }
-        $copies[] = [$this->store($dir, $rewritten), $namespace];
+        $copies[] = [$this->store($dir, $rewritten), $namespace, null];
         $pluginNamespaces = [];
         foreach ($plugins as $plugin) {
             $from = 'Kanboard[\\\\]Plugin[\\\\]'.$plugin['name'].'[\\\\]Schema';
-            $source = self::read(rtrim($plugin['dir'], '/').'/Schema/'.$dialect.'.php');
-            [$source, $checked] = self::pluginRequires($source, $plugin['dir']);
-            self::strip($checked, $from, false);
             $pluginNamespaces[$plugin['name']] = $namespace.'\\Plugin\\'.$plugin['name'];
-            $copies[] = [$this->store($dir, self::rewrite($source, $from, $pluginNamespaces[$plugin['name']])), $pluginNamespaces[$plugin['name']]];
+            $copies[] = self::naming($plugin['name'], function () use ($plugin, $dialect, $from, $dir, $pluginNamespaces): array {
+                $source = self::read(rtrim($plugin['dir'], '/').'/Schema/'.$dialect.'.php');
+                [$source, $checked] = self::pluginRequires($source, $plugin['dir']);
+                self::strip($checked, $from, false);
+
+                return [$this->store($dir, self::rewrite($source, $from, $pluginNamespaces[$plugin['name']])), $pluginNamespaces[$plugin['name']], $plugin['name']];
+            });
         }
 
         // 2. Include each copy after checking it still holds what was written. Nothing has run yet.
         foreach ([$namespace, ...array_values($pluginNamespaces)] as $name) {
             self::defineDriver($name, $engine);
         }
-        foreach ($copies as [$path, $key]) {
-            self::includeVerified($path, $key);
+        foreach ($copies as [$path, $key, $plugin]) {
+            self::naming($plugin, fn () => self::includeVerified($path, $key));
         }
 
         // 3. Run the migrations: core, then each plugin.
@@ -137,6 +140,26 @@ final class TargetSchemaBuilder
     private static function defineDriver(string $name, string $engine): void
     {
         defined($name.'\\DB_DRIVER') || define($name.'\\DB_DRIVER', $engine);
+    }
+
+    /**
+     * Runs $fn; an archive_invalid refusal from it names $plugin, whose schema file it is (final review M2). Null:
+     * Kanboard's own, named by nothing.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    private static function naming(?string $plugin, callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (LifeboatException $e) {
+            if ($plugin === null || $e->code() !== 'archive_invalid') {
+                throw $e;
+            }
+            throw new LifeboatException('archive_invalid', $e->context() + ['plugin' => $plugin]);
+        }
     }
 
     /**

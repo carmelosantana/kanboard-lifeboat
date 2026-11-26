@@ -61,7 +61,6 @@ final class ErrorText
         if ($e->code() === 'table_unowned') {
             $plugin = $name($c['plugin'] ?? null);
             $engine = in_array($c['engine'] ?? null, ['sqlite', 'mysql', 'postgres'], true) ? $c['engine'] : null;
-
             if ($plugin !== null && $engine !== null) {
                 return [e('%s has no schema for %s', $plugin, $engine)];
             }
@@ -69,6 +68,12 @@ final class ErrorText
             if (is_array($c['tables'] ?? null)) {
                 return array_values(array_filter(array_map($name, $c['tables'])));
             }
+        }
+        if ($e->code() === 'archive_invalid') {
+            // Final review M2: the plugin whose schema file the builder would not load (none: Kanboard's own).
+            $plugin = $name($c['plugin'] ?? null);
+
+            return $plugin === null ? [] : [$plugin];
         }
         if ($e->code() === 'fk_cycle' && is_array($c['tables'] ?? null)) {
             $tables = array_values(array_filter(array_map($name, $c['tables'])));
@@ -157,6 +162,13 @@ final class ErrorText
     private static function moveCode(string $code, array $context): ?string
     {
         return match ($code) {
+            // Final review M2: the schema builder's refusals (TargetSchemaBuilder), not a damaged archive.
+            'archive_invalid' => match ($context['reason'] ?? null) {
+                'cache copy changed' => e('A schema file in Lifeboat\'s cache (data/lifeboat/schema-cache/) no longer matches what Lifeboat wrote. Delete that folder and try again; Lifeboat writes it anew. Nothing was copied.'),
+                'unexpected statement', 'plugin require', 'cache copy is a link' => e('A schema file Lifeboat builds the target from (Kanboard\'s, or the plugin\'s listed below) holds a statement Lifeboat does not load. Nothing was copied.'),
+                'pdo_errmode' => e('The target connection does not report database errors, so Lifeboat will not build on it. Nothing was copied.'),
+                default => null,
+            },
             'length_exceeded' => e('A value in the current database does not fit its column in the target database (too long, or not a number the column holds), and Lifeboat never shortens or converts one. The rows are listed below. Nothing was copied.'),
             'nul_in_text' => e('A text value in the current database holds a NUL byte, which the target database cannot store, and Lifeboat never removes one. The rows are listed below. Nothing was copied.'),
             'invalid_utf8' => e('A text value in the current database is not valid UTF-8, so it cannot be copied as it is. The rows are listed below. Nothing was copied.'),
