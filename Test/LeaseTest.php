@@ -392,7 +392,8 @@ class LeaseTest extends LifeboatTestCase
             $this->request(['controller' => 'LifeboatStatusController', 'action' => 'unlock', 'plugin' => 'Lifeboat'], ['code' => $code], ['REMOTE_ADDR' => '203.0.113.9']);
             $page = $this->bootstrap();
             $this->assertSame(503, $this->sent()['status']);
-            $this->assertStringContainsString('still running', $page);
+            // Task 19 review M4: run.lock may be a backup's, a restore's or a move's.
+            $this->assertStringContainsString('A backup, restore or move is still running', $page);
             $this->assertTrue($this->lease()->held());
         } finally {
             flock($run, LOCK_UN);
@@ -497,6 +498,8 @@ class LeaseTest extends LifeboatTestCase
         $this->assertSame($sent['body'], $page);
         $this->assertStringContainsString('<form method="post"', $page);
         $this->assertStringContainsString('name="code"', $page);
+        // Task 19 review M4: a move holds the same lease, so the page speaks of both.
+        $this->assertStringContainsString('If the restore or move stopped part-way', $page);
         $this->assertStringNotContainsString('<script', $page);
         $this->assertDoesNotMatchRegularExpression('/\son[a-z]+=/i', $page);
     }

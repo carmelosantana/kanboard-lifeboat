@@ -94,8 +94,8 @@ class LifeboatStatusController extends BaseController
             if ($e->code() !== 'lease_held') {
                 throw $e;
             }
-            // A run still holds run.lock (ruling R25): the restore is copying; the lease stays.
-            $this->gate()->respond(t('A restore is still running. Try again when it has finished.'));
+            // A run still holds run.lock (ruling R25): a backup, restore or move is at work; the lease stays.
+            $this->gate()->respond(t('A backup, restore or move is still running. Try again when it has finished.'));
 
             return;
         }

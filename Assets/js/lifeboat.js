@@ -5,7 +5,8 @@
  *  - ol.lifeboat-steps[data-op=restore|move] (the restore's or the move's progress page): polls status until the
  *    run is done or failed, the session ends (a restore ends every session, so status stops answering JSON), or
  *    the run is gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
- *    A move's config lines (.lifeboat-on-done) are shown once it is done.
+ *    A move's config lines (.lifeboat-on-done), how long it took and its single-precision columns are shown once it
+ *    is done; .lifeboat-on-gone once the poll stops answering.
  *  - form[data-lifeboat-confirm]: asks before submitting.
  */
 (function () {
@@ -43,7 +44,7 @@
             message.classList.add('alert', 'alert-error');
             // The rows a refusal names (identifiers only), as a list under the message.
             var next = message.nextElementSibling;
-            if (Array.isArray(progress.lines) && progress.lines.length && !(next && next.classList.contains('lifeboat-findings'))) {
+            if (progress.state === 'failed' && Array.isArray(progress.lines) && progress.lines.length && !(next && next.classList.contains('lifeboat-findings'))) {
                 var ul = document.createElement('ul');
                 ul.className = 'lifeboat-findings';
                 progress.lines.forEach(function (line) {
@@ -53,6 +54,27 @@
                 });
                 message.parentNode.insertBefore(ul, message.nextSibling);
             }
+        }
+        if (progress.state === 'done') {
+            done(list.parentNode, progress);
+        }
+    }
+
+    // A finished move: how long it took, and the columns compared at single precision (Decision 13).
+    function done(page, progress) {
+        var elapsed = page.querySelector('.lifeboat-elapsed');
+        if (elapsed && typeof progress.seconds === 'number') {
+            elapsed.textContent = (elapsed.getAttribute('data-msg') || '').replace('{seconds}', String(progress.seconds));
+        }
+        var single = page.querySelector('.lifeboat-single-columns');
+        var ul = single && single.querySelector('ul');
+        if (ul && Array.isArray(progress.lines) && progress.lines.length && !ul.children.length) {
+            progress.lines.forEach(function (line) {
+                var li = document.createElement('li');
+                li.textContent = String(line);
+                ul.appendChild(li);
+            });
+            single.hidden = false;
         }
     }
 
@@ -160,9 +182,10 @@
                 });
             }
             if (state === 'gone') {
-                var ended = list.parentNode.querySelector('.lifeboat-session-ended');
-                if (ended) {
-                    ended.hidden = false;
+                // The status poll stopped answering: a restore ended the session, or a move lost contact.
+                var gone = list.parentNode.querySelector('.lifeboat-on-gone');
+                if (gone) {
+                    gone.hidden = false;
                 }
             }
         });

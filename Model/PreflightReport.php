@@ -84,6 +84,23 @@ final readonly class PreflightReport
     }
 
     /**
+     * Columns by table ("table: a, b"), one line per table: the single-precision columns of a restore or a move.
+     * Plain text: the caller escapes it.
+     *
+     * @param array<string, list<string>> $columns
+     * @return list<string>
+     */
+    public static function columnLines(array $columns): array
+    {
+        $lines = [];
+        foreach ($columns as $table => $names) {
+            $lines[] = $table.': '.implode(', ', array_map('strval', $names));
+        }
+
+        return $lines;
+    }
+
+    /**
      * True while the restore must refuse. $ackSkippedTables lifts `table_unowned` only when it names exactly the
      * unowned tables (as a set); null acknowledges nothing.
      */

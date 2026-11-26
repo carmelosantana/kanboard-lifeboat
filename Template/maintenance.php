@@ -32,7 +32,7 @@ button { margin-top: .6rem; padding: .4rem 1rem; }
 <p><?= $this->text->e(t('A database restore or move is running. Please try again in a moment.')) ?></p>
 <form method="post" action="<?= $this->text->e($unlock_url) ?>" autocomplete="off">
 <label for="lifeboat-code"><?= $this->text->e(t('Unlock code')) ?></label>
-<p><?= $this->text->e(t('If the restore stopped part-way, the admin who started it can clear the lease with the one-time unlock code shown when it began.')) ?></p>
+<p><?= $this->text->e(t('If the restore or move stopped part-way, the admin who started it can clear the lease with the one-time unlock code shown when it began.')) ?></p>
 <input type="text" id="lifeboat-code" name="code" maxlength="64" spellcheck="false" autocapitalize="characters" required>
 <button type="submit"><?= $this->text->e(t('Unlock')) ?></button>
 </form>

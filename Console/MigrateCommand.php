@@ -6,6 +6,7 @@ use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\MoveReport;
 use Kanboard\Plugin\Lifeboat\Model\MoveService;
+use Kanboard\Plugin\Lifeboat\Model\PreflightReport;
 use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -28,10 +29,12 @@ use Symfony\Component\Console\Question\Question;
  * admin only, never logged: R45), needs --yes or `yes` typed at a terminal, runs (the one-time unlock code to
  * stderr the moment the lease is taken), then prints the config lines (the password as `<password>`).
  *
+ * An empty --target-file= is refused (never read from stdin instead).
+ *
  * Errors: `error: <code>` on stderr, the reason next to it for target_is_source {reason: identity_changed} (ruling
  * T18 M1), then ErrorText's wording for a move and the rows a refusal names (ErrorText::details, ruling R50, one
  * per line); never an exception's own message (a driver's can carry the host or a row value). After a failed run,
- * the phase and the target's state.
+ * the phase and the target's state, and `lease: held` with how to clear it when the lease could not be released.
  */
 class MigrateCommand extends BaseCommand
 {
@@ -97,13 +100,16 @@ class MigrateCommand extends BaseCommand
             return self::invalidSettings($output);
         } catch (\Throwable $e) {
             $exit = self::moveFail($output, $e, self::EXIT_FAILED);
-            foreach (['phase', 'target_state'] as $field) {
+            foreach (['phase', 'target_state', 'lease'] as $field) {
                 if (isset($failure[$field]) && is_string($failure[$field])) {
                     $output->writeln(str_replace('_state', '', $field).': '.self::text($failure[$field]));
                 }
             }
             if (isset($failure['target_state'])) {
                 $output->writeln(ErrorText::targetState((string) $failure['target_state']));
+            }
+            if (($failure['lease'] ?? null) === 'held') {
+                $output->writeln(ErrorText::leaseHeld());
             }
 
             return $exit;
@@ -122,7 +128,13 @@ class MigrateCommand extends BaseCommand
     private function settings(InputInterface $input, OutputInterface $output): ?array
     {
         $file = $input->getOption('target-file');
-        if (is_string($file) && $file !== '') {
+        if ($file === '') {
+            // `--target-file=` names no file: refused, never read from stdin instead.
+            self::stderr($output)->writeln('Refused: --target-file needs the path of a mode-0600 JSON file. Nothing was changed.');
+
+            return null;
+        }
+        if (is_string($file)) {
             $json = self::protectedFile($file);
             if ($json === null) {
                 self::stderr($output)->writeln('Refused: --target-file must be a regular file (not a link) of mode 0600, readable by this user: chmod 600 '.self::text($file).'. Nothing was changed.');
@@ -141,15 +153,33 @@ class MigrateCommand extends BaseCommand
         return $this->prompts($input, $output);
     }
 
-    /** The file's JSON, or null unless it is a regular file (no link) of mode 0600 within MAX_JSON bytes. */
+    /**
+     * The file's JSON, or null unless it is a regular file (no link) of mode 0600 within MAX_JSON bytes. The checks
+     * and the read are on one open handle (fstat), and the handle must be the very file lstat saw (device and
+     * inode), so a swap between them is refused rather than read.
+     */
     private static function protectedFile(string $path): ?string
     {
         clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false || is_link($path) || !is_file($path) || ($stat['mode'] & 0777) !== 0600) {
+        $link = @lstat($path);
+        // Only a regular file is opened: a FIFO would block, a link could point anywhere.
+        if ($link === false || ($link['mode'] & 0170000) !== 0100000) {
             return null;
         }
-        $json = @file_get_contents($path, false, null, 0, self::MAX_JSON + 1);
+        $fh = @fopen($path, 'rb');
+        if ($fh === false) {
+            return null;
+        }
+        try {
+            $stat = fstat($fh);
+            if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || ($stat['mode'] & 0777) !== 0600
+                || $stat['dev'] !== $link['dev'] || $stat['ino'] !== $link['ino']) {
+                return null;
+            }
+            $json = stream_get_contents($fh, self::MAX_JSON + 1);
+        } finally {
+            fclose($fh);
+        }
 
         return is_string($json) ? $json : null;
     }
@@ -205,6 +235,13 @@ class MigrateCommand extends BaseCommand
         $output->writeln(sprintf('Move done: %s to %s, %d tables copied and verified in %s s.', $report->sourceEngine, $report->targetEngine, count($report->tables), $report->elapsedSeconds));
         foreach ($report->warnings as $warning) {
             $output->writeln('warning: '.self::text($warning));
+        }
+        if ($report->preflight->singleColumns !== []) {
+            // Decision 13: floats there are compared at a 4-byte float's precision.
+            $output->writeln(e('Columns compared at single precision (4-byte floats):'));
+            foreach (PreflightReport::columnLines($report->preflight->singleColumns) as $line) {
+                $output->writeln('  '.self::text($line));
+            }
         }
         $output->writeln('');
         $output->writeln(e('To switch, put these lines in config.php (the password where it says <password>):'));

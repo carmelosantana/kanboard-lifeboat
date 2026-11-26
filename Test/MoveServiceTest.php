@@ -445,6 +445,47 @@ class MoveServiceTest extends LifeboatTestCase
         }
     }
 
+    public function testLeaseThatWillNotGoAfterAFailureIsReported(): void
+    {
+        // Task 19 review M1: a failed move whose lease stays held says so, for the page and the CLI to word.
+        $this->source()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["not utf-8 \xff"]);
+        $real = $this->container['lifeboatLease'];
+        unset($this->container['lifeboatLease']);
+        $this->container['lifeboatLease'] = new class ($this->container) extends Lease {
+            public function release(): void
+            {
+                throw new \RuntimeException('cannot remove the lease file');
+            }
+        };
+        $failure = null;
+        try {
+            $identity = $this->service()->check(self::TARGET)['identity'];
+            $onFailure = function (array $d) use (&$failure): void {
+                $failure = $d;
+            };
+            self::assertCode('invalid_utf8', fn () => $this->service()->run(self::TARGET, $identity, true, 1, null, null, $onFailure));
+        } finally {
+            $real->release();
+        }
+
+        $this->assertSame('held', $failure['lease'] ?? null);
+        $this->assertSame('invalid_utf8', $failure['code']);
+    }
+
+    public function testFailedMoveWithoutAStuckLeaseSaysNothingOfTheLease(): void
+    {
+        $this->source()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["not utf-8 \xff"]);
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $failure = null;
+        $onFailure = function (array $d) use (&$failure): void {
+            $failure = $d;
+        };
+        self::assertCode('invalid_utf8', fn () => $this->service()->run(self::TARGET, $identity, true, 1, null, null, $onFailure));
+
+        $this->assertArrayNotHasKey('lease', $failure);
+        $this->assertFalse($this->container['lifeboatLease']->held());
+    }
+
     public function testSettingsFromOutsideTakeTheKnownKeysOnly(): void
     {
         // Task 19: the wizard and the CLI build settings here. The web never names a file (ssl_*: CLI only).

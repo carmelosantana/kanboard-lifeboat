@@ -57,6 +57,11 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringContainsString('tmp', ErrorText::code('disk_space', ['where' => 'tmp']));
         $this->assertStringContainsString('archives', ErrorText::code('disk_space', ['where' => 'archives']));
         $this->assertStringContainsString('archives', ErrorText::code('disk_space', ['where' => 'out']));
+        // Task 19 review M5: a move's new SQLite file in data/ gets its own wording.
+        $data = ErrorText::code('disk_space', ['where' => 'data']);
+        $this->assertStringContainsString('data/', $data);
+        $this->assertStringContainsString('SQLite', $data);
+        $this->assertNotSame(ErrorText::code('disk_space'), $data);
     }
 
     /** Ruling R36: data/lifeboat/ (or its tmp/) cannot be created or written: worded, naming the directory. */
@@ -127,6 +132,8 @@ class ErrorTextTest extends LifeboatTestCase
 
         $this->assertSame(['tasks, row 2 in read order'], ErrorText::details(new LifeboatException('invalid_utf8', ['table' => 'tasks', 'row' => 2])));
         $this->assertSame(['tasks (email, username), row 4 in read order'], ErrorText::details(new LifeboatException('duplicate_casefold', ['table' => 'tasks', 'columns' => ['email', 'username'], 'row' => 4])));
+        // Task 19 re-review: no column name passes the identifier check: no empty "()".
+        $this->assertSame(['tasks, row 4 in read order'], ErrorText::details(new LifeboatException('duplicate_casefold', ['table' => 'tasks', 'columns' => ["e'mail", ''], 'row' => 4])));
         $this->assertSame(['Gizmo has no schema for postgres'], ErrorText::details(new LifeboatException('table_unowned', ['plugin' => 'Gizmo', 'engine' => 'postgres'])));
         $this->assertSame(['tasks, row id 5'], ErrorText::details(new LifeboatException('verify_failed', ['table' => 'tasks', 'id' => 5, 'row' => null, 'check' => 'orphan'])));
         $this->assertSame([], ErrorText::details(new LifeboatException('target_unreachable', ['engine' => 'mysql'])));

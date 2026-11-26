@@ -14,6 +14,7 @@ use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\MoveService;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
+use Kanboard\Plugin\Lifeboat\Model\PreflightReport;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
@@ -508,18 +509,21 @@ class LifeboatController extends BaseController
             );
             unset($settings);
             $held = in_array('lease_not_released', $report->warnings, true);
-            $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : []));
+            // Spec: Flows → Move step 3 (how long it took) and Decision 13 (the single-precision columns).
+            $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : [], PreflightReport::columnLines($report->preflight->singleColumns), (int) round($report->elapsedSeconds)));
         } catch (\Throwable $e) {
             unset($settings);
             $message = $e instanceof \InvalidArgumentException ? ErrorText::moveSettings() : ErrorText::of($e, 'move');
             // Ruling R50: the rows a refusal is about (allow-listed identifiers, never a value).
             $details = ErrorText::details($e);
             $state = is_string($failure['target_state'] ?? null) ? $failure['target_state'] : 'untouched';
+            // The lease could not be released: the page says Kanboard is still in maintenance, and how to clear it.
+            $held = ($failure['lease'] ?? null) === 'held';
             if ($started) {
-                $this->track(fn (Progress $p) => $p->finish('move', 'failed', $message, ['target' => $state], $details));
+                $this->track(fn (Progress $p) => $p->finish('move', 'failed', $message, ['target' => $state] + ($held ? ['lease' => 'held'] : []), $details));
             }
             if (!$sent) {
-                $this->renderMove(['error' => $message.' '.ErrorText::targetState($state), 'details' => $details, 'form' => $form]);
+                $this->renderMove(['error' => $message.' '.ErrorText::targetState($state).($held ? ' '.ErrorText::leaseHeld() : ''), 'details' => $details, 'form' => $form]);
             }
         }
     }

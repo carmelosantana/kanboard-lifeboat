@@ -313,4 +313,59 @@ class MoveUiTest extends LifeboatControllerCase
         $this->assertStringContainsString('<li>Doohickey has no schema for sqlite</li>', $out);
         self::assertMoveWording(strip_tags(substr($out, (int) strpos($out, 'lifeboat-error'), 2000)));
     }
+
+    public function testDoneShowsHowLongItTookAndTheSinglePrecisionColumns(): void
+    {
+        // Task 19 review M2: spec Flows → Move step 3 (how long it took) and Decision 13 (the columns affected).
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends \Kanboard\Plugin\Lifeboat\Model\MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): \Kanboard\Plugin\Lifeboat\Model\MoveReport
+            {
+                $onPhase('target');
+                $onPhase('snapshot');
+                $preflight = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], [], [], [], false, [], [], ['tasks' => ['time_estimated', 'time_spent']]);
+
+                return new \Kanboard\Plugin\Lifeboat\Model\MoveReport('sqlite', 'mysql', ['tasks'], 12.6, $this->configLines($targetSettings), [], $lease, $preflight);
+            }
+        };
+
+        [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'secret' => self::PASSWORD]);
+
+        $progress = $this->container['lifeboatProgress']->read('move');
+        $this->assertSame(['done', 13, ['tasks: time_estimated, time_spent']], [$progress['state'], $progress['seconds'] ?? null, $progress['lines'] ?? null]);
+        $this->assertStringContainsString('lifeboat-elapsed', $out, 'the page has a place for the time');
+        $this->assertStringContainsString('lifeboat-single-columns', $out, 'and for the columns');
+    }
+
+    public function testStuckLeaseAfterAFailedMoveIsShown(): void
+    {
+        // Task 19 review M1: the site stays in maintenance; the page says so and how to clear it.
+        $this->container['db']->getConnection()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["not utf-8 \xff"]);
+        $real = $this->container['lifeboatLease'];
+        unset($this->container['lifeboatLease']);
+        $this->container['lifeboatLease'] = new class ($this->container) extends Lease {
+            public function release(): void
+            {
+                throw new \RuntimeException('cannot remove the lease file');
+            }
+        };
+        try {
+            [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'lease' => '1', 'secret' => self::PASSWORD]);
+        } finally {
+            $real->release();
+        }
+
+        $progress = $this->container['lifeboatProgress']->read('move');
+        $this->assertSame(['failed', ['target' => 'created_empty', 'lease' => 'held']], [$progress['state'], $progress['detail']]);
+        $this->assertStringContainsString('data-msg-lease-held', $out);
+    }
+
+    public function testMovePageSaysWhenItLosesContact(): void
+    {
+        // Task 19 review M3: a dropped status poll is not silent on a move.
+        [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'secret' => self::PASSWORD]);
+
+        $this->assertMatchesRegularExpression('/<p class="lifeboat-on-gone" hidden>[^<]*lost contact[^<]*move[^<]*<\/p>/', $out);
+        $this->assertStringNotContainsString('a restore ends every session', $out);
+    }
 }

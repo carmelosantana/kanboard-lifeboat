@@ -180,8 +180,8 @@ class MoveService extends Base
      * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
      * @param ?callable(string): void $onPhase told each phase as it starts (target, lease, drain, snapshot, build,
      *     preflight, copy), once run.lock is held; whatever it throws is ignored
-     * @param ?callable(array): void $onFailure receives {code, phase, target_state} right before the throw; whatever
-     *     it throws is ignored
+     * @param ?callable(array): void $onFailure receives {code, phase, target_state}, plus `lease: held` when the
+     *     lease could not be released, right before the throw; whatever it throws is ignored
      */
     public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
     {
@@ -282,7 +282,8 @@ class MoveService extends Base
             $this->log()->addSafely('migrate', 'fail', $base + ['seconds' => self::seconds($started), 'code' => $code, 'phase' => $phase], $userId);
             if ($onFailure !== null) {
                 try {
-                    $onFailure(['code' => $code, 'phase' => $phase, 'target_state' => $built ? 'left_as_is' : ($created ? 'created_empty' : 'untouched')]);
+                    // The lease could not be released: Kanboard stays in maintenance until the admin unlocks it.
+                    $onFailure(['code' => $code, 'phase' => $phase, 'target_state' => $built ? 'left_as_is' : ($created ? 'created_empty' : 'untouched')] + ($leaseStuck ? ['lease' => 'held'] : []));
                 } catch (\Throwable) {
                 }
             }

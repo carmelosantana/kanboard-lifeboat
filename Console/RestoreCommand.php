@@ -179,8 +179,8 @@ class RestoreCommand extends BaseCommand
         if ($r['single_precision_columns'] !== []) {
             // Decision 13: floats there are compared at a 4-byte float's precision.
             $output->writeln(e('Columns compared at single precision (4-byte floats):'));
-            foreach ($r['single_precision_columns'] as $table => $columns) {
-                $output->writeln('  '.self::text((string) $table).': '.implode(', ', array_map(fn ($c) => self::text((string) $c), $columns)));
+            foreach (PreflightReport::columnLines($r['single_precision_columns']) as $line) {
+                $output->writeln('  '.self::text($line));
             }
         }
         if ($report->noUsableAdmin) {

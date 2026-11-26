@@ -76,7 +76,9 @@ final class ErrorText
         if (is_array($c['columns'] ?? null) && is_int($c['row'] ?? null)) {
             $columns = array_values(array_filter(array_map($name, $c['columns'])));
 
-            return [e('%s (%s), row %d in read order', $table, implode(', ', $columns), $c['row'])];
+            return $columns === []
+                ? [e('%s, row %d in read order', $table, $c['row'])]
+                : [e('%s (%s), row %d in read order', $table, implode(', ', $columns), $c['row'])];
         }
         if (is_int($c['id'] ?? null)) {
             return [e('%s, row id %d', $table, $c['id'])];
@@ -127,6 +129,7 @@ final class ErrorText
             'disk_space' => match ($context['where'] ?? null) {
                 'tmp' => e('There is not enough free disk space for Lifeboat\'s temporary files (data/lifeboat/tmp).'),
                 'out', 'archives' => e('There is not enough free disk space for the archive (data/lifeboat/archives).'),
+                'data' => e('There is not enough free disk space in data/ for the new SQLite database file.'),
                 default => e('There is not enough free disk space.'),
             },
             'destination_refused' => e('That destination address is not allowed.'),
@@ -178,6 +181,12 @@ final class ErrorText
             'left_as_is' => e('The target database is left as it is, with its tables built: empty it, or choose a new database or file name, before the next attempt.'),
             default => e('The target database was not changed.'),
         };
+    }
+
+    /** A lease that could not be released after a restore or a move: Kanboard stays in maintenance until it is cleared. */
+    public static function leaseHeld(): string
+    {
+        return e('Kanboard is still in maintenance: clear it with your unlock code on the maintenance page, or ./cli lifeboat:unlock.');
     }
 
     /** The CLI-only hint for a user with no password or 2FA to re-authenticate with (spec Decision 15). */

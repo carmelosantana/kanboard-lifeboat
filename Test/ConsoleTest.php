@@ -976,4 +976,71 @@ class ConsoleTest extends LifeboatTestCase
             $this->assertStringNotContainsStringIgnoringCase($word, $t->getErrorOutput().$t->getDisplay(), $word);
         }
     }
+
+    public function testEmptyTargetFileIsRefused(): void
+    {
+        // Task 19 review M9: `--target-file=` never falls back to stdin.
+        $t = $this->migrate(['--target-file' => '', '--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('--target-file', $t->getErrorOutput());
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+        $this->assertNotContains('migrate ok', $this->actions());
+    }
+
+    public function testTargetFileThatIsNotARegularFileIsRefused(): void
+    {
+        // Task 19 review M6: the 0600 check and the read are one open handle; a directory or FIFO is refused too.
+        mkdir($this->base.'/dir.json', 0700);
+        chmod($this->base.'/dir.json', 0600);
+        posix_mkfifo($this->base.'/fifo.json', 0600);
+        foreach (['dir.json', 'fifo.json', 'missing.json'] as $name) {
+            $t = $this->migrate(['--target-file' => $this->base.'/'.$name, '--yes' => true]);
+            $this->assertSame(2, $t->getStatusCode(), $name);
+            $this->assertStringContainsString('0600', $t->getErrorOutput(), $name);
+        }
+        chmod($this->base.'/dir.json', 0700);
+        unlink($this->base.'/fifo.json');
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+    }
+
+    public function testMigrateSaysWhenTheLeaseIsStillHeldAfterAFailure(): void
+    {
+        // Task 19 review M1: the site stays in maintenance; the admin is told, and how to clear it.
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
+            {
+                $onFailure(['code' => 'invalid_utf8', 'phase' => 'copy', 'target_state' => 'left_as_is', 'lease' => 'held']);
+
+                throw new LifeboatException('invalid_utf8', ['table' => 'tasks', 'row' => 1]);
+            }
+        };
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertStringContainsString("phase: copy\ntarget: left_as_is\nlease: held\n", $t->getDisplay());
+        $this->assertStringContainsString('./cli lifeboat:unlock', $t->getDisplay());
+    }
+
+    public function testMigrateReportListsSinglePrecisionColumns(): void
+    {
+        // Task 19 review M2: as the restore's CLI does (Decision 13, last clause).
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
+            {
+                $preflight = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], [], [], [], false, [], [], ['subtask_time_tracking' => ['time_spent'], 'tasks' => ['time_estimated', 'time_spent']]);
+
+                return new MoveReport('sqlite', 'mysql', ['tasks'], 2.5, $this->configLines($targetSettings), [], $lease, $preflight);
+            }
+        };
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertStringContainsString('in 2.5 s.', $t->getDisplay());
+        $this->assertStringContainsString("Columns compared at single precision (4-byte floats):\n  subtask_time_tracking: time_spent\n  tasks: time_estimated, time_spent\n", $t->getDisplay());
+    }
 }
