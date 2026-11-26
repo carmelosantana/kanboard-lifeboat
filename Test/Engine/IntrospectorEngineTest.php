@@ -11,26 +11,10 @@ use PHPUnit\Framework\TestCase;
  */
 class IntrospectorEngineTest extends TestCase
 {
-    // Kanboard 1.2.47's core tables, minus schema_version (PicoDb's own, MySQL and Postgres only), recorded from the fixture on each engine
-    // on 2026-11-24: the three lists were identical (47 tables). fresh() runs core migrations only, so this is
-    // "core only": no plugin's tables (Lifeboat's, SchedulerPlugin's) are in it; plugin_schema_versions is core's.
-    // A change in Kanboard or in the Introspector fails loudly here.
-    private const KANBOARD_1_2_47 = [
-        'action_has_params', 'actions', 'column_has_move_restrictions', 'column_has_restrictions', 'columns',
-        'comments', 'currencies', 'custom_filters', 'group_has_users', 'groups', 'invites', 'last_logins', 'links',
-        'password_reset', 'plugin_schema_versions', 'predefined_task_descriptions', 'project_activities',
-        'project_daily_column_stats', 'project_daily_stats', 'project_has_categories', 'project_has_files',
-        'project_has_groups', 'project_has_metadata', 'project_has_notification_types', 'project_has_roles',
-        'project_has_users', 'project_role_has_restrictions', 'projects', 'remember_me', 'sessions', 'settings',
-        'subtask_time_tracking', 'subtasks', 'swimlanes', 'tags', 'task_has_external_links', 'task_has_files',
-        'task_has_links', 'task_has_metadata', 'task_has_tags', 'tasks', 'transitions', 'user_has_metadata',
-        'user_has_notification_types', 'user_has_notifications', 'user_has_unread_notifications', 'users',
-    ];
-
     private const TABLES = [
-        'sqlite' => self::KANBOARD_1_2_47,
-        'mysql' => self::KANBOARD_1_2_47,
-        'postgres' => self::KANBOARD_1_2_47,
+        'sqlite' => EngineFixture::KANBOARD_1_2_47_TABLES,
+        'mysql' => EngineFixture::KANBOARD_1_2_47_TABLES,
+        'postgres' => EngineFixture::KANBOARD_1_2_47_TABLES,
     ];
 
     public static function tearDownAfterClass(): void
