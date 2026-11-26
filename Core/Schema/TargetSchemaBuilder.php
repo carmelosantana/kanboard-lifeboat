@@ -22,7 +22,10 @@ use RuntimeException;
  * `require_once __DIR__.'/../<rel>.php';` line, inside a function body too, becomes the absolute path literal,
  * which must be a regular .php file inside that plugin's directory, outside Schema/, reached through no symlink.
  * A copy is named for the sha256 of its own content and checked against that hash again right before it is
- * included. A refusal in a plugin's schema names it: archive_invalid {reason, plugin} (final review M2).
+ * included. Its extension is never .php (ruling R53, pentest F1): the cache lives under data/, and a web server that
+ * runs `\.php$` before it denies data/ would execute a copy; require_once takes any extension. A .php file an
+ * earlier version left in the cache is deleted when the cache is used. A refusal in a plugin's schema names it:
+ * archive_invalid {reason, plugin} (final review M2).
  *
  * The migrations then run the way Kanboard's database layer runs them (ruling R40): core per version (foreign keys
  * off, begin, version_<i>(), record the version, commit, foreign keys on), with the version in a schema_version
@@ -45,6 +48,9 @@ final class TargetSchemaBuilder
 
     // The path itself: plain segments (no `.` or `..`, no empty one) ending in .php.
     private const PLUGIN_REQUIRE_PATH = '/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\.php$/D';
+
+    // A cached copy's extension (ruling R53): anything but .php.
+    private const EXTENSION = '.lbschema';
 
     /**
      * Namespace => sha256 of the copy loaded into it in this process. The same content from another cache path
@@ -100,7 +106,7 @@ final class TargetSchemaBuilder
         $rewritten = self::rewrite($core, 'Schema', $namespace);
         if ($hasMigration) {
             $rewritten = preg_replace('/^'.preg_quote(self::MIGRATION_REQUIRE, '/').'$/m',
-                "require_once __DIR__.'/".hash('sha256', $migration).".php';", $rewritten, 1);
+                "require_once __DIR__.'/".hash('sha256', $migration).self::EXTENSION."';", $rewritten, 1);
         }
         $copies[] = [$this->store($dir, $rewritten), $namespace, null];
         $pluginNamespaces = [];
@@ -233,6 +239,7 @@ final class TargetSchemaBuilder
     private function engineDir(string $dialect): string
     {
         PrivateFile::directory($this->cacheDir);
+        $this->deleteLegacyCopies();
         $dir = $this->cacheDir.'/'.strtolower($dialect);
         PrivateFile::directory($dir);
         $real = realpath($dir);
@@ -244,12 +251,36 @@ final class TargetSchemaBuilder
     }
 
     /**
-     * Writes $content to <dir>/<sha256>.php unless it is there already: through a private temporary file and a
+     * R53: deletes every *.php (any case) in the cache dir and in each engine dir under it, as an earlier version
+     * wrote them. A symlinked engine dir is not followed (engineDir() refuses it anyway), so nothing outside the
+     * cache is touched; a symlink named *.php is removed itself.
+     */
+    private function deleteLegacyCopies(): void
+    {
+        $dirs = [$this->cacheDir];
+        foreach (scandir($this->cacheDir) ?: [] as $entry) {
+            $path = $this->cacheDir.'/'.$entry;
+            if ($entry !== '.' && $entry !== '..' && !is_link($path) && is_dir($path)) {
+                $dirs[] = $path;
+            }
+        }
+        foreach ($dirs as $dir) {
+            foreach (scandir($dir) ?: [] as $entry) {
+                $path = $dir.'/'.$entry;
+                if (str_ends_with(strtolower($entry), '.php') && (is_link($path) || is_file($path)) && !unlink($path)) {
+                    throw new RuntimeException('Cannot delete an old schema cache file');
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes $content to <dir>/<sha256>.lbschema unless it is there already: through a private temporary file and a
      * rename, so a crash never leaves a partial copy under the final name. Answers the path.
      */
     private function store(string $dir, string $content): string
     {
-        $path = $dir.'/'.hash('sha256', $content).'.php';
+        $path = $dir.'/'.hash('sha256', $content).self::EXTENSION;
         if (is_link($path)) {
             throw new LifeboatException('archive_invalid', ['reason' => 'cache copy is a link']);
         }
@@ -276,7 +307,7 @@ final class TargetSchemaBuilder
     /** Includes $path, the copy for $key, once its bytes hash to its name; at most once per content and process. */
     private static function includeVerified(string $path, string $key): void
     {
-        $hash = basename($path, '.php');
+        $hash = basename($path, self::EXTENSION);
         $content = is_link($path) ? false : @file_get_contents($path);
         if ($content === false || !hash_equals($hash, hash('sha256', $content))) {
             throw new LifeboatException('archive_invalid', ['reason' => 'cache copy changed']);

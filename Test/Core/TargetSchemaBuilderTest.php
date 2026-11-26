@@ -1,6 +1,7 @@
 <?php
 use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Core\Schema\TargetSchemaBuilder;
 use PHPUnit\Framework\TestCase;
@@ -100,7 +101,7 @@ class TargetSchemaBuilderTest extends TestCase
         foreach (glob($this->cache().'/sqlite/*') as $path) {
             $copies[$path] = file_get_contents($path);
             // Named for its own content, so a changed byte no longer matches its name.
-            $this->assertSame(hash('sha256', $copies[$path]).'.php', basename($path));
+            $this->assertSame(hash('sha256', $copies[$path]).'.lbschema', basename($path));
         }
         $this->assertCount(3, $copies, 'Sqlite.php, Migration.php and Lifeboat\'s Schema/Sqlite.php, nothing else');
 
@@ -156,7 +157,7 @@ class TargetSchemaBuilderTest extends TestCase
     {
         $builder = new TargetSchemaBuilder(self::kanboardRoot(), $this->cache());
         $builder->build($this->target('a'), 'sqlite', [self::lifeboat()]);
-        $copies = glob($this->cache().'/sqlite/*.php');
+        $copies = glob($this->cache().'/sqlite/*.lbschema');
         usort($copies, fn (string $a, string $b) => filesize($b) <=> filesize($a));
         file_put_contents($copies[0], "\n// changed", FILE_APPEND); // Kanboard's Sqlite.php copy, the largest
 
@@ -168,6 +169,48 @@ class TargetSchemaBuilderTest extends TestCase
             $this->assertSame('archive_invalid', $e->code());
         }
         $this->assertSame([], self::tables($target), 'nothing ran on the target');
+    }
+
+    /** Every path under $dir whose name ends in .php, in any case. */
+    private static function phpFiles(string $dir): array
+    {
+        $found = [];
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+        foreach ($it as $f) {
+            if (str_ends_with(strtolower($f->getFilename()), '.php')) {
+                $found[] = substr($f->getPathname(), strlen($dir) + 1);
+            }
+        }
+        sort($found);
+
+        return $found;
+    }
+
+    // Ruling R53 (pentest F1): a web server that runs `\.php$` before it denies data/ would execute a cached copy,
+    // so the cache never holds a .php file, and one left by an earlier version is deleted when the cache is used.
+    public function testCacheWritesNoPhpFileAndDeletesLegacyOnes(): void
+    {
+        PrivateFile::directory($this->cache().'/sqlite');
+        PrivateFile::directory($this->cache().'/mysql');
+        $legacy = [$this->cache().'/sqlite/'.str_repeat('a', 64).'.php', $this->cache().'/mysql/'.str_repeat('b', 64).'.php', $this->cache().'/stray.PHP'];
+        foreach ($legacy as $path) {
+            file_put_contents($path, "<?php\n");
+        }
+        // A legacy name reached through a symlinked engine dir is not followed: only the link's own dir is swept.
+        mkdir($this->dir.'/elsewhere', 0700);
+        file_put_contents($this->dir.'/elsewhere/keep.php', "<?php\n");
+        symlink($this->dir.'/elsewhere', $this->cache().'/postgres');
+
+        (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()))->build($this->target(), 'sqlite', [self::lifeboat()]);
+
+        foreach ($legacy as $path) {
+            $this->assertFileDoesNotExist($path);
+        }
+        $this->assertFileExists($this->dir.'/elsewhere/keep.php', 'nothing outside the cache is touched');
+        unlink($this->cache().'/postgres');
+        unlink($this->dir.'/elsewhere/keep.php');
+        $this->assertSame([], self::phpFiles($this->dir));
+        $this->assertCount(3, glob($this->cache().'/sqlite/*.lbschema'));
     }
 
     /** @return array<string, array{0: string, 1: ?string}> Sqlite.php, then Migration.php (null: Kanboard's) */
@@ -258,7 +301,7 @@ class TargetSchemaBuilderTest extends TestCase
         (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()))->build($target, 'sqlite', [self::lifeboat(), $agents]);
 
         $copies = [];
-        foreach (glob($this->cache().'/sqlite/*.php') as $path) {
+        foreach (glob($this->cache().'/sqlite/*.lbschema') as $path) {
             $copies[$path] = file_get_contents($path);
         }
         [, $changed] = self::copyOf(file_get_contents($agents['dir'].'/Schema/Sqlite.php'), $copies, 3);
@@ -379,7 +422,7 @@ class TargetSchemaBuilderTest extends TestCase
         // Final review M2: the refusal says whose schema file it is.
         $builder = new TargetSchemaBuilder(self::kanboardRoot(), $this->cache());
         $builder->build($this->target('a'), 'sqlite', [self::lifeboat()]);
-        $copies = glob($this->cache().'/sqlite/*.php');
+        $copies = glob($this->cache().'/sqlite/*.lbschema');
         usort($copies, fn (string $a, string $b) => filesize($a) <=> filesize($b));
         $lifeboat = array_values(array_filter($copies, fn (string $c) => str_contains(file_get_contents($c), 'Plugin\\Lifeboat;')))[0];
         file_put_contents($lifeboat, "\n// changed", FILE_APPEND);
@@ -396,9 +439,9 @@ class TargetSchemaBuilderTest extends TestCase
     {
         $builder = new TargetSchemaBuilder(self::kanboardRoot(), $this->cache());
         $builder->build($this->target('a'), 'sqlite', [self::lifeboat()]);
-        $copy = glob($this->cache().'/sqlite/*.php')[0];
-        rename($copy, $this->dir.'/elsewhere.php');
-        symlink($this->dir.'/elsewhere.php', $copy);
+        $copy = glob($this->cache().'/sqlite/*.lbschema')[0];
+        rename($copy, $this->dir.'/elsewhere.lbschema');
+        symlink($this->dir.'/elsewhere.lbschema', $copy);
 
         try {
             $builder->build($this->target('b'), 'sqlite', [self::lifeboat()]);

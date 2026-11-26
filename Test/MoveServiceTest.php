@@ -141,6 +141,24 @@ class MoveServiceTest extends LifeboatTestCase
         $this->assertSame([], self::names($this->root.'/tmp'), 'no snapshot copy left');
     }
 
+    // Ruling R53 (pentest F1): a move leaves no .php file anywhere under DATA_DIR, where a web server that runs
+    // `\.php$` before it denies data/ would execute it. The schema cache holds its copies under another extension.
+    public function testMoveWritesNoPhpFileUnderTheDataDir(): void
+    {
+        $identity = $this->service()->check(self::TARGET);
+        $this->service()->run(self::TARGET, $identity['identity'], true, 1);
+
+        $this->assertNotSame([], glob($this->root.'/schema-cache/sqlite/*.lbschema'), 'the move used the schema cache');
+        $php = [];
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->base, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+        foreach ($it as $f) {
+            if (str_ends_with(strtolower($f->getFilename()), '.php')) {
+                $php[] = substr($f->getPathname(), strlen($this->base) + 1);
+            }
+        }
+        $this->assertSame([], $php);
+    }
+
     public function testWithoutTheLeaseThereIsNoLeaseAndNoDrain(): void
     {
         // A running request holds the in-flight lock: a drain would wait for it and refuse.
