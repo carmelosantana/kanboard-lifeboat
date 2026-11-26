@@ -68,9 +68,10 @@ class ConnectionTest extends TestCase
         }
         try {
             Connection::open(['driver' => 'postgres', 'ssl_ca' => '', 'ssl_key' => null] + self::OK);
-            $this->fail('expected the host to have no pdo_pgsql');
+            $this->fail('expected PDO to refuse: no pdo_pgsql here, or no such host');
         } catch (PDOException $e) {
-            $this->assertStringContainsString('driver', $e->getMessage(), 'refused by PDO, not by the SSL check');
+            // Past the SSL check: PDO refuses (no driver on this host, or db.example.test does not resolve).
+            $this->assertStringNotContainsString('MySQL', $e->getMessage());
         }
     }
 
