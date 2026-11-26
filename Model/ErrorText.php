@@ -50,7 +50,9 @@ final class ErrorText
             'reauth_required' => ($context['reason'] ?? null) === 'throttled'
                 ? e('Your identity could not be confirmed. Too many attempts: try again in 15 minutes.')
                 : e('Your identity could not be confirmed.'),
-            'web_restore_disabled' => e('Restore from the web is turned off on this instance. Use the command line: ./cli lifeboat:restore'),
+            'web_restore_disabled' => ($context['op'] ?? null) === 'move'
+                ? e('Moving the database from the web is turned off on this instance. Use the command line: ./cli lifeboat:migrate')
+                : e('Restore from the web is turned off on this instance. Use the command line: ./cli lifeboat:restore'),
             'target_is_source' => ($context['reason'] ?? null) === 'identity_changed'
                 ? e('The target database is not the one you confirmed. Check the connection and confirm the target again.')
                 : e('The target database is the database Kanboard is using now.'),
@@ -73,6 +75,25 @@ final class ErrorText
     private static function fallback(string $code): string
     {
         return e('The operation failed (error code: %s).', preg_match('/^[a-z_]{1,40}$/D', $code) ? $code : 'error');
+    }
+
+    /**
+     * A move target's settings that are not a target's (MoveService::settingsFrom, Connection's checks): one
+     * wording for every case, since the checks' own messages are not for the page.
+     */
+    public static function moveSettings(): string
+    {
+        return e('The connection settings are not valid. For MySQL or Postgres: a host name or IP address, a port in digits, and a database name and user without spaces, quotes, backslashes, "=" or ";" (SSL files are for MySQL only, on the command line). For SQLite: a file name such as kanboard-new.sqlite.');
+    }
+
+    /** What a failed move left on the target (MoveService's target_state). */
+    public static function targetState(string $state): string
+    {
+        return match ($state) {
+            'created_empty' => e('The target file was created and is still empty; the next attempt can use it.'),
+            'left_as_is' => e('The target database is left as it is, with its tables built: empty it, or choose a new database or file name, before the next attempt.'),
+            default => e('The target database was not changed.'),
+        };
     }
 
     /** The CLI-only hint for a user with no password or 2FA to re-authenticate with (spec Decision 15). */

@@ -217,7 +217,12 @@ class BackupsUiTest extends LifeboatControllerCase
 
     public function testProgressOpsAreFixed(): void
     {
-        $this->assertSame(['backup', 'restore'], Progress::OPS);
+        $this->assertSame(['backup', 'restore', 'move'], Progress::OPS);
+        // A move's failure keeps its target state (Task 19), and nothing but the known keys and plain tokens.
+        $progress = $this->container['lifeboatProgress'];
+        $progress->start('move', ['target']);
+        $progress->finish('move', 'failed', 'worded', ['target' => 'left_as_is', 'host' => 'db.example.test', 'lease' => 'db.example.test']);
+        $this->assertSame(['target' => 'left_as_is'], $progress->read('move')['detail']);
     }
 
     /** Ruling R29: status says whether a run holds run.lock, so the page can tell a dead run from a slow one. */

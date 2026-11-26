@@ -6,7 +6,7 @@
 <div class="page-header">
     <h2>Lifeboat</h2>
     <ul class="lifeboat-tabs">
-        <?php foreach (['backups' => t('Backups'), 'restore' => t('Restore'), 'key' => t('Key')] as $action => $label): ?>
+        <?php foreach (['backups' => t('Backups'), 'restore' => t('Restore'), 'move' => t('Move database'), 'key' => t('Key')] as $action => $label): ?>
         <li<?= $tab === $action ? ' class="active"' : '' ?>>
             <?= $this->url->link($this->text->e($label), 'LifeboatController', $action, ['plugin' => 'Lifeboat']) ?>
         </li>

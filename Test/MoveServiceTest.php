@@ -444,4 +444,23 @@ class MoveServiceTest extends LifeboatTestCase
             $real->release();
         }
     }
+
+    public function testSettingsFromOutsideTakeTheKnownKeysOnly(): void
+    {
+        // Task 19: the wizard and the CLI build settings here. The web never names a file (ssl_*: CLI only).
+        $mysql = ['driver' => 'mysql', 'hostname' => 'db.example.test', 'port' => 3306, 'username' => 'kb', 'password' => 'p', 'database' => 'kanboard', 'filename' => null];
+        $this->assertSame(['driver' => 'mysql', 'hostname' => 'db.example.test', 'port' => '3306', 'username' => 'kb', 'password' => 'p', 'database' => 'kanboard'], MoveService::settingsFrom($mysql));
+        $this->assertSame('/ca.pem', MoveService::settingsFrom(['ssl_ca' => '/ca.pem'] + $mysql, true)['ssl_ca']);
+        foreach ([['ssl_ca' => '/ca.pem'] + $mysql, ['dsn' => 'mysql://x'] + $mysql, ['timeout' => '1'] + $mysql, ['port' => ['3306']] + $mysql, ['driver' => 'mssql'], []] as $i => $raw) {
+            try {
+                MoveService::settingsFrom($raw);
+                $this->fail("case $i");
+            } catch (InvalidArgumentException) {
+            }
+        }
+
+        // The lines a page shows before the run ends are the run's own.
+        $this->assertSame(['DB_DRIVER=sqlite', 'DB_FILENAME='.realpath($this->base).'/moved.sqlite'], $this->service()->configLines(self::TARGET)['env']);
+        $this->assertSame($this->service()->run(self::TARGET, $this->service()->check(self::TARGET)['identity'], false, 1)->configLines, $this->service()->configLines(self::TARGET));
+    }
 }

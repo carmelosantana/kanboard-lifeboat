@@ -12,6 +12,7 @@ use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
+use Kanboard\Plugin\Lifeboat\Model\MoveService;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
@@ -19,7 +20,7 @@ use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Kanboard\Plugin\Lifeboat\Model\RunLock;
 
 /**
- * Settings → Lifeboat (spec: UI; Security rules): the Backups, Restore and Key tabs.
+ * Settings → Lifeboat (spec: UI; Security rules): the Backups, Restore, Move database and Key tabs.
  *
  * Every action checks app admin itself (the access map does too), every POST checks Kanboard's CSRF token, and
  * state changes are POST only (a GET gets 405). The download is a GET with a reusable CSRF token in the query.
@@ -33,12 +34,22 @@ use Kanboard\Plugin\Lifeboat\Model\RunLock;
  * process with no further output, and the page polls the status endpoint. The code exists only in that response
  * body: never in the progress file, the log, the session or any other file.
  *
+ * The move (spec: Flows → Move; rulings R42, R45, R46) follows the restore: refused when LIFEBOAT_WEB_RESTORE is
+ * false or the response cannot finish early, re-auth before the run, the unlock code (with the lease; without it,
+ * the page alone once the target has checked out) sent before the copy. The target's settings live in the request
+ * only: never the session, the database, the progress file or the log (which holds a hash of the identity); the
+ * identity and the config lines are shown to the admin in the page and nowhere else. No file path is taken from
+ * the form (the SSL files of a MySQL target are for the CLI).
+ *
  * Errors are shown as ErrorText wording, never an exception's own message or context.
  */
 class LifeboatController extends BaseController
 {
     public const CONFIRM_PHRASE = 'RESTORE';
     public const RESTORE_STEPS = ['preflight', 'lease', 'drain', 'safety', 'stage', 'copy', 'files', 'sessions'];
+    /** MoveService's phases, in order; without the lease there is no lease or drain step. */
+    public const MOVE_STEPS = ['target', 'lease', 'drain', 'snapshot', 'build', 'preflight', 'copy'];
+    private const MOVE_FIELDS = ['driver', 'hostname', 'port', 'database', 'username', 'filename'];
     private const IMPORT_TOKEN = '/^i([0-9a-f]{64})$/D';
     private const ARCHIVE_REF = '/^a([1-9][0-9]{0,9})$/D';
 
@@ -348,7 +359,7 @@ class LifeboatController extends BaseController
                 $ack,
                 $userId,
                 function (#[\SensitiveParameter] string $code) use (&$sent): void {
-                    $this->sendProgressPage($code);
+                    $this->sendProgressPage('restore', $code, self::RESTORE_STEPS);
                     $sent = true;
                 },
                 function (string $phase) use (&$started): void {
@@ -374,6 +385,139 @@ class LifeboatController extends BaseController
             }
             if (!$sent) {
                 $this->renderRestore(['error' => $message.' '.t('Nothing was changed.')]);
+            }
+        }
+    }
+
+    // --- Move database ---------------------------------------------------------------------------------------
+
+    /** Step 1: the target's settings (the password field is write-only: never filled in again). */
+    public function move(): void
+    {
+        $this->requireAdmin();
+        $this->renderMove();
+    }
+
+    /**
+     * Step 2: connects, resolves the target's identity (MoveService::check) and shows it to confirm, with the
+     * re-auth and lease fields. Writes nothing; the settings stay in this request (hidden fields carry them on, all
+     * but the password, which the admin types again).
+     */
+    public function moveCheck(): void
+    {
+        $this->requireAdmin();
+        if (!$this->postOnly()) {
+            return;
+        }
+        $this->checkCSRFForm();
+        if ($this->moveRefusedUpFront()) {
+            return;
+        }
+        $form = $this->moveForm();
+        try {
+            $target = $this->moveService()->check(MoveService::settingsFrom($this->moveRaw($form)));
+        } catch (\InvalidArgumentException) {
+            $this->renderMove(['error' => ErrorText::moveSettings(), 'form' => $form]);
+
+            return;
+        } catch (\Throwable $e) {
+            $this->renderMove(['error' => ErrorText::of($e), 'form' => $form]);
+
+            return;
+        }
+        $this->renderMove(['form' => $form, 'target' => $target]);
+    }
+
+    /**
+     * The move. Refuses (nothing changed) when the web move is off or the response cannot finish early, without
+     * the confirmed identity or re-auth; then runs MoveService::run. The unlock code (with the lease) or the page
+     * (without it) goes to the browser before the copy; the config lines are in that page, shown once the progress
+     * says done. Failures show ErrorText wording and the target's state, never an exception's message.
+     */
+    public function moveRun(): void
+    {
+        $this->requireAdmin();
+        if (!$this->postOnly()) {
+            return;
+        }
+        $this->checkCSRFForm();
+        if ($this->moveRefusedUpFront()) {
+            return;
+        }
+        $userId = $this->userId();
+        $form = $this->moveForm();
+        $identity = $this->rawString('identity');
+        try {
+            $settings = MoveService::settingsFrom($this->moveRaw($form));
+            $lines = $this->moveService()->configLines($settings);
+        } catch (\InvalidArgumentException) {
+            $this->renderMove(['error' => ErrorText::moveSettings(), 'form' => $form]);
+
+            return;
+        }
+        if ($identity === '') {
+            $this->renderMove(['error' => t('Check the target first, then confirm it.'), 'form' => $form]);
+
+            return;
+        }
+        if ($this->reauth()->mode($userId) === 'none') {
+            $this->renderMove(['error' => ErrorText::cliOnly(), 'form' => $form]);
+
+            return;
+        }
+        try {
+            $this->reauth()->verify($userId, $this->rawString('secret'));
+        } catch (\Throwable $e) {
+            $this->renderMove(['error' => ErrorText::of($e), 'form' => $form]);
+
+            return;
+        }
+
+        $lease = $this->rawString('lease') === '1';
+        $steps = $lease ? self::MOVE_STEPS : array_values(array_diff(self::MOVE_STEPS, ['lease', 'drain']));
+        $sent = false;
+        $started = false;
+        $failure = [];
+        $send = function (?string $code) use (&$sent, $steps, $lines): void {
+            $this->sendProgressPage('move', $code, $steps, $lines);
+            $sent = true;
+        };
+        try {
+            $report = $this->moveService()->run(
+                $settings,
+                $identity,
+                $lease,
+                $userId,
+                function (#[\SensitiveParameter] string $code) use ($send): void {
+                    $send($code);
+                },
+                function (string $phase) use (&$started, &$sent, $lease, $steps, $send): void {
+                    if (!$started) {
+                        $started = true;
+                        $this->track(fn (Progress $p) => $p->start('move', $steps));
+                    }
+                    $this->track(fn (Progress $p) => $p->step('move', $phase));
+                    // Without the lease there is no code: the page goes once the target has checked out.
+                    if (!$lease && !$sent && $phase === 'snapshot') {
+                        $send(null);
+                    }
+                },
+                function (array $detail) use (&$failure): void {
+                    $failure = $detail;
+                },
+            );
+            unset($settings);
+            $held = in_array('lease_not_released', $report->warnings, true);
+            $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : []));
+        } catch (\Throwable $e) {
+            unset($settings);
+            $message = $e instanceof \InvalidArgumentException ? ErrorText::moveSettings() : ErrorText::of($e);
+            $state = is_string($failure['target_state'] ?? null) ? $failure['target_state'] : 'untouched';
+            if ($started) {
+                $this->track(fn (Progress $p) => $p->finish('move', 'failed', $message, ['target' => $state]));
+            }
+            if (!$sent) {
+                $this->renderMove(['error' => $message.' '.ErrorText::targetState($state), 'form' => $form]);
             }
         }
     }
@@ -438,6 +582,12 @@ class LifeboatController extends BaseController
         return e('This web server cannot send the one-time unlock code before the restore starts copying, so restore from the web is not available here. Restore from the command line: ./cli lifeboat:restore');
     }
 
+    /** The move's notice for a server that cannot finish a response early (rulings R28, R46). */
+    public static function moveNoEarlyResponse(): string
+    {
+        return e('This web server cannot send the one-time unlock code before the move starts copying, so moving the database from the web is not available here. Use the command line: ./cli lifeboat:migrate');
+    }
+
     protected function isUploadedFile(string $path): bool
     {
         return is_uploaded_file($path);
@@ -445,12 +595,21 @@ class LifeboatController extends BaseController
 
     // --- Helpers ---------------------------------------------------------------------------------------------
 
-    private function sendProgressPage(#[\SensitiveParameter] string $code): void
+    /**
+     * Sends the progress page of $op (restore or move) and ends the response; the run carries on. $code is the
+     * one-time unlock code (null: a move without the lease). $lines are a move's config lines, shown once it is done.
+     *
+     * @param list<string> $steps
+     * @param ?array{config: list<string>, env: list<string>} $lines
+     */
+    private function sendProgressPage(string $op, #[\SensitiveParameter] ?string $code, array $steps, ?array $lines = null): void
     {
         $html = $this->helper->layout->config('Lifeboat:progress', [
-            'title' => t('Settings').' &gt; Lifeboat &gt; '.t('Restore'),
+            'title' => t('Settings').' &gt; Lifeboat &gt; '.($op === 'move' ? t('Move database') : t('Restore')),
+            'op' => $op,
             'code' => $code,
-            'steps' => self::RESTORE_STEPS,
+            'steps' => $steps,
+            'config_lines' => $lines,
         ]);
         $this->response
             ->withHeader('Cache-Control', 'no-store')
@@ -508,6 +667,60 @@ class LifeboatController extends BaseController
             'phrase' => self::CONFIRM_PHRASE,
             'can_finish_early' => $this->canFinishEarly(),
         ]);
+    }
+
+    /** @param array<string, mixed> $params error, form (MOVE_FIELDS), target (?{identity, engine}) */
+    private function renderMove(array $params = []): void
+    {
+        $this->render('Lifeboat:move', $params + [
+            'web_move' => $this->reauth()->webRestoreAllowed(),
+            'can_finish_early' => $this->canFinishEarly(),
+            'mode' => $this->reauth()->mode($this->userId()),
+            'form' => [],
+            'target' => null,
+            'error' => null,
+        ]);
+    }
+
+    /**
+     * Ruling R46: the web move honours LIFEBOAT_WEB_RESTORE=false and needs a response that can finish early (R28).
+     * True when it rendered the refusal (nothing was tried).
+     */
+    private function moveRefusedUpFront(): bool
+    {
+        if (!$this->reauth()->webRestoreAllowed()) {
+            $this->renderMove(['error' => ErrorText::code('web_restore_disabled', ['op' => 'move'])]);
+
+            return true;
+        }
+        if (!$this->canFinishEarly()) {
+            $this->renderMove(['error' => self::moveNoEarlyResponse()]);
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /** @return array<string, string> the form's settings but the password (which is never sent back to the page) */
+    private function moveForm(): array
+    {
+        $form = [];
+        foreach (self::MOVE_FIELDS as $name) {
+            $form[$name] = trim($this->rawString($name));
+        }
+
+        return $form;
+    }
+
+    /** The settings for MoveService: a SQLite target's name, or a server's connection with the password. */
+    private function moveRaw(array $form): array
+    {
+        $raw = $form['driver'] === 'sqlite'
+            ? ['driver' => 'sqlite', 'filename' => $form['filename']]
+            : array_diff_key($form, ['filename' => true]) + ['password' => $this->rawString('password')];
+
+        return array_filter($raw, fn (string $v) => $v !== '');
     }
 
     private function renderKey(string $mode, ?string $error = null, #[\SensitiveParameter] ?string $key = null): void
@@ -665,6 +878,11 @@ class LifeboatController extends BaseController
     private function reauth(): Reauth
     {
         return $this->container['lifeboatReauth'];
+    }
+
+    private function moveService(): MoveService
+    {
+        return $this->container['lifeboatMove'];
     }
 
     private function restoreService(): RestoreService

@@ -8,14 +8,14 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
  * (0600, written to a temp file and renamed). The status endpoint returns it and lifeboat.js renders it.
  *
  * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
- * worded, never a raw exception message) and the restore outcome keys `database` and `lease`. Never a secret, a
- * path, a token or the unlock code.
+ * worded, never a raw exception message) and the outcome keys `database` and `lease` (restore), `lease` and
+ * `target` (a move's target state). Never a secret, a path, a host, a token or the unlock code.
  */
 final class Progress
 {
-    public const OPS = ['backup', 'restore'];
+    public const OPS = ['backup', 'restore', 'move'];
     public const STATES = ['running', 'done', 'failed'];
-    private const DETAIL_KEYS = ['database', 'lease'];
+    private const DETAIL_KEYS = ['database', 'lease', 'target'];
     private const STEP = '/^[a-z_]{1,32}$/D';
 
     public function __construct(private readonly Paths $paths)
@@ -45,7 +45,7 @@ final class Progress
         $this->write($op, $data);
     }
 
-    /** @param array<string, string> $detail only `database` and `lease` are kept */
+    /** @param array<string, string> $detail only `database`, `lease` and `target` are kept */
     public function finish(string $op, string $state, ?string $message = null, array $detail = []): void
     {
         if (!in_array($state, self::STATES, true) || $state === 'running') {

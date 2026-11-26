@@ -23,3 +23,5 @@
 .lifeboat-steps li.lifeboat-failed::after { content: " \2717"; }
 .lifeboat-unlock { border: 2px solid #b94a48; padding: .8em 1em; margin: 1em 0; max-width: 40em; }
 .lifeboat-code, .lifeboat-key { font-size: 1.3em; letter-spacing: .08em; word-break: break-all; user-select: all; }
+.lifeboat-identity { word-break: break-all; }
+.lifeboat-config-lines pre { white-space: pre-wrap; word-break: break-all; user-select: all; }

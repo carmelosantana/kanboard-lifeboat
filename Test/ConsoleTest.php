@@ -2,16 +2,21 @@
 require_once __DIR__.'/support/LifeboatTestCase.php';
 
 use Kanboard\Plugin\Lifeboat\Console\BackupCommand;
+use Kanboard\Plugin\Lifeboat\Console\MigrateCommand;
 use Kanboard\Plugin\Lifeboat\Console\RestoreCommand;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\ArchiveCipher;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\Key;
 use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
+use Kanboard\Plugin\Lifeboat\Model\MoveReport;
+use Kanboard\Plugin\Lifeboat\Model\MoveService;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Tester\CommandTester;
 
 /** The process seams a test sets: the uid (Task 11 M4), directory owners (R34) and whether stdin is a terminal (R33). */
@@ -46,6 +51,23 @@ final class ConsoleTestRestoreCommand extends RestoreCommand
 final class ConsoleTestBackupCommand extends BackupCommand
 {
     use ConsoleTestSeams;
+}
+
+/** lifeboat:migrate with the seams, and its hidden password prompt answered by the test. */
+final class ConsoleTestMigrateCommand extends MigrateCommand
+{
+    use ConsoleTestSeams;
+
+    /** @var list<string> the labels of the hidden prompts asked */
+    public array $hidden = [];
+    public string $hiddenAnswer = '';
+
+    protected function askHidden(InputInterface $input, OutputInterface $output, string $label): string
+    {
+        $this->hidden[] = $label;
+
+        return $this->hiddenAnswer;
+    }
 }
 
 /** A log whose `restore fail` insert fails, as on a full disk (SQLite inserts fail while selects work). */
@@ -169,7 +191,7 @@ class ConsoleTest extends LifeboatTestCase
 
     public function testCommandsAreRegistered(): void
     {
-        foreach (['lifeboat:backup', 'lifeboat:restore', 'lifeboat:unlock'] as $name) {
+        foreach (['lifeboat:backup', 'lifeboat:restore', 'lifeboat:unlock', 'lifeboat:migrate'] as $name) {
             $this->assertTrue($this->container['cli']->has($name), $name);
         }
     }
@@ -750,5 +772,168 @@ class ConsoleTest extends LifeboatTestCase
         $this->container['lifeboatRestore'] = new RestoreService($this->container, fn () => true);
         $t = $this->cli('lifeboat:restore', ['archive' => (string) $id]);
         $this->assertMatchesRegularExpression('/warning[^\n]*Attachments are not served by the web server\n/', $t->getDisplay());
+    }
+
+    // --- lifeboat:migrate (Task 19) ----------------------------------------------------------------------------
+
+    private const MOVE_TARGET = ['driver' => 'sqlite', 'filename' => 'moved.sqlite'];
+
+    private function migrate(array $args = [], array $stdin = [], bool $interactive = false, ?ConsoleTestMigrateCommand $command = null): CommandTester
+    {
+        $this->container['lifeboatEnv']->data = $this->base;
+        $this->container['lifeboatEnv']->pluginList ??= [];
+
+        return $this->cli('lifeboat:migrate', $args, $stdin, $interactive, $command ?? new ConsoleTestMigrateCommand($this->container));
+    }
+
+    private function movedTitle(): string|false
+    {
+        return (new PDO('sqlite:'.$this->base.'/moved.sqlite'))->query('SELECT title FROM tasks WHERE id = 1')->fetchColumn();
+    }
+
+    private function moveIdentity(): string
+    {
+        return 'sqlite:'.realpath($this->base).'/moved.sqlite';
+    }
+
+    public function testMigrateHasNoDsnOption(): void
+    {
+        // Spec: Flows → Move, step 1: never a --to=<DATABASE_URL> (shell history, process lists).
+        $this->assertTrue($this->container['cli']->has('lifeboat:migrate'));
+        $definition = $this->container['cli']->get('lifeboat:migrate')->getDefinition();
+        $this->assertFalse($definition->hasOption('to'));
+        $this->assertFalse($definition->hasOption('dsn'));
+        $this->assertSame(['target-file', 'no-lease', 'yes'], array_keys($definition->getOptions()));
+        $this->assertSame([], $definition->getArguments(), 'no argument takes a URL either');
+    }
+
+    public function testTargetFileMustBe0600(): void
+    {
+        $file = $this->base.'/target.json';
+        file_put_contents($file, json_encode(self::MOVE_TARGET));
+        symlink($file, $this->base.'/link.json');
+        foreach ([0644 => $file, 0640 => $file, 0400 => $file, 0600 => $this->base.'/link.json'] as $mode => $path) {
+            chmod($file, $mode);
+            $t = $this->migrate(['--target-file' => $path, '--yes' => true]);
+            $this->assertSame(2, $t->getStatusCode(), sprintf('%o %s', $mode, basename($path)));
+            $this->assertStringContainsString('0600', $t->getErrorOutput());
+        }
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+        $this->assertNotContains('migrate fail', $this->actions());
+
+        chmod($file, 0600);
+        $t = $this->migrate(['--target-file' => $file, '--yes' => true]);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertSame('archived title', $this->movedTitle());
+    }
+
+    public function testMigrateReadsStdinAndPrintsTheConfigLines(): void
+    {
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $display = $t->getDisplay();
+        $this->assertStringContainsString('Target: sqlite '.$this->moveIdentity(), $display, 'the identity, to the admin');
+        $this->assertMatchesRegularExpression('/One-time unlock code \(write it down, it is shown only once\): [0-9A-Z]{20}\n/', $t->getErrorOutput());
+        $this->assertStringContainsString("define('DB_DRIVER', 'sqlite');\ndefine('DB_FILENAME', '".realpath($this->base)."/moved.sqlite');\n", $display);
+        $this->assertStringContainsString("DB_DRIVER=sqlite\nDB_FILENAME=".realpath($this->base)."/moved.sqlite\n", $display);
+        $this->assertSame('archived title', $this->movedTitle());
+        $this->assertSame('migrate ok', $this->actions()[count($this->actions()) - 1]);
+        $this->assertStringNotContainsString('moved.sqlite', json_encode($this->logRows()), 'ruling R45: the identity is never logged');
+    }
+
+    public function testMigrateNeedsYesOrATerminal(): void
+    {
+        $t = $this->migrate([], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertStringContainsString('--yes', $t->getErrorOutput());
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+        $this->assertNotContains('migrate ok', $this->actions());
+    }
+
+    public function testMigrateAsksAtATerminal(): void
+    {
+        $command = new ConsoleTestMigrateCommand($this->container);
+        $command->tty = true;
+        $t = $this->migrate([], ['sqlite', 'moved.sqlite', 'no'], true, $command);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+
+        $t = $this->migrate(['--no-lease' => true], ['sqlite', 'moved.sqlite', 'yes'], true, $command);
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertSame('archived title', $this->movedTitle());
+        $this->assertStringNotContainsString('unlock code', $t->getErrorOutput(), '--no-lease: no lease, no code');
+        $this->assertSame([], $command->hidden, 'SQLite asks no password');
+
+        // A server target's password comes from the hidden prompt, never echoed.
+        $command->hiddenAnswer = 'Pa55-from-the-prompt';
+        $t = $this->migrate([], ['mysql', 'db.example.test', '3306', 'kanboard', 'kb'], true, $command);
+        $this->assertSame(['Password (not shown): '], $command->hidden);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertSame("error: target_unreachable\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('target_unreachable')."\n", $t->getErrorOutput());
+        $this->assertStringNotContainsString('Pa55', $t->getDisplay().$t->getErrorOutput());
+    }
+
+    public function testMigrateRefusesSettingsItDoesNotKnow(): void
+    {
+        foreach ([['dsn' => 'mysql://u:p@h/db'] + self::MOVE_TARGET, ['driver' => 'mssql'], ['filename' => '../moved.sqlite'] + self::MOVE_TARGET, [self::MOVE_TARGET]] as $settings) {
+            $t = $this->migrate(['--yes' => true], [json_encode($settings)]);
+            $this->assertSame(2, $t->getStatusCode(), json_encode($settings));
+            $this->assertStringContainsString('connection settings', $t->getErrorOutput());
+            $this->assertStringNotContainsString('mysql://', $t->getDisplay().$t->getErrorOutput());
+        }
+        $t = $this->migrate(['--yes' => true], ['{not json']);
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+    }
+
+    public function testMigrateErrorMidRunShowsOnlyItsWording(): void
+    {
+        // A plugin migration that throws (its own name: a process loads one version of a plugin's schema) part-way through the build: its message goes nowhere.
+        mkdir($this->base.'/plugins/Widget/Schema', 0700, true);
+        file_put_contents($this->base.'/plugins/Widget/Schema/Sqlite.php', "<?php\nnamespace Kanboard\\Plugin\\Widget\\Schema;\n\nuse PDO;\n\nconst VERSION = 1;\n\nfunction version_1(PDO \$pdo)\n{\n    throw new \\RuntimeException('migration failed at /srv/secret-path');\n}\n");
+        $this->container['lifeboatEnv']->pluginsPath = $this->base.'/plugins';
+        $this->container['lifeboatEnv']->pluginList = [['name' => 'Widget', 'version' => '1.0.0', 'has_tables' => true]];
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertStringContainsString("\nerror: error\n", $t->getErrorOutput());
+        $this->assertStringContainsString('error code: error', $t->getErrorOutput());
+        $this->assertStringContainsString("phase: build\ntarget: left_as_is\n", $t->getDisplay());
+        $this->assertStringContainsString(\Kanboard\Plugin\Lifeboat\Model\ErrorText::targetState('left_as_is'), $t->getDisplay());
+        $this->assertStringNotContainsString('migration failed', $t->getDisplay().$t->getErrorOutput());
+        $this->assertStringNotContainsString('secret-path', $t->getDisplay().$t->getErrorOutput());
+    }
+
+    public function testMigratePrintsTheReasonNextToTheCode(): void
+    {
+        // Ruling T18 M1: target_is_source {reason: identity_changed} reads apart from "the target is the live DB".
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
+            {
+                $onFailure(['code' => 'target_is_source', 'phase' => 'target', 'target_state' => 'untouched']);
+
+                throw new LifeboatException('target_is_source', ['reason' => 'identity_changed']);
+            }
+        };
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertSame("error: target_is_source (identity_changed)\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('target_is_source', ['reason' => 'identity_changed'])."\n", $t->getErrorOutput());
+        $this->assertStringContainsString("phase: target\ntarget: untouched\n", $t->getDisplay());
+    }
+
+    public function testMigrateHonoursTheLease(): void
+    {
+        $this->container['lifeboatLease']->acquire('restore', 1);
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(75, $t->getStatusCode());
+        $this->assertSame("error: lease_held\n", $t->getErrorOutput());
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
     }
 }

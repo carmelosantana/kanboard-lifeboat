@@ -74,6 +74,10 @@ class MoveService extends Base
     /** Ruling R42: a SQLite target's file name, created in DATA_DIR. */
     public const SQLITE_NAME = '/^[a-z0-9][a-z0-9._-]{0,62}\.sqlite$/D';
 
+    /** The settings a target takes (Connection::open's, less `timeout`); the ssl_* files only where allowed. */
+    public const SETTINGS = ['driver', 'hostname', 'port', 'username', 'password', 'database', 'filename', 'ssl_key', 'ssl_cert', 'ssl_ca'];
+    private const FILE_SETTINGS = ['ssl_key', 'ssl_cert', 'ssl_ca'];
+
     /** Ruling R38/R44: how long a move with the lease waits for requests already running. */
     public const DRAIN_SECONDS = 30.0;
 
@@ -101,6 +105,50 @@ class MoveService extends Base
         parent::__construct($container);
         $this->drainSeconds = $drainSeconds ?? self::DRAIN_SECONDS;
         $this->freeBytes = $freeBytes ?? static fn (string $dir): float|false => @disk_free_space($dir);
+    }
+
+    /**
+     * A target's settings from outside (the wizard's form, the CLI's JSON): SETTINGS keys only, each a string (a
+     * port may be an integer), null meaning unset, and a driver Lifeboat moves to. The ssl_* settings name files on
+     * this server, so only the CLI passes $files; the web never takes a path (constraints). Everything else is
+     * Connection's to check.
+     *
+     * @throws \InvalidArgumentException an unknown key, a value of another type, an unsupported driver
+     */
+    public static function settingsFrom(array $raw, bool $files = false): array
+    {
+        $out = [];
+        foreach ($raw as $key => $value) {
+            if (!in_array($key, self::SETTINGS, true) || (!$files && in_array($key, self::FILE_SETTINGS, true))) {
+                throw new \InvalidArgumentException('Unknown target setting');
+            }
+            if ($value === null) {
+                continue;
+            }
+            if ($key === 'port' && is_int($value)) {
+                $value = (string) $value;
+            }
+            if (!is_string($value)) {
+                throw new \InvalidArgumentException('A target setting is not a string');
+            }
+            $out[$key] = $value;
+        }
+        self::engine($out);
+
+        return $out;
+    }
+
+    /**
+     * The config lines run() would report for $targetSettings (ConfigLines::for, a SQLite name resolved to its path
+     * in DATA_DIR), for a page that is sent before the run ends. Connects to nothing.
+     *
+     * @return array{config: list<string>, env: list<string>}
+     */
+    public function configLines(array $targetSettings): array
+    {
+        $engine = self::engine($targetSettings);
+
+        return ConfigLines::for($engine === 'sqlite' ? ['driver' => 'sqlite', 'filename' => $this->sqlitePath($targetSettings)] : $targetSettings);
     }
 
     /**

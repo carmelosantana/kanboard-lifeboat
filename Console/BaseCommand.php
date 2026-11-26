@@ -158,6 +158,28 @@ abstract class BaseCommand extends KanboardCommand
         return in_array($code, ['lease_held', 'requests_running'], true) ? self::EXIT_LEASE_HELD : $exit;
     }
 
+    /** --yes, or `yes` typed at a terminal after $question. Without a terminal and without --yes it never asks. */
+    protected function confirmed(InputInterface $input, OutputInterface $output, string $question): bool
+    {
+        if ($input->getOption('yes')) {
+            return true;
+        }
+        $stream = $input instanceof StreamableInputInterface ? $input->getStream() : null;
+        if (!$input->isInteractive() || ($stream === null && !stream_isatty(STDIN))) {
+            self::stderr($output)->writeln('Refused: add --yes, or run this from a terminal and type yes. Nothing was changed.');
+
+            return false;
+        }
+        $output->write($question);
+        if (self::stdinLine($input) !== 'yes') {
+            $output->writeln('Not confirmed. Nothing was changed.');
+
+            return false;
+        }
+
+        return true;
+    }
+
     /** One line from stdin without its line ending; null at the end of input. Secrets arrive this way, never on argv. */
     protected static function stdinLine(InputInterface $input): ?string
     {

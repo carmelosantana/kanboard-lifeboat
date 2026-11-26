@@ -6,7 +6,7 @@ use Kanboard\Plugin\Lifeboat\Controller\LifeboatStatusController;
 use Kanboard\Plugin\Lifeboat\Plugin;
 
 /**
- * Every Lifeboat route (plan Task 13; constraints: app admin plus CSRF everywhere, POST for state changes). The
+ * Every Lifeboat route (plan Tasks 13 and 19; constraints: app admin plus CSRF everywhere, POST for state changes). The
  * access map is what Kanboard's middleware enforces; each action also checks app admin itself, so removing that
  * check from any one action fails testEveryRouteRequiresAdmin.
  */
@@ -23,11 +23,85 @@ class ControllerAccessTest extends LifeboatControllerCase
         'lifeboat/restore/upload' => ['LifeboatController', 'upload', 'POST'],
         'lifeboat/restore/preflight' => ['LifeboatController', 'preflight', 'POST'],
         'lifeboat/restore/run' => ['LifeboatController', 'run', 'POST'],
+        'lifeboat/move' => ['LifeboatController', 'move', 'GET'],
+        'lifeboat/move/check' => ['LifeboatController', 'moveCheck', 'POST'],
+        'lifeboat/move/run' => ['LifeboatController', 'moveRun', 'POST'],
         'lifeboat/key' => ['LifeboatController', 'key', 'GET'],
         'lifeboat/status' => ['LifeboatStatusController', 'status', 'GET'],
         'lifeboat/cancel' => ['LifeboatStatusController', 'cancel', 'POST'],
         'lifeboat/unlock' => ['LifeboatStatusController', 'unlock', 'POST'],
     ];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // A move's SQLite target is created in DATA_DIR (ruling R42): this test's own directory.
+        $this->container['lifeboatEnv']->data = $this->base;
+        $this->container['lifeboatEnv']->pluginList = [];
+    }
+
+    private const MOVE_TARGET = ['driver' => 'sqlite', 'filename' => 'moved.sqlite'];
+
+    private function moveIdentity(string $name = 'moved.sqlite'): string
+    {
+        return 'sqlite:'.realpath($this->base).'/'.$name;
+    }
+
+    public function testWizardRequiresReauth(): void
+    {
+        $post = self::MOVE_TARGET + ['identity' => $this->moveIdentity(), 'lease' => '1'];
+        foreach (['wrong' => ['secret' => 'not the password'], 'missing' => []] as $case => $secret) {
+            [, , $out] = $this->ui('moveRun', [], $post + $secret + ['csrf_token' => $this->csrf()]);
+            $this->assertStringContainsString('could not be confirmed', $out, $case);
+            $this->assertSame([], LifeboatTestController::$finished, $case);
+            $this->assertFileDoesNotExist($this->base.'/moved.sqlite', $case);
+            $this->assertFalse($this->container['lifeboatLease']->held(), $case);
+        }
+        $this->assertSame(['reauth fail', 'reauth fail'], array_map(fn ($r) => $r['action'].' '.$r['outcome'], $this->logRows()), 'no move was tried');
+
+        // An admin with neither a local password nor 2FA moves from the command line only (Decision 15).
+        $this->container['db']->table('users')->eq('id', $this->adminId)->update(['is_ldap_user' => 1]);
+        [, , $out] = $this->ui('moveRun', [], $post + ['secret' => self::PASSWORD, 'csrf_token' => $this->csrf()]);
+        $this->assertStringContainsString('command line only', $out);
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+
+        $this->container['db']->table('users')->eq('id', $this->adminId)->update(['is_ldap_user' => 0]);
+        $this->ui('moveRun', [], $post + ['secret' => self::PASSWORD, 'csrf_token' => $this->csrf()]);
+        $this->assertCount(1, LifeboatTestController::$finished, 'with re-auth the move runs');
+        $this->assertSame('done', $this->container['lifeboatProgress']->read('move')['state']);
+    }
+
+    public function testTargetNotPersisted(): void
+    {
+        // Ruling R45 and the brief: the target's settings live in the request only. The host has no pdo_mysql, so
+        // the MySQL target fails to connect, at the check and again in a run; the SQLite one moves.
+        $mysql = ['driver' => 'mysql', 'hostname' => 'db.lb-secret-host.test', 'port' => '3306', 'database' => 'lbsecretdb', 'username' => 'lbsecretuser', 'password' => 'Pa55-lb-secret'];
+        $sqlite = ['driver' => 'sqlite', 'filename' => 'lb-secret-target.sqlite'];
+        $secrets = ['db.lb-secret-host.test', 'Pa55-lb-secret', 'lbsecretdb', 'lbsecretuser', 'lb-secret-target', $this->moveIdentity('lb-secret-target.sqlite')];
+
+        $this->ui('moveCheck', [], $mysql + ['csrf_token' => $this->csrf()]);
+        $this->ui('moveRun', [], $mysql + ['identity' => 'mysql:lb-secret-identity', 'lease' => '1', 'secret' => self::PASSWORD, 'csrf_token' => $this->csrf()]);
+        [, , $out] = $this->ui('moveCheck', [], $sqlite + ['csrf_token' => $this->csrf()]);
+        $this->assertStringContainsString($secrets[5], $out, 'the identity is shown to the admin');
+        $this->ui('moveRun', [], $sqlite + ['identity' => $secrets[5], 'lease' => '1', 'secret' => self::PASSWORD, 'csrf_token' => $this->csrf()]);
+
+        $this->assertSame('done', $this->container['lifeboatProgress']->read('move')['state'], 'the SQLite move ran');
+        $actions = array_map(fn ($r) => $r['action'].' '.$r['outcome'], $this->logRows());
+        $this->assertContains('migrate fail', $actions);
+        $this->assertContains('migrate ok', $actions);
+
+        $stored = json_encode($this->container['db']->table('lifeboat_settings')->findAll())
+            .json_encode($this->logRows())
+            .json_encode($this->log->lines)
+            .json_encode($_SESSION);
+        foreach ($this->filesUnderRoot() as $file) {
+            $stored .= (string) file_get_contents($file);
+        }
+        foreach ($secrets as $secret) {
+            $this->assertStringNotContainsString($secret, $stored);
+        }
+        $this->assertStringNotContainsString('lb-secret-identity', $stored);
+    }
 
     public static function routes(): array
     {
@@ -67,6 +141,7 @@ class ControllerAccessTest extends LifeboatControllerCase
             'log' => count($this->logRows()),
             'files' => array_map(fn ($f) => substr($f, strlen($this->root)), $this->filesUnderRoot()),
             'lease' => $this->container['lifeboatLease']->held(),
+            'move target' => file_exists($this->base.'/moved.sqlite'),
         ];
     }
 
@@ -80,6 +155,8 @@ class ControllerAccessTest extends LifeboatControllerCase
             'preflight' => ['post' => ['source' => 'a'.$archive]],
             'run' => ['post' => ['source' => 'a'.$archive, 'confirm' => 'RESTORE', 'secret' => self::PASSWORD]],
             'key' => ['post' => ['secret' => self::PASSWORD]],
+            'moveCheck' => ['post' => self::MOVE_TARGET],
+            'moveRun' => ['post' => self::MOVE_TARGET + ['identity' => $this->moveIdentity(), 'lease' => '1', 'secret' => self::PASSWORD]],
             'unlock' => ['post' => ['code' => str_repeat('Z', 20)]],
             default => ['post' => []],
         };

@@ -94,8 +94,22 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
 
 ## Moving to another database engine
 
-Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any direction. The wizard and
-`./cli lifeboat:migrate` come with the move's screens; this section describes what the move does.
+Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any direction: from **Settings →
+Lifeboat → Move database**, or with `./cli lifeboat:migrate`.
+
+- **The wizard.** Enter the target, check it, confirm the identity Lifeboat shows, type your password (or a 2FA
+  code) and choose whether to take the maintenance lease. The target's password is never filled back into a
+  page: you type it again at the confirmation. Like a web restore, the web move needs PHP-FPM or LiteSpeed, and
+  `define('LIFEBOAT_WEB_RESTORE', false)` turns it off. A web request is subject to the server's time limit: for
+  a large Kanboard, use the command line. A MySQL target that needs SSL files is for the command line too.
+- **The command line.** `./cli lifeboat:migrate [--target-file=<path>] [--no-lease] [--yes]` reads the target as
+  JSON (`driver`, `hostname`, `port`, `username`, `password`, `database`, `filename`, and for MySQL `ssl_key`,
+  `ssl_cert`, `ssl_ca`) from a mode-0600 file, from stdin, or from prompts at a terminal (the password hidden).
+  There is no option for a URL or DSN, which would end up in shell history. It prints the target's identity,
+  asks you to confirm unless `--yes`, prints the unlock code to stderr when the lease is taken, and prints the
+  config lines at the end. Errors print as `error: <code>` and a sentence, never the database server's message.
+- **What is kept.** The target's settings and identity are shown to you and kept nowhere: not in the session,
+  the database, the progress file or the log.
 
 - **The target.** For MySQL or Postgres, an empty database you created, with its host, port, name, user and
   password (and for MySQL only, the SSL key, certificate and CA files: Kanboard connects to Postgres without

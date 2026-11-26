@@ -9,7 +9,6 @@ use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
-use Symfony\Component\Console\Input\StreamableInputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
@@ -97,7 +96,7 @@ class RestoreCommand extends BaseCommand
 
             return self::EXIT_REFUSED;
         }
-        if (!$this->confirmed($input, $output)) {
+        if (!$this->confirmed($input, $output, 'Type yes to restore this archive: ')) {
             return self::EXIT_REFUSED;
         }
 
@@ -198,28 +197,6 @@ class RestoreCommand extends BaseCommand
             }
             $output->writeln('To skip them, add --ack-skip='.self::text(implode(',', array_map('strval', array_keys($r['unowned_tables'])))));
         }
-    }
-
-    /** --yes, or `yes` typed at a terminal. Without a terminal and without --yes it never asks. */
-    private function confirmed(InputInterface $input, OutputInterface $output): bool
-    {
-        if ($input->getOption('yes')) {
-            return true;
-        }
-        $stream = $input instanceof StreamableInputInterface ? $input->getStream() : null;
-        if (!$input->isInteractive() || ($stream === null && !stream_isatty(STDIN))) {
-            self::stderr($output)->writeln('Refused: add --yes, or run this from a terminal and type yes. Nothing was changed.');
-
-            return false;
-        }
-        $output->write('Type yes to restore this archive: ');
-        if (self::stdinLine($input) !== 'yes') {
-            $output->writeln('Not confirmed. Nothing was changed.');
-
-            return false;
-        }
-
-        return true;
     }
 
     /**

@@ -2,9 +2,10 @@
  * Lifeboat (Settings → Lifeboat). No inline script anywhere (Kanboard's CSP); everything binds here.
  *  - form.lifeboat-action: posted with fetch; the step list polls the status endpoint every 2 s meanwhile, and
  *    the page follows Kanboard's X-Ajax-Redirect when the post answers.
- *  - ol.lifeboat-steps[data-op=restore] (the restore's progress page): polls status until the restore is done or
- *    failed, the session ends (a restore ends every session, so status stops answering JSON), or the run is
- *    gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
+ *  - ol.lifeboat-steps[data-op=restore|move] (the restore's or the move's progress page): polls status until the
+ *    run is done or failed, the session ends (a restore ends every session, so status stops answering JSON), or
+ *    the run is gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
+ *    A move's config lines (.lifeboat-on-done) are shown once it is done.
  *  - form[data-lifeboat-confirm]: asks before submitting.
  */
 (function () {
@@ -28,10 +29,10 @@
             }
         });
         var message = list.parentNode.querySelector('.lifeboat-progress-message');
-        if (message && progress.state === 'failed') {
-            var lines = [progress.message || ''];
-            var detail = progress.detail || {};
-            ['database', 'lease'].forEach(function (key) {
+        var detail = progress.detail || {};
+        if (message && (progress.state === 'failed' || (progress.state === 'done' && Object.keys(detail).length > 0))) {
+            var lines = progress.state === 'failed' ? [progress.message || ''] : [];
+            ['database', 'lease', 'target'].forEach(function (key) {
                 var text = detail[key] && list.getAttribute('data-msg-' + key + '-' + detail[key]);
                 if (text) {
                     lines.push(text);
@@ -123,12 +124,17 @@
             });
     });
 
-    function restorePage() {
-        var list = document.querySelector('ol.lifeboat-steps[data-op="restore"]');
+    function progressPage() {
+        var list = document.querySelector('ol.lifeboat-steps[data-op="restore"], ol.lifeboat-steps[data-op="move"]');
         if (!list) {
             return;
         }
-        poll(list, 'restore', function (state) {
+        poll(list, list.getAttribute('data-op'), function (state) {
+            if (state === 'done') {
+                Array.prototype.forEach.call(list.parentNode.querySelectorAll('.lifeboat-on-done'), function (el) {
+                    el.hidden = false;
+                });
+            }
             if (state === 'stopped') {
                 var message = list.parentNode.querySelector('.lifeboat-progress-message');
                 if (message) {
@@ -151,8 +157,8 @@
     }
 
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', restorePage);
+        document.addEventListener('DOMContentLoaded', progressPage);
     } else {
-        restorePage();
+        progressPage();
     }
 })();

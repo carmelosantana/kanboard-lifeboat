@@ -4,6 +4,7 @@ namespace Kanboard\Plugin\Lifeboat;
 use Kanboard\Core\Plugin\Base;
 use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Lifeboat\Console\BackupCommand;
+use Kanboard\Plugin\Lifeboat\Console\MigrateCommand;
 use Kanboard\Plugin\Lifeboat\Console\RestoreCommand;
 use Kanboard\Plugin\Lifeboat\Console\UnlockCommand;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
@@ -69,6 +70,9 @@ class Plugin extends Base
         $this->route->addRoute('lifeboat/restore/upload', 'LifeboatController', 'upload', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore/preflight', 'LifeboatController', 'preflight', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore/run', 'LifeboatController', 'run', 'Lifeboat');
+        $this->route->addRoute('lifeboat/move', 'LifeboatController', 'move', 'Lifeboat');
+        $this->route->addRoute('lifeboat/move/check', 'LifeboatController', 'moveCheck', 'Lifeboat');
+        $this->route->addRoute('lifeboat/move/run', 'LifeboatController', 'moveRun', 'Lifeboat');
         $this->route->addRoute('lifeboat/key', 'LifeboatController', 'key', 'Lifeboat');
         $this->applicationAccessMap->add('LifeboatController', '*', Role::APP_ADMIN);
         $this->hook->on('template:config:sidebar', ['template' => 'Lifeboat:config/sidebar']);
@@ -76,6 +80,7 @@ class Plugin extends Base
         $this->container['cli']->add(new BackupCommand($this->container));
         $this->container['cli']->add(new RestoreCommand($this->container));
         $this->container['cli']->add(new UnlockCommand($this->container));
+        $this->container['cli']->add(new MigrateCommand($this->container));
     }
 
     public function getPluginName(): string        { return 'Lifeboat'; }
