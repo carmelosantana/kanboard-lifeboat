@@ -969,7 +969,7 @@ class ConsoleTest extends LifeboatTestCase
         $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
 
         $this->assertSame(1, $t->getStatusCode());
-        $this->assertStringContainsString("\nerror: invalid_utf8\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('invalid_utf8', ['op' => 'move'])."\n  tasks, row 1 in read order\n", $t->getErrorOutput());
+        $this->assertStringContainsString("\nerror: invalid_utf8\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('invalid_utf8', ['op' => 'move'])."\n  tasks.title, row id 1\n", $t->getErrorOutput());
         $all = $t->getErrorOutput().$t->getDisplay().json_encode($this->logRows());
         $this->assertStringNotContainsString('lb-secret-value', $all);
         foreach (['archive', 'restore'] as $word) {

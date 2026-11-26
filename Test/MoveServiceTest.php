@@ -375,6 +375,27 @@ class MoveServiceTest extends LifeboatTestCase
         $this->assertFalse($this->container['lifeboatLease']->held());
     }
 
+    public function testInvalidUtf8InTheSourceIsNamedByColumnAndId(): void
+    {
+        // Final review I2 / ruling R52: the snapshot's hash pass meets it first; the refusal reads as the
+        // pre-flight's finding (table, column, integer id), never the value.
+        $this->assertSame(2, $this->container['taskCreationModel']->create(['title' => 'second', 'project_id' => 1]));
+        $this->source()->prepare('UPDATE tasks SET description = ? WHERE id = 2')->execute(["lb-secret-value\xff"]);
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $failure = null;
+
+        $e = self::assertCode('invalid_utf8', function () use ($identity, &$failure): void {
+            $this->service()->run(self::TARGET, $identity, true, 1, null, null, function (array $d) use (&$failure): void {
+                $failure = $d;
+            });
+        });
+
+        $this->assertSame(['findings' => [['code' => 'invalid_utf8', 'table' => 'tasks', 'column' => 'description', 'id' => 2]], 'truncated' => false], $e->context());
+        $this->assertSame(['tasks.description, row id 2'], \Kanboard\Plugin\Lifeboat\Model\ErrorText::details($e));
+        $this->assertSame('snapshot', $failure['phase']);
+        $this->assertStringNotContainsString('lb-secret-value', json_encode($e->context()).json_encode($this->logRows()));
+    }
+
     public function testFailureAfterTheBuildLeavesTheTargetAsItIs(): void
     {
         // A plugin migration that fails part-way: the core schema is already built on the target.

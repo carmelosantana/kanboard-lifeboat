@@ -584,7 +584,7 @@ class MoveService extends Base
                 try {
                     $hasher->add($row);
                 } catch (\JsonException) {
-                    throw new LifeboatException('invalid_utf8', ['table' => $name, 'row' => $hasher->rows() + 1]);
+                    throw self::invalidUtf8($t, $row, $hasher->rows() + 1);
                 }
             }
             $tables[] = ['name' => $name, 'rows' => $hasher->rows(), 'sha256' => $hasher->digest(), 'columns' => $columns, 'float_precision' => $precision];
@@ -593,6 +593,27 @@ class MoveService extends Base
         $manifest = new Manifest(bin2hex(random_bytes(16)), time(), $this->env()->kanboardVersion(), $sourceEngine, $plugins, $tables, [], false);
 
         return [$manifest, $info];
+    }
+
+    /**
+     * Final review I2 / ruling R52: a row the hash pass cannot encode, as the pre-flight's invalid_utf8 finding
+     * {code, table, column, id} (the id only for one integer key, as ValueChecks), never the value. A row with no
+     * such column (nothing else should fail to encode) keeps the table and its read-order row.
+     *
+     * @param array<string, int|string|null> $row
+     */
+    private static function invalidUtf8(TableInfo $t, array $row, int $ordinal): LifeboatException
+    {
+        $key = $t->intPrimaryKey ? $t->primaryKey[0] : null;
+        foreach ($row as $column => $value) {
+            if (is_string($value) && !mb_check_encoding($value, 'UTF-8')) {
+                $id = $key !== null && is_int($row[$key] ?? null) ? $row[$key] : null;
+
+                return new LifeboatException('invalid_utf8', ['findings' => [['code' => 'invalid_utf8', 'table' => $t->name, 'column' => (string) $column, 'id' => $id]], 'truncated' => false]);
+            }
+        }
+
+        return new LifeboatException('invalid_utf8', ['table' => $t->name, 'row' => $ordinal]);
     }
 
     /** @return \Generator<int, array<string, int|string|null>> */
