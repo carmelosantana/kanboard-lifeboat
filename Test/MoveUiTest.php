@@ -291,7 +291,7 @@ class MoveUiTest extends LifeboatControllerCase
         $progress = $this->container['lifeboatProgress']->read('move');
         $rows = $this->logRows();
         $this->assertSame(['failed', 'invalid_utf8'], [$progress['state'], json_decode((string) end($rows)['detail'], true)['code']]);
-        $this->assertSame(['tasks, row 1 in read order'], $progress['lines']);
+        $this->assertSame(['tasks.title, row id 1'], $progress['lines']);
         $this->assertSame(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('invalid_utf8', ['op' => 'move']), $progress['message']);
         self::assertMoveWording($progress['message']);
         $all = $out.json_encode($progress).json_encode($this->logRows()).json_encode($this->log->lines);
