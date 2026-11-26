@@ -20,10 +20,17 @@ Moves between database engines, and restores across them.
   names the table, column and row id of each problem: values longer than the column (`length_exceeded`, also for
   trailing spaces a MySQL CHAR would drop and floats a 4-byte column cannot hold), NUL bytes for Postgres
   (`nul_in_text`), invalid UTF-8 (`invalid_utf8`) and values MySQL would treat as duplicates by letter case
-  (`duplicate_casefold`). Nothing is ever shortened or stripped. Sequences are reset after the copy.
+  (`duplicate_casefold`). On a MySQL or Postgres target it also refuses text in a number column (`length_exceeded`,
+  reasons `not_integer` and `not_number`). No value is ever shortened or stripped. Sequences are reset after the
+  copy.
 - Floats in a 4-byte column (MySQL FLOAT, Postgres real) are compared at single precision, and the report lists
   those columns.
 - A failed move whose lease cannot be released says so on the page and in the CLI, with how to unlock.
+- The move lists the columns the target has no place for (such as SQLite's legacy `users.is_admin`) under
+  "Columns not copied", on the page and in the CLI.
+- A move refuses a source table no installed plugin owns (`table_unowned`) before it takes the lease or builds
+  anything, and names the table. A move's refusals name the table, column and row id, invalid UTF-8 found while
+  the snapshot is read included, and a schema file Lifeboat will not load names its plugin.
 - Fixed: backups of a MySQL/MariaDB Kanboard read FLOAT columns at 6 significant digits, so 0.1.0 archives from
   MySQL may hold those values rounded (Kanboard's own values, such as hours, rarely have more digits). Postgres
   connections now read `real` and `double precision` at full precision too.
