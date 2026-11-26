@@ -1043,4 +1043,16 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertStringContainsString('in 2.5 s.', $t->getDisplay());
         $this->assertStringContainsString("Columns compared at single precision (4-byte floats):\n  subtask_time_tracking: time_spent\n  tasks: time_estimated, time_spent\n", $t->getDisplay());
     }
+
+    public function testMigrateReportListsTheColumnsNotCopied(): void
+    {
+        // Final review M1 / ruling R35: columns the target has no place for are shown, never dropped silently.
+        $this->container['db']->getConnection()->exec('ALTER TABLE tasks ADD COLUMN lb_legacy_note TEXT');
+        $this->container['db']->getConnection()->exec("UPDATE tasks SET lb_legacy_note = 'kept in the source'");
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(0, $t->getStatusCode(), $t->getErrorOutput());
+        $this->assertStringContainsString("Columns not copied (the target has no such column):\n  tasks: lb_legacy_note\n", $t->getDisplay());
+    }
 }

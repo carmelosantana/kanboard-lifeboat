@@ -10,7 +10,7 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
  * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
  * worded, never a raw exception message) and the outcome keys `database` and `lease` (restore), `lease` and
  * `target` (a move's target state), and the rows a refusal names (`lines`: table, column, id). A finished move adds
- * how long it took (`seconds`) and its single-precision columns (`lines`). Never a secret, a path, a host, a token or
+ * how long it took (`seconds`), its single-precision columns (`lines`) and the columns it did not copy (`dropped`). Never a secret, a path, a host, a token or
  * the unlock code.
  */
 final class Progress
@@ -53,8 +53,9 @@ final class Progress
      * @param list<string> $lines the rows a refusal is about (ErrorText::details: identifiers, never a value), or
      *     a finished move's single-precision columns, at most MAX_LINES of at most 200 characters each
      * @param ?int $seconds how long a finished run took
+     * @param list<string> $dropped a finished move's columns not copied ("table: a, b"; ruling R35), as $lines
      */
-    public function finish(string $op, string $state, ?string $message = null, array $detail = [], array $lines = [], ?int $seconds = null): void
+    public function finish(string $op, string $state, ?string $message = null, array $detail = [], array $lines = [], ?int $seconds = null, array $dropped = []): void
     {
         if (!in_array($state, self::STATES, true) || $state === 'running') {
             throw new \InvalidArgumentException('Unknown progress state');
@@ -72,9 +73,11 @@ final class Progress
         if ($kept !== []) {
             $data['detail'] = $kept;
         }
-        $lines = array_slice(array_values(array_filter($lines, 'is_string')), 0, self::MAX_LINES);
-        if ($lines !== []) {
-            $data['lines'] = array_map(fn (string $l) => mb_substr($l, 0, 200), $lines);
+        foreach (['lines' => $lines, 'dropped' => $dropped] as $key => $list) {
+            $list = array_slice(array_values(array_filter($list, 'is_string')), 0, self::MAX_LINES);
+            if ($list !== []) {
+                $data[$key] = array_map(fn (string $l) => mb_substr($l, 0, 200), $list);
+            }
         }
         if ($seconds !== null) {
             $data['seconds'] = max(0, $seconds);

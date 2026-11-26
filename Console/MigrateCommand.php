@@ -243,6 +243,13 @@ class MigrateCommand extends BaseCommand
                 $output->writeln('  '.self::text($line));
             }
         }
+        if ($report->preflight->droppedColumns !== []) {
+            // Ruling R35: columns the target has no place for are listed, never dropped silently.
+            $output->writeln(e('Columns not copied (the target has no such column):'));
+            foreach (PreflightReport::columnLines($report->preflight->droppedColumns) as $line) {
+                $output->writeln('  '.self::text($line));
+            }
+        }
         $output->writeln('');
         $output->writeln(e('To switch, put these lines in config.php (the password where it says <password>):'));
         foreach ($report->configLines['config'] as $line) {

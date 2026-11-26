@@ -314,6 +314,17 @@ class MoveUiTest extends LifeboatControllerCase
         self::assertMoveWording(strip_tags(substr($out, (int) strpos($out, 'lifeboat-error'), 2000)));
     }
 
+    public function testDoneOfARealMoveListsItsDroppedColumns(): void
+    {
+        // Final review M1: a column the target lacks (here one only the source has) reaches the done page's list.
+        $this->container['db']->getConnection()->exec('ALTER TABLE tasks ADD COLUMN lb_legacy_note TEXT');
+
+        $this->runMove(self::TARGET + ['identity' => $this->identity(), 'secret' => self::PASSWORD]);
+
+        $progress = $this->container['lifeboatProgress']->read('move');
+        $this->assertSame(['done', ['tasks: lb_legacy_note']], [$progress['state'], $progress['dropped'] ?? null]);
+    }
+
     public function testDoneShowsHowLongItTookAndTheSinglePrecisionColumns(): void
     {
         // Task 19 review M2: spec Flows → Move step 3 (how long it took) and Decision 13 (the columns affected).
@@ -323,7 +334,7 @@ class MoveUiTest extends LifeboatControllerCase
             {
                 $onPhase('target');
                 $onPhase('snapshot');
-                $preflight = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], [], [], [], false, [], [], ['tasks' => ['time_estimated', 'time_spent']]);
+                $preflight = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], [], [], [], false, ['users' => ['is_admin', 'is_project_admin']], [], ['tasks' => ['time_estimated', 'time_spent']]);
 
                 return new \Kanboard\Plugin\Lifeboat\Model\MoveReport('sqlite', 'mysql', ['tasks'], 12.6, $this->configLines($targetSettings), [], $lease, $preflight);
             }
@@ -335,6 +346,9 @@ class MoveUiTest extends LifeboatControllerCase
         $this->assertSame(['done', 13, ['tasks: time_estimated, time_spent']], [$progress['state'], $progress['seconds'] ?? null, $progress['lines'] ?? null]);
         $this->assertStringContainsString('lifeboat-elapsed', $out, 'the page has a place for the time');
         $this->assertStringContainsString('lifeboat-single-columns', $out, 'and for the columns');
+        // Final review M1 / ruling R35: the columns the target has no place for, in a list of their own.
+        $this->assertSame(['users: is_admin, is_project_admin'], $progress['dropped'] ?? null);
+        $this->assertMatchesRegularExpression('/<div class="lifeboat-dropped-columns" hidden>\s*<p>Columns not copied \(the target has no such column\):<\/p>\s*<ul><\/ul>/', $out);
     }
 
     public function testStuckLeaseAfterAFailedMoveIsShown(): void

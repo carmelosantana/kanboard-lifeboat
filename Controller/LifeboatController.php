@@ -509,8 +509,9 @@ class LifeboatController extends BaseController
             );
             unset($settings);
             $held = in_array('lease_not_released', $report->warnings, true);
-            // Spec: Flows → Move step 3 (how long it took) and Decision 13 (the single-precision columns).
-            $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : [], PreflightReport::columnLines($report->preflight->singleColumns), (int) round($report->elapsedSeconds)));
+            // Spec: Flows → Move step 3 (how long it took), Decision 13 (the single-precision columns) and ruling
+            // R35 (the columns not copied).
+            $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : [], PreflightReport::columnLines($report->preflight->singleColumns), (int) round($report->elapsedSeconds), PreflightReport::columnLines($report->preflight->droppedColumns)));
         } catch (\Throwable $e) {
             unset($settings);
             $message = $e instanceof \InvalidArgumentException ? ErrorText::moveSettings() : ErrorText::of($e, 'move');

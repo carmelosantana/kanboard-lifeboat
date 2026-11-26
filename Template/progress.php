@@ -4,7 +4,8 @@
  * carries the one-time unlock code ($code), which exists only in this response; a move without the lease has none.
  * lifeboat.js polls the status endpoint and marks the steps ($steps: RESTORE_STEPS or MOVE_STEPS ids). A move's
  * config lines ($config_lines) are in the page from the start, hidden until the progress says done: they are never
- * stored anywhere. Once done, lifeboat.js fills in how long it took and the single-precision columns. When the
+ * stored anywhere. Once done, lifeboat.js fills in how long it took, the single-precision columns and the columns
+ * not copied. When the
  * status poll stops answering, .lifeboat-on-gone says what that means for this operation.
  */
 $op ??= 'restore';
@@ -69,6 +70,10 @@ $messages = $move ? [
     <span class="lifeboat-elapsed" data-msg="<?= $this->text->e(t('It took %s seconds.', '{seconds}')) ?>"></span></p>
     <div class="lifeboat-single-columns" hidden>
         <p><?= $this->text->e(t('Columns compared at single precision (4-byte floats):')) ?></p>
+        <ul></ul>
+    </div>
+    <div class="lifeboat-dropped-columns" hidden>
+        <p><?= $this->text->e(t('Columns not copied (the target has no such column):')) ?></p>
         <ul></ul>
     </div>
     <p><?= $this->text->e(t('To switch, put these lines in config.php (the password where it says <password>):')) ?></p>
