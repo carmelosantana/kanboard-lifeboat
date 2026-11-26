@@ -104,13 +104,21 @@ final class Preflight
             $checks[] = $this->caseFold($plan);
         }
         if ($crossEngine) {
-            array_push($checks, ...$this->values($plan, $env->driver()));
+            array_push($checks, ...$this->values($plan, $env->driver(), $m->sourceEngine));
         }
         if ($this->exposed !== null && self::inside($env->filesDir(), $env->rootDir())) {
             $exposed = ($this->exposed)();
             $checks[] = $exposed === null
                 ? ['id' => 'files_in_webroot_unknown', 'ok' => false, 'detail' => ['level' => 'warning']]
                 : ['id' => 'files_in_webroot', 'ok' => !$exposed, 'detail' => ['level' => 'warning']];
+        }
+
+        $single = [];
+        foreach ($plan->floatPrecision as $table => $columns) {
+            $names = array_keys(array_filter($columns, fn (string $p) => $p === 'single'));
+            if ($names !== []) {
+                $single[$table] = $names;
+            }
         }
 
         return new PreflightReport($checks, $unowned, $admins, $tokenUsers, $credentials, $noUsableAdmin, $plan->droppedColumns, [
@@ -120,7 +128,7 @@ final class Preflight
             'source_engine' => $m->sourceEngine,
             'includes_files' => $m->includesFiles,
             'files' => count($m->files),
-        ]);
+        ], $single);
     }
 
     /** @return list<string> the archive plugins with tables that were checked against the target */
@@ -263,24 +271,28 @@ final class Preflight
 
     /**
      * The cross-engine value scan over every planned table: one check per code the target can raise, each listing
-     * at most ValueChecks::LIMIT findings.
+     * at most ValueChecks::LIMIT findings, with `truncated` true when there were more.
      *
      * @return list<array{id: string, ok: bool, detail: array}>
      */
-    private function values(CopyPlan $plan, string $engine): array
+    private function values(CopyPlan $plan, string $engine, string $sourceEngine): array
     {
         $codes = $engine === 'postgres' ? ['length_exceeded', 'nul_in_text', 'invalid_utf8'] : ['length_exceeded', 'invalid_utf8'];
         $found = array_fill_keys($codes, []);
+        $truncated = array_fill_keys($codes, false);
         foreach ($plan->tables as $table) {
-            foreach (ValueChecks::scan($plan->info[$table], ($this->rowsFor)($table), $engine) as $finding) {
+            // One more than the list keeps, so a cut-off list is told from one of exactly LIMIT.
+            foreach (ValueChecks::scan($plan->info[$table], ($this->rowsFor)($table), $engine, $sourceEngine, ValueChecks::LIMIT + 1) as $finding) {
                 if (count($found[$finding['code']]) < ValueChecks::LIMIT) {
                     $found[$finding['code']][] = $finding;
+                } else {
+                    $truncated[$finding['code']] = true;
                 }
             }
         }
         $checks = [];
         foreach ($found as $code => $findings) {
-            $checks[] = ['id' => $code, 'ok' => $findings === [], 'detail' => $findings === [] ? [] : ['findings' => $findings]];
+            $checks[] = ['id' => $code, 'ok' => $findings === [], 'detail' => $findings === [] ? [] : ['findings' => $findings, 'truncated' => $truncated[$code]]];
         }
 
         return $checks;

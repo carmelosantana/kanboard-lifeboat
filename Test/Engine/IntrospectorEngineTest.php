@@ -44,6 +44,17 @@ class IntrospectorEngineTest extends TestCase
         $this->assertNull($tasks->columns['title']['float']);
     }
 
+    public function testFixedCharOnMysqlAndPostgresOnly(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $engine = EngineFixture::engine();
+        $currencies = (new Introspector(EngineFixture::fresh($engine)))->table('currencies');
+
+        // currencies.currency is CHAR(3) on MySQL and Postgres, TEXT on SQLite.
+        $this->assertSame($engine !== 'sqlite', $currencies->columns['currency']['fixed']);
+        $this->assertFalse($currencies->columns['rate']['fixed']);
+    }
+
     public function testIntColumnsOnEveryEngine(): void
     {
         EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);

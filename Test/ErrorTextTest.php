@@ -34,6 +34,14 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringContainsString('15 minutes', $throttled);
     }
 
+    public function testVersionMismatchNoLongerNamesTheEngine(): void
+    {
+        // Task 17 lifted the engine refusal: version_mismatch is about the Kanboard version only (review M2).
+        $text = ErrorText::code('version_mismatch');
+        $this->assertStringContainsString('Kanboard version', $text);
+        $this->assertStringNotContainsString('engine', $text);
+    }
+
     public function testDiskSpaceSaysWhere(): void
     {
         $this->assertStringContainsString('tmp', ErrorText::code('disk_space', ['where' => 'tmp']));

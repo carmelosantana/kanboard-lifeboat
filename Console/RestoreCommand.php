@@ -177,6 +177,13 @@ class RestoreCommand extends BaseCommand
                 $output->writeln('  '.self::text((string) $table).': '.implode(', ', array_map(fn ($c) => self::text((string) $c), $columns)));
             }
         }
+        if ($r['single_precision_columns'] !== []) {
+            // Decision 13: floats there are compared at a 4-byte float's precision.
+            $output->writeln(e('Columns compared at single precision (4-byte floats):'));
+            foreach ($r['single_precision_columns'] as $table => $columns) {
+                $output->writeln('  '.self::text((string) $table).': '.implode(', ', array_map(fn ($c) => self::text((string) $c), $columns)));
+            }
+        }
         if ($report->noUsableAdmin) {
             $output->writeln(e('The archive has no active admin with a local password. After the restore you may not be able to log in with a password.'));
         }

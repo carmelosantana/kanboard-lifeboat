@@ -77,6 +77,9 @@ final class Introspector
         foreach ($columns as &$column) {
             // A boolean is written as 0/1 too: Postgres boolean, and SQLite BOOLEAN (NUMERIC affinity, stores 0/1).
             $column['int'] = $this->isInteger($column['type']) || in_array($column['type'], ['boolean', 'bool'], true);
+            // Fixed-length CHAR(n), whose trailing spaces the engine treats as padding: Postgres pads to n, MySQL
+            // strips them. SQLite stores a CHAR value as given, so there they are data (ruling R48).
+            $column['fixed'] = ($this->driver === 'postgres' && $column['type'] === 'character') || ($this->driver === 'mysql' && $column['type'] === 'char');
         }
         unset($column);
         $intPrimaryKey = count($primaryKey) === 1 && $this->isInteger($columns[$primaryKey[0]]['type']);

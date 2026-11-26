@@ -13,8 +13,9 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  *   writes them as digits)
  * - NULL: null
  * - float columns: a string, Normaliser::float() at the column's precision
- * - fixed-length CHAR(n) columns (isFixedChar()): a string without its trailing spaces, which are padding there
- *   (Postgres pads 'en' to 'en   ', MySQL strips them, SQLite keeps what it was given)
+ * - fixed-length CHAR(n) columns on MySQL and Postgres (TableInfo's `fixed` flag): a string without its trailing
+ *   spaces, which are padding there (Postgres pads 'en' to 'en   ', MySQL strips them). Never on SQLite, which
+ *   keeps what it was given (ruling R48).
  * - everything else: a string
  *
  * A value that doesn't fit its column (SQLite stores what it is given: 1.5 or '12a' in an INTEGER column, 'abc'
@@ -48,31 +49,46 @@ final class Normaliser
     }
 
     /**
-     * A float at 7 significant digits ('single', a 4-byte float: MySQL FLOAT, Postgres real) or 15 ('double'),
-     * with -0 written as 0.
+     * A float as text, with -0 written as 0. 'double': 15 significant digits. 'single' (a 4-byte float: MySQL
+     * FLOAT, Postgres real): the value is rounded to a float32 first, once, and written as the shortest decimal that
+     * names that same float32 (at most 9 digits), so the archive's double and the float32 the target stored from it
+     * write alike. Rounding the double straight to 7 digits did not (review I1): 1.1234565 gave 1.123457, its
+     * float32 1.123456. Re-applying it to its own output gives the same text.
      */
     public static function float(int|float|string $v, string $precision): string
     {
-        $format = match ($precision) {
-            'single' => '%.7g',
-            'double' => '%.15g',
+        $s = match ($precision) {
+            'single' => self::single((float) $v),
+            'double' => sprintf('%.15g', (float) $v),
             default => throw new InvalidArgumentException('Precision is single or double'),
         };
-        $s = sprintf($format, (float) $v);
 
         return $s === '-0' ? '0' : $s;
     }
 
     /**
-     * True for a fixed-length character type as the Introspector names it: Postgres `character` (bpchar), MySQL
-     * and SQLite `char`. Not VARCHAR, whose trailing spaces are data.
+     * The fewest significant digits (up to 9, which always round-trips a float32) that read back as the same
+     * float32, but never fewer than the integer part's digits, so 466880 stays 466880 rather than %g's 4.6688e+5.
      */
-    public static function isFixedChar(string $type): bool
+    private static function single(float $v): string
     {
-        return in_array($type, ['character', 'char', 'bpchar', 'nchar'], true);
+        $f = self::float32($v);
+        $intDigits = $f == 0.0 || !is_finite($f) ? 1 : max(1, (int) floor(log10(abs($f))) + 1);
+        for ($digits = 1; $digits < 9; $digits++) {
+            if (self::float32((float) sprintf('%.'.$digits.'g', $f)) === $f) {
+                break;
+            }
+        }
+
+        return sprintf('%.'.min(9, max($digits, $intDigits)).'g', $f);
     }
 
-    /** @param array{type: string, float: ?string, int: bool} $column */
+    private static function float32(float $v): float
+    {
+        return unpack('g', pack('g', $v))[1];
+    }
+
+    /** @param array{type: string, float: ?string, int: bool, fixed?: bool} $column */
     private static function value(mixed $v, array $column): int|string|null
     {
         if ($v === null) {
@@ -92,7 +108,7 @@ final class Normaliser
 
         $text = self::text($v);
 
-        return self::isFixedChar($column['type']) ? rtrim($text, ' ') : $text;
+        return ($column['fixed'] ?? false) ? rtrim($text, ' ') : $text;
     }
 
     private static function text(mixed $v): string

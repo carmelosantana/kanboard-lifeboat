@@ -110,6 +110,7 @@ class IntrospectorTest extends TestCase
                 owner_code VARCHAR(10) REFERENCES owners(code),
                 name VARCHAR(255) NOT NULL,
                 body TEXT,
+                code CHAR(3),
                 ratio REAL,
                 hours NUMERIC DEFAULT 0,
                 project INTEGER, slot INTEGER,
@@ -123,9 +124,11 @@ class IntrospectorTest extends TestCase
         $things = $introspector->table('things');
         $this->assertInstanceOf(TableInfo::class, $things);
         $this->assertSame('things', $things->name);
-        $this->assertSame(['id', 'owner_code', 'name', 'body', 'ratio', 'hours', 'project', 'slot'], array_keys($things->columns));
-        $this->assertSame(['type' => 'varchar', 'length' => 255, 'nullable' => false, 'float' => null, 'int' => false], $things->columns['name']);
-        $this->assertSame(['type' => 'text', 'length' => null, 'nullable' => true, 'float' => null, 'int' => false], $things->columns['body']);
+        $this->assertSame(['id', 'owner_code', 'name', 'body', 'code', 'ratio', 'hours', 'project', 'slot'], array_keys($things->columns));
+        $this->assertSame(['type' => 'varchar', 'length' => 255, 'nullable' => false, 'float' => null, 'int' => false, 'fixed' => false], $things->columns['name']);
+        $this->assertSame(['type' => 'text', 'length' => null, 'nullable' => true, 'float' => null, 'int' => false, 'fixed' => false], $things->columns['body']);
+        // SQLite keeps a CHAR(n) value's trailing spaces: they are data there, never padding (ruling R48).
+        $this->assertSame(['type' => 'char', 'length' => 3, 'nullable' => true, 'float' => null, 'int' => false, 'fixed' => false], $things->columns['code']);
         $this->assertTrue($things->columns['id']['int']);
         $this->assertFalse($things->columns['ratio']['int']);
         $this->assertSame('double', $things->columns['ratio']['float']);

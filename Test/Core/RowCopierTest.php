@@ -4,6 +4,7 @@ use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
 use Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan;
 use Kanboard\Plugin\Lifeboat\Core\Copy\RowCopier;
 use Kanboard\Plugin\Lifeboat\Core\Copy\Verifier;
+use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Core\Policy;
@@ -347,6 +348,28 @@ class RowCopierTest extends TestCase
      * A manifest naming $tables, with B's own columns unless $columns says otherwise. Hashes are placeholders:
      * the plan never reads them.
      */
+    public function testArchiveFromBeforeFloat32FormattingStillVerifies(): void
+    {
+        // Review I1: archives made before the fix wrote a single-precision value at %.7g, and their manifest hash is
+        // over that text. 80074456 in a MySQL FLOAT was written 8.007446e+7; restored, the target holds the float32
+        // of that text, which today writes 80074464, so the manifest hash can never match. The Verifier re-hashes
+        // the archive's rows instead.
+        $this->assertSame('8.007446e+7', sprintf('%.7g', 80074456.0));
+        $this->assertSame('80074464', Normaliser::float('8.007446e+7', 'single'));
+        $rows = [['currency' => 'XTS', 'rate' => '8.007446e+7']];
+        $old = hash('sha256', Normaliser::line($rows[0])."\n");
+        $m = new Manifest(str_repeat('a', 32), 0, '1.2.47', 'mysql', [], [
+            ['name' => 'currencies', 'rows' => 1, 'sha256' => $old, 'columns' => ['currency', 'rate'], 'float_precision' => ['rate' => 'single']],
+        ], [], false);
+        $plan = $this->plan($m);
+        $this->assertSame(['rate' => 'single'], $plan->floatPrecision['currencies']);
+        $rowsFor = fn (string $t) => $rows;
+
+        (new RowCopier($this->b))->replace($plan, $rowsFor, fn () => (new Verifier())->verify($this->b, $plan, $m, $rowsFor));
+
+        $this->assertSame(80074460.0, (float) $this->b->query('SELECT rate FROM currencies')->fetchColumn());
+    }
+
     private function manifest(array $tables, array $columns = [], array $precision = []): Manifest
     {
         $introspector = new Introspector($this->b);

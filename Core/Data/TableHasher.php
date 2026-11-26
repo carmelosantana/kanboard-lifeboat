@@ -27,7 +27,7 @@ final class TableHasher
      * @param string[] $columns the columns to hash; their order doesn't matter (rows are projected by name)
      * @param array<string, string> $floatPrecision column => 'single'|'double', re-applied to that column's value
      * @param list<string> $padded columns compared without trailing spaces: fixed-length CHAR(n) on the target
-     *     (Normaliser::isFixedChar()), where the engine pads or strips them
+     *     (TableInfo's `fixed` flag), where the engine pads or strips them
      */
     public function __construct(array $columns, private readonly array $floatPrecision, array $padded = [])
     {

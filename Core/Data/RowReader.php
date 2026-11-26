@@ -15,9 +15,10 @@ use PDO;
  * or none) it loads the table and sorts in PHP by strcmp of the JSON-encoded normalised key tuple, or of the whole
  * normalised row when there is no key: byte order, so no engine's collation or case folding decides it.
  *
- * MySQL hands a FLOAT column back rounded to 6 significant digits (MariaDB 10.11: 0.123456789 stored as the
- * single 0.12345679 reads 0.123457), fewer than the 7 a single-precision comparison keeps, so a FLOAT column is
- * read as CAST(… AS DOUBLE): the stored single exactly. Every other column is read as it is.
+ * MariaDB hands a FLOAT column back as text rounded to 6 significant digits (10.11: 0.123456789 stored as the
+ * float32 0.12345679 reads 0.123457), less than a float32 holds; MySQL 8 sends the shortest text that round-trips.
+ * So on either a FLOAT column is read as (col + 0E0), a DOUBLE expression holding the stored float32 exactly, which
+ * every MySQL and MariaDB version accepts (CAST(… AS DOUBLE) needs MySQL 8.0.17). Every other column is read as is.
  */
 final class RowReader
 {
@@ -94,7 +95,7 @@ final class RowReader
         yield from array_values($rows);
     }
 
-    /** The select list: `*`, except on MySQL with a FLOAT column, which is read as CAST(… AS DOUBLE). */
+    /** The select list: `*`, except on MySQL with a FLOAT column, which is read as (col + 0E0). */
     private function select(): string
     {
         $singles = $this->driver === 'mysql' ? array_filter($this->t->columns, fn (array $c) => $c['float'] === 'single') : [];
@@ -104,7 +105,7 @@ final class RowReader
         $list = [];
         foreach ($this->t->columns as $name => $column) {
             $q = $this->quote((string) $name);
-            $list[] = isset($singles[$name]) ? "CAST($q AS DOUBLE) AS $q" : $q;
+            $list[] = isset($singles[$name]) ? "($q + 0E0) AS $q" : $q;
         }
 
         return implode(', ', $list);

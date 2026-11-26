@@ -438,6 +438,8 @@ final class EngineFixture
             'currencies' => [
                 ['currency' => 'XTS', 'rate' => 1.23456789],
                 ['currency' => 'ZZ', 'rate' => 0.5],
+                // Across a 7-digit midpoint: the double prints 1.123457 at 7 digits, its float32 1.123456 (review I1).
+                ['currency' => 'XTR', 'rate' => 1.1234565],
             ],
             'comments' => [
                 ['id' => 2147483000, 'task_id' => 2147483000, 'user_id' => 2, 'date_creation' => $t, 'date_modification' => $t,

@@ -23,9 +23,11 @@ use PDO;
  * 2. Per planned table, in insert order: the row count, then the SHA-256 over the plan's columns at the plan's
  *    float precision (single for a column that is single on either side, Decision 13), fixed-length CHAR columns
  *    of the target without trailing spaces (CopyPlan::$padded). Against the manifest's own count and hash when the
- *    plan copies exactly the manifest's columns at its precision with no padded column; otherwise (a dropped
- *    column, a single-precision side, a CHAR column) against the same hash of the archive's rows, which then needs
- *    $rowsFor. A cross-engine restore takes the second path for most tables.
+ *    plan copies exactly the manifest's columns at its precision with no padded and no single-precision column;
+ *    otherwise (a dropped column, a single-precision column, a CHAR column) against the same hash of the archive's
+ *    rows, which then needs $rowsFor. A single column is never checked against the manifest's hash: archives made
+ *    before review I1 wrote single values at %.7g, so their hash would never match today's formatting, while the
+ *    archive's rows re-formatted now always do. A cross-engine restore takes the second path for most tables.
  *
  * Failures are verify_failed {table, id, row, check: orphan|count|hash}, naming the first bad row without any of its
  * values. A primary key can be a secret (password_reset.token, invites' token), so `id` is the key only when it is
@@ -94,7 +96,7 @@ final class Verifier
         }
 
         $meta = $m->table($table);
-        if ($padded === [] && self::sameAsManifest($columns, $precision, $meta)) {
+        if ($padded === [] && !in_array('single', $precision, true) && self::sameAsManifest($columns, $precision, $meta)) {
             [$rows, $sha] = [$meta['rows'], $meta['sha256']];
         } elseif ($rowsFor !== null) {
             $expected = new TableHasher($columns, $precision, $padded);

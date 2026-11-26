@@ -2,7 +2,6 @@
 namespace Kanboard\Plugin\Lifeboat\Core\Copy;
 
 use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
-use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
@@ -30,7 +29,7 @@ final readonly class CopyPlan
      * @param array<string, TableInfo> $info table => the target's TableInfo
      * @param array<string, TableInfo> $guarded target tables outside the plan with a foreign key into it, sorted
      * @param array<string, list<string>> $padded table => planned columns that are fixed-length CHAR on the target
-     *     (Normaliser::isFixedChar()): the engine pads or strips their trailing spaces, so the Verifier compares
+     *     (TableInfo's `fixed` flag): the engine pads or strips their trailing spaces, so the Verifier compares
      *     them without (only tables with any)
      */
     public function __construct(
@@ -86,7 +85,7 @@ final readonly class CopyPlan
             if ($missing !== []) {
                 $dropped[$name] = $missing;
             }
-            $fixed = array_values(array_filter($columns[$name], fn (string $c) => Normaliser::isFixedChar($have[$c]['type'])));
+            $fixed = array_values(array_filter($columns[$name], fn (string $c) => $have[$c]['fixed'] ?? false));
             if ($fixed !== []) {
                 $padded[$name] = $fixed;
             }

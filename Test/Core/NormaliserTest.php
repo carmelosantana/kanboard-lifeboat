@@ -14,7 +14,8 @@ class NormaliserTest extends TestCase
         foreach ($types as $name => [$type, $float]) {
             // The Introspector's classification, for the types used here.
             $int = in_array($type, ['bigint', 'boolean', 'tinyint', 'integer', 'int', 'smallint', 'unsigned big int'], true);
-            $columns[$name] = ['type' => $type, 'length' => null, 'nullable' => true, 'float' => $float, 'int' => $int];
+            $columns[$name] = ['type' => $type, 'length' => null, 'nullable' => true, 'float' => $float, 'int' => $int,
+                'fixed' => in_array($type, ['character', 'char'], true)];
         }
 
         return new TableInfo('t', $columns, ['id'], [], [], true, null);
@@ -118,7 +119,33 @@ class NormaliserTest extends TestCase
         $this->assertSame('0', Normaliser::float('-0', 'single'));
         $this->assertSame('-1.5', Normaliser::float('-1.5', 'single'));
         $this->assertSame('3', Normaliser::float(3, 'double'));
-        $this->assertSame('1234568', Normaliser::float(1234567.89, 'single'));
+        // The shortest decimal naming the same 4-byte float: 1234567.89 is stored as 1234567.875.
+        $this->assertSame('1234567.9', Normaliser::float(1234567.89, 'single'));
+    }
+
+    public function testSingleRoundsOnceThroughFloat32(): void
+    {
+        // Review I1: %.7g on the archive's double and %.7g on the stored float32 differ when the value sits across
+        // a 7-digit midpoint: 1.1234565 printed 1.123457 from the double and 1.123456 from its float32.
+        $stored = unpack('g', pack('g', 1.1234565))[1];
+        $this->assertSame(1.1234564781188965, $stored);
+        $this->assertSame(Normaliser::float(1.1234565, 'single'), Normaliser::float($stored, 'single'));
+        $this->assertSame('1.1234565', Normaliser::float('1.1234565', 'single'));
+        $this->assertSame('0.12345679', Normaliser::float(0.123456789, 'single'));
+        $this->assertSame('0.12345679', Normaliser::float(0.12345679104328156, 'single'));
+        // Idempotent: the hasher re-applies it to a value already formatted.
+        $this->assertSame('0.12345679', Normaliser::float(Normaliser::float(0.123456789, 'single'), 'single'));
+        // An archive made before the fix holds %.7g text; restored, the target stores that text's float32.
+        $this->assertSame(Normaliser::float('1.123457', 'single'), Normaliser::float(unpack('g', pack('g', 1.123457))[1], 'single'));
+        // Never fewer digits than the integer part: no exponent where the plain number is as short.
+        $this->assertSame('466880', Normaliser::float(466880, 'single'));
+        $this->assertSame('8600280', Normaliser::float(8600280, 'single'));
+        // Every value in a sweep agrees with its float32.
+        mt_srand(17);
+        for ($i = 0; $i < 20000; $i++) {
+            $v = round(mt_rand(0, 10 ** 9) / 10 ** 7, 8);
+            $this->assertSame(Normaliser::float($v, 'single'), Normaliser::float(unpack('g', pack('g', $v))[1], 'single'), (string) $v);
+        }
     }
 
     public function testUnknownPrecisionThrows(): void
@@ -129,16 +156,22 @@ class NormaliserTest extends TestCase
 
     public function testFixedLengthCharDropsItsPadding(): void
     {
-        // Postgres pads CHAR(n) with spaces ('en' in users.language CHAR(5) reads 'en   '), MySQL strips them and
-        // SQLite keeps what it was given: trailing spaces in a fixed-length column are padding on every engine.
+        // Postgres pads CHAR(n) with spaces ('en' in a CHAR(5) reads 'en   ') and MySQL strips them: on those two a
+        // fixed-length column's trailing spaces are padding (the Introspector's `fixed` flag).
         $t = self::table(['id' => ['integer', null], 'language' => ['character', null], 'currency' => ['char', null],
             'name' => ['character varying', null], 'body' => ['text', null]]);
 
         $this->assertSame(['body' => 'b  ', 'currency' => 'US', 'id' => 1, 'language' => '', 'name' => 'n  '],
             Normaliser::row(['id' => 1, 'language' => '     ', 'currency' => 'US ', 'name' => 'n  ', 'body' => 'b  '], $t));
         $this->assertSame(' x', Normaliser::row(['language' => ' x   '], $t)['language'], 'leading spaces are data');
-        $this->assertTrue(Normaliser::isFixedChar('character') && Normaliser::isFixedChar('char') && Normaliser::isFixedChar('bpchar'));
-        $this->assertFalse(Normaliser::isFixedChar('character varying') || Normaliser::isFixedChar('varchar') || Normaliser::isFixedChar('text'));
+    }
+
+    public function testSqliteCharKeepsTrailingSpaces(): void
+    {
+        // Ruling R48: SQLite stores a CHAR(n) value as given, so its trailing spaces are data, never trimmed.
+        $sqlite = new TableInfo('t', ['code' => ['type' => 'char', 'length' => 3, 'nullable' => true, 'float' => null, 'int' => false, 'fixed' => false]], [], [], [], false, null);
+
+        $this->assertSame(['code' => 'US '], Normaliser::row(['code' => 'US '], $sqlite));
     }
 
     public function testLineRefusesInvalidUtf8(): void

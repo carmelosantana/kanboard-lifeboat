@@ -119,7 +119,7 @@ class CrossRestoreEngineTest extends TestCase
                     $precision[$c] = in_array('single', $sides, true) ? 'single' : 'double';
                 }
             }
-            $padded = array_values(array_filter($columns, fn (string $c) => Normaliser::isFixedChar($b->columns[$c]['type'])));
+            $padded = array_values(array_filter($columns, fn (string $c) => $b->columns[$c]['fixed']));
             $this->assertSame(
                 TableHasher::hash(self::rows($source, $a), $columns, $precision, $padded),
                 TableHasher::hash(self::rows($pdo, $b), $columns, $precision, $padded),
@@ -135,8 +135,14 @@ class CrossRestoreEngineTest extends TestCase
         $sourceLock = $source->query('SELECT lock_expiration_date FROM users WHERE id = 1')->fetchColumn();
         $this->assertSame($sourceLock === null ? null : (int) $sourceLock, $lock === null ? null : (int) $lock, "the admin's lock_expiration_date as the source had it (MySQL: NULL)");
         // MySQL prints a FLOAT with 6 digits; RowReader reads it as a double.
-        $rate = $target === 'mysql' ? 'CAST(rate AS DOUBLE)' : 'rate';
-        $this->assertSame('1.234568', Normaliser::float((float) $pdo->query("SELECT $rate FROM currencies WHERE currency = 'XTS'")->fetchColumn(), 'single'));
+        $rate = $target === 'mysql' ? '(rate + 0E0)' : 'rate';
+        $this->assertSame('1.2345679', Normaliser::float((float) $pdo->query("SELECT $rate FROM currencies WHERE currency = 'XTS'")->fetchColumn(), 'single'));
+        $this->assertSame('1.1234565', Normaliser::float((float) $pdo->query("SELECT $rate FROM currencies WHERE currency = 'XTR'")->fetchColumn(), 'single'));
+        // Decision 13: the report lists the columns compared at single precision (MySQL FLOAT, Postgres real).
+        $this->assertContains('rate', $report->preflight->singleColumns['currencies'] ?? []);
+        if (in_array('mysql', [$sourceEngine, $target], true)) {
+            $this->assertEqualsCanonicalizing(['time_estimated', 'time_spent'], $report->preflight->singleColumns['tasks'] ?? []);
+        }
         $this->assertSame('ZZ', rtrim((string) $pdo->query("SELECT currency FROM currencies WHERE rate = 0.5")->fetchColumn(), ' '));
         $this->assertSame('Emoji 🛟 and ü, ß, 漢字', $pdo->query('SELECT title FROM tasks WHERE id = 2147483000')->fetchColumn());
         $this->assertSame(9007199254740000, (int) $pdo->query('SELECT date_due FROM tasks WHERE id = 2147483000')->fetchColumn());
@@ -150,19 +156,26 @@ class CrossRestoreEngineTest extends TestCase
     {
         return [
             // pdo_pgsql would cut "abc\0def" at the NUL without an error.
-            'NUL into postgres' => ['postgres', 'title', "kept\0lost", 'nul_in_text'],
+            'NUL into postgres' => ['postgres', 'tasks', 'title', "kept\0lost", ['code' => 'nul_in_text', 'table' => 'tasks', 'column' => 'title', 'id' => 2]],
             // tasks.reference is VARCHAR(191) on MySQL; STRICT_ALL_TABLES is only on Lifeboat's own connections.
-            'too long for mysql' => ['mysql', 'reference', str_repeat('r', 256), 'length_exceeded'],
+            'too long for mysql' => ['mysql', 'tasks', 'reference', str_repeat('r', 256), ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'reference', 'id' => 2]],
+            // Ruling R48: MySQL CHAR(3) would strip the space. currencies has no integer key, so no id.
+            'trailing space into mysql CHAR' => ['mysql', 'currencies', 'currency', 'US ', ['code' => 'length_exceeded', 'table' => 'currencies', 'column' => 'currency', 'id' => null, 'reason' => 'trailing_space']],
         ];
     }
 
     /** @dataProvider lossyValues */
-    public function testLossyValueRefusedBeforeAnyWrite(string $target, string $column, string $value, string $code): void
+    public function testLossyValueRefusedBeforeAnyWrite(string $target, string $table, string $column, string $value, array $finding): void
     {
         EngineFixture::skipUnlessEngine($this, 'sqlite');
+        $code = $finding['code'];
         $source = $this->built('sqlite');
         EngineFixture::seed($source, 'basic');
-        $source->prepare("UPDATE tasks SET $column = ? WHERE id = 2")->execute([$value]);
+        if ($table === 'currencies') {
+            $source->prepare('INSERT INTO currencies (currency, rate) VALUES (?, 1)')->execute([$value]);
+        } else {
+            $source->prepare("UPDATE $table SET $column = ? WHERE id = 2")->execute([$value]);
+        }
         $name = $this->export($source);
         $pdo = $this->built($target);
         $db = new Database(EngineFixture::picoDbSettings($target, $pdo));
@@ -174,7 +187,8 @@ class CrossRestoreEngineTest extends TestCase
             $this->fail("$code expected");
         } catch (LifeboatException $e) {
             $this->assertSame($code, $e->code());
-            $this->assertSame([['code' => $code, 'table' => 'tasks', 'column' => $column, 'id' => 2]], $e->context()['findings']);
+            $this->assertSame([$finding], $e->context()['findings']);
+            $this->assertFalse($e->context()['truncated']);
         }
         $this->assertFalse($c['lifeboatLease']->held(), 'no lease');
         $this->assertSame([], $c['lifeboatArchives']->all(), 'no safety backup');

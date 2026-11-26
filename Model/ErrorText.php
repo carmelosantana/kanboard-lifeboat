@@ -36,7 +36,7 @@ final class ErrorText
             },
             'decrypt_failed' => e('The archive could not be decrypted with that key or passphrase.'),
             'key_missing' => e('This archive needs its key: enter the passphrase it was made with, or the instance key of the Kanboard that made it.'),
-            'version_mismatch' => e('The archive was made by another Kanboard version or database engine, so it cannot be restored here.'),
+            'version_mismatch' => e('The archive was made by another Kanboard version, so it cannot be restored here.'),
             'plugin_version_mismatch' => e('A plugin with its own tables is installed here at another version than in the archive.'),
             'table_unowned' => e('The archive has tables no installed plugin owns. Tick each one to skip it.'),
             'length_exceeded' => e('A value in the archive is longer than its column allows in this database, and Lifeboat never shortens one. The pre-flight lists the table, column and row id. Nothing was changed.'),

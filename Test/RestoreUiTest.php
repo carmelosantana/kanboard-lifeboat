@@ -169,6 +169,22 @@ class RestoreUiTest extends LifeboatControllerCase
         $this->assertStringNotContainsString('name="confirm"', $out);
     }
 
+    public function testPreflightListsSinglePrecisionColumns(): void
+    {
+        $report = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], ['admin'], [], [], false, ['users' => ['is_admin']],
+            ['archive_id' => str_repeat('a', 32), 'created_at' => 1795000000, 'kanboard_version' => '1.2.47', 'source_engine' => 'sqlite', 'includes_files' => false, 'files' => 0],
+            ['tasks' => ['time_estimated', 'time_spent']]);
+
+        $out = $this->container['template']->render('Lifeboat:restore', [
+            'web_restore' => true, 'archives' => [], 'imports' => [], 'upload_limit' => 1, 'mode' => 'password', 'report' => $report,
+            'error' => null, 'source' => 'a1', 'need_key' => false, 'key_field' => null, 'phrase' => 'RESTORE', 'can_finish_early' => true,
+        ]);
+
+        $this->assertStringContainsString('lifeboat-single-columns', $out);
+        $this->assertStringContainsString('tasks: time_estimated, time_spent', $out);
+        $this->assertStringContainsString('users: is_admin', $out);
+    }
+
     public function testPreflightShowsTheChecklistAndTheWarning(): void
     {
         $id = $this->backup();

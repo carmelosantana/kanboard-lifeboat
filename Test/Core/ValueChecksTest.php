@@ -15,7 +15,7 @@ class ValueChecksTest extends TestCase
         $info = [];
         foreach ($columns as $name => [$type, $length]) {
             $info[$name] = ['type' => $type, 'length' => $length, 'nullable' => true, 'float' => null,
-                'int' => in_array($type, ['int', 'integer', 'bigint'], true)];
+                'int' => in_array($type, ['int', 'integer', 'bigint'], true), 'fixed' => in_array($type, ['char', 'character'], true)];
         }
 
         return new TableInfo('t', $info, $pk, [], [], $intKey, null);
@@ -72,6 +72,33 @@ class ValueChecksTest extends TestCase
             // Not also length_exceeded: a length of invalid UTF-8 means nothing.
             $this->assertSame([['code' => 'invalid_utf8', 'table' => 't', 'column' => 'body', 'id' => 9]], ValueChecks::scan($t, $rows, $engine), $engine);
         }
+    }
+
+    public function testTrailingSpacesIntoMysqlCharRefused(): void
+    {
+        // Ruling R48 (Decision 13): MySQL CHAR strips trailing spaces, so a value that has them would change.
+        $t = self::table(['id' => ['int', null], 'currency' => ['char', 3]]);
+        $finding = ['code' => 'length_exceeded', 'table' => 't', 'column' => 'currency', 'id' => 1, 'reason' => 'trailing_space'];
+
+        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'US ']], 'mysql', 'sqlite'));
+        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U ']], 'mysql', 'postgres'), 'shorter than Postgres would pad');
+        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'USD'], ['id' => 2, 'currency' => ' US']], 'mysql', 'sqlite'));
+        // A Postgres CHAR(3) value padded to its length (an archive made before the Normaliser trimmed it): padding.
+        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U  ']], 'mysql', 'postgres'));
+        // Postgres keeps CHAR semantics (padding is ignored there) and SQLite stores the value as given.
+        $pg = self::table(['id' => ['integer', null], 'currency' => ['character', 3]]);
+        $this->assertSame([], ValueChecks::scan($pg, [['id' => 1, 'currency' => 'US ']], 'postgres', 'sqlite'));
+        // A MySQL VARCHAR keeps trailing spaces.
+        $this->assertSame([], ValueChecks::scan(self::table(['id' => ['int', null], 'v' => ['varchar', 3]]), [['id' => 1, 'v' => 'US ']], 'mysql', 'sqlite'));
+    }
+
+    public function testLimitCanBeRaised(): void
+    {
+        $t = self::table(['id' => ['integer', null], 'b' => ['text', null]]);
+        $rows = array_map(fn (int $i) => ['id' => $i, 'b' => "\0"], range(1, 60));
+
+        $this->assertCount(51, ValueChecks::scan($t, $rows, 'postgres', 'sqlite', 51));
+        $this->assertCount(50, ValueChecks::scan($t, $rows, 'postgres'));
     }
 
     public function testColumnsTheTargetLacksAreNotScanned(): void

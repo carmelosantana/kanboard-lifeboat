@@ -25,11 +25,11 @@ class PreflightTest extends LifeboatTestCase
      *
      * @param array<string, list<string>> $tables
      */
-    private function manifest(array $tables, array $plugins = [], ?string $version = null): Manifest
+    private function manifest(array $tables, array $plugins = [], ?string $version = null, array $precision = []): Manifest
     {
         $list = [];
         foreach ($tables as $name => $columns) {
-            $list[] = ['name' => $name, 'rows' => 0, 'sha256' => str_repeat('0', 64), 'columns' => $columns, 'float_precision' => []];
+            $list[] = ['name' => $name, 'rows' => 0, 'sha256' => str_repeat('0', 64), 'columns' => $columns, 'float_precision' => $precision[$name] ?? []];
         }
 
         return new Manifest(str_repeat('a', 32), 1, $version ?? $this->env()->kanboardVersion(), 'sqlite', $plugins, $list, [], false);
@@ -266,7 +266,7 @@ class PreflightTest extends LifeboatTestCase
         $check = self::check($report, 'nul_in_text');
         $this->assertSame(['id' => 'nul_in_text', 'ok' => false, 'detail' => ['findings' => [
             ['code' => 'nul_in_text', 'table' => 'users', 'column' => 'username', 'id' => 2],
-        ]]], $check);
+        ], 'truncated' => false]], $check);
         $this->assertTrue($report->blocking([]));
         $this->assertSame('nul_in_text', $report->firstBlocking([])['id']);
         $this->assertStringNotContainsString('leak', json_encode($report->toArray()), 'the value is never shown');
@@ -302,7 +302,7 @@ class PreflightTest extends LifeboatTestCase
         $check = self::check($report, 'length_exceeded');
         $this->assertSame(['id' => 'length_exceeded', 'ok' => false, 'detail' => ['findings' => [
             ['code' => 'length_exceeded', 'table' => 'users', 'column' => 'api_access_token', 'id' => 3],
-        ]]], $check);
+        ], 'truncated' => false]], $check);
         $this->assertTrue(self::check($report, 'invalid_utf8')['ok']);
         $this->assertNull(self::check($report, 'nul_in_text'), 'a MySQL target keeps NUL bytes');
         $this->assertSame('length_exceeded', $report->firstBlocking([])['id']);
@@ -318,7 +318,34 @@ class PreflightTest extends LifeboatTestCase
         }
         $report = $this->preflight($this->manifest(['users' => self::USER_COLUMNS]), ['users' => $users]);
 
-        $this->assertSame(range(2, 51), array_column(self::check($report, 'nul_in_text')['detail']['findings'], 'id'));
+        $check = self::check($report, 'nul_in_text');
+        $this->assertSame(range(2, 51), array_column($check['detail']['findings'], 'id'));
+        $this->assertTrue($check['detail']['truncated']);
+        $lines = PreflightReport::findingLines($check);
+        $this->assertCount(51, $lines);
+        $this->assertSame('(the first 50)', end($lines));
+
+        // Exactly 50: nothing was cut off, so no "(the first 50)" (review M3).
+        $exact = self::check($this->preflight($this->manifest(['users' => self::USER_COLUMNS]), ['users' => array_slice($users, 0, 51)]), 'nul_in_text');
+        $this->assertCount(50, $exact['detail']['findings']);
+        $this->assertFalse($exact['detail']['truncated']);
+        $this->assertCount(50, PreflightReport::findingLines($exact));
+        $this->assertNotContains('(the first 50)', PreflightReport::findingLines($exact));
+    }
+
+    public function testSinglePrecisionColumnsListed(): void
+    {
+        // Decision 13, last clause: the report lists the columns compared at single precision. Here the archive's
+        // side is single (a MySQL FLOAT) and the target's a double.
+        $this->env()->driverName = 'postgres';
+        $m = $this->manifest(['users' => self::USER_COLUMNS, 'tasks' => ['id', 'title', 'time_spent', 'time_estimated']], [], null,
+            ['tasks' => ['time_spent' => 'single', 'time_estimated' => 'single']]);
+
+        $report = $this->preflight($m);
+
+        $this->assertSame(['tasks' => ['time_spent', 'time_estimated']], $report->singleColumns);
+        $this->assertSame(['tasks' => ['time_spent', 'time_estimated']], $report->toArray()['single_precision_columns']);
+        $this->assertSame([], $this->preflight($this->manifest(['users' => self::USER_COLUMNS]))->singleColumns);
     }
 
     public function testLegacyColumnsDroppedAndReported(): void

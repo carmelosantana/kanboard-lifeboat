@@ -455,6 +455,19 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertUntouched($archives);
     }
 
+    public function testPreflightPrintsSinglePrecisionColumns(): void
+    {
+        $report = new \Kanboard\Plugin\Lifeboat\Model\PreflightReport([], [], ['admin'], [], [], false, [],
+            ['archive_id' => str_repeat('a', 32), 'created_at' => 1795000000, 'kanboard_version' => '1.2.47', 'source_engine' => 'mysql', 'includes_files' => false, 'files' => 0],
+            ['currencies' => ['rate'], 'tasks' => ['time_estimated', 'time_spent']]);
+        $output = new \Symfony\Component\Console\Output\BufferedOutput();
+        $print = new ReflectionMethod(\Kanboard\Plugin\Lifeboat\Console\RestoreCommand::class, 'printReport');
+        $print->invoke(new \Kanboard\Plugin\Lifeboat\Console\RestoreCommand($this->container), $output, $report);
+
+        $text = $output->fetch();
+        $this->assertStringContainsString("Columns compared at single precision (4-byte floats):\n  currencies: rate\n  tasks: time_estimated, time_spent\n", $text);
+    }
+
     public function testCommandsHonourTheLease(): void
     {
         $id = $this->backup();
