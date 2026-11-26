@@ -236,4 +236,81 @@ class MoveUiTest extends LifeboatControllerCase
         $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
         $this->assertSame([], $this->logRows());
     }
+
+    /** A MoveService whose run refuses in the pre-flight as the real one does: a length_exceeded finding after the build. */
+    private function refusingMove(): void
+    {
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends \Kanboard\Plugin\Lifeboat\Model\MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): \Kanboard\Plugin\Lifeboat\Model\MoveReport
+            {
+                foreach (['target', 'lease'] as $phase) {
+                    $onPhase($phase);
+                }
+                $onLeaseCode('ABCDEFGHJKMNPQRSTVWX');
+                foreach (['drain', 'snapshot', 'build', 'preflight'] as $phase) {
+                    $onPhase($phase);
+                }
+                $onFailure(['code' => 'length_exceeded', 'phase' => 'preflight', 'target_state' => 'left_as_is']);
+
+                throw new \Kanboard\Plugin\Lifeboat\Core\LifeboatException('length_exceeded', ['findings' => [
+                    ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'title', 'id' => 7],
+                ], 'truncated' => false]);
+            }
+        };
+    }
+
+    private static function assertMoveWording(string $text): void
+    {
+        foreach (['archive', 'restore', 'Tick', 'pre-flight lists'] as $word) {
+            self::assertStringNotContainsStringIgnoringCase($word, $text, $word);
+        }
+    }
+
+    public function testPreflightRefusalListsItsRowsInMoveWording(): void
+    {
+        // Ruling R50 / Decision 13: the move names table, column and id, worded for a move.
+        $this->refusingMove();
+
+        [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'lease' => '1', 'secret' => self::PASSWORD]);
+
+        $this->assertMatchesRegularExpression(self::CODE, $out, 'the page went out with the code');
+        $progress = $this->container['lifeboatProgress']->read('move');
+        $this->assertSame(['failed', ['target' => 'left_as_is'], ['tasks.title, row id 7']], [$progress['state'], $progress['detail'], $progress['lines']]);
+        $this->assertSame(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('length_exceeded', ['op' => 'move']), $progress['message']);
+        self::assertMoveWording($progress['message']);
+    }
+
+    public function testInvalidUtf8InTheSourceIsNamedNeverShown(): void
+    {
+        // A real refusal: the snapshot finds a text value that is not UTF-8 (tasks row 1).
+        $this->container['db']->getConnection()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["lb-secret-value\xff"]);
+
+        [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'lease' => '1', 'secret' => self::PASSWORD]);
+
+        $progress = $this->container['lifeboatProgress']->read('move');
+        $rows = $this->logRows();
+        $this->assertSame(['failed', 'invalid_utf8'], [$progress['state'], json_decode((string) end($rows)['detail'], true)['code']]);
+        $this->assertSame(['tasks, row 1 in read order'], $progress['lines']);
+        $this->assertSame(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('invalid_utf8', ['op' => 'move']), $progress['message']);
+        self::assertMoveWording($progress['message']);
+        $all = $out.json_encode($progress).json_encode($this->logRows()).json_encode($this->log->lines);
+        $this->assertStringNotContainsString('lb-secret-value', $all, 'the value never appears');
+    }
+
+    public function testRefusalBeforeThePageListsItsDetailOnTheMovePage(): void
+    {
+        // table_unowned comes before the lease, so the move page itself shows it, worded for a move.
+        mkdir($this->base.'/plugins/Doohickey/Schema', 0700, true);
+        file_put_contents($this->base.'/plugins/Doohickey/Schema/Mysql.php', "<?php\nnamespace Kanboard\\Plugin\\Doohickey\\Schema;\nconst VERSION = 1;\n");
+        $this->container['lifeboatEnv']->pluginsPath = $this->base.'/plugins';
+        $this->container['lifeboatEnv']->pluginList = [['name' => 'Doohickey', 'version' => '1.0.0', 'has_tables' => true]];
+
+        [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'lease' => '1', 'secret' => self::PASSWORD]);
+
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertStringContainsString($this->container['helper']->text->e(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('table_unowned', ['op' => 'move'])), $out);
+        $this->assertStringContainsString('<li>Doohickey has no schema for sqlite</li>', $out);
+        self::assertMoveWording(strip_tags(substr($out, (int) strpos($out, 'lifeboat-error'), 2000)));
+    }
 }

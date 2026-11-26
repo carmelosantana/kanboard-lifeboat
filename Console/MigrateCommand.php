@@ -29,8 +29,9 @@ use Symfony\Component\Console\Question\Question;
  * stderr the moment the lease is taken), then prints the config lines (the password as `<password>`).
  *
  * Errors: `error: <code>` on stderr, the reason next to it for target_is_source {reason: identity_changed} (ruling
- * T18 M1), then ErrorText's wording; never an exception's own message (a driver's can carry the host or a row
- * value). After a failed run, the phase and the target's state.
+ * T18 M1), then ErrorText's wording for a move and the rows a refusal names (ErrorText::details, ruling R50, one
+ * per line); never an exception's own message (a driver's can carry the host or a row value). After a failed run,
+ * the phase and the target's state.
  */
 class MigrateCommand extends BaseCommand
 {
@@ -229,7 +230,11 @@ class MigrateCommand extends BaseCommand
             $line .= ' (identity_changed)';
         }
         self::stderr($output)->writeln($line);
-        self::stderr($output)->writeln(ErrorText::of($e));
+        self::stderr($output)->writeln(ErrorText::of($e, 'move'));
+        // Ruling R50: the rows a refusal is about (allow-listed identifiers, never a value).
+        foreach (ErrorText::details($e) as $detail) {
+            self::stderr($output)->writeln('  '.self::text($detail));
+        }
 
         return in_array($code, ['lease_held', 'requests_running'], true) ? self::EXIT_LEASE_HELD : $exit;
     }

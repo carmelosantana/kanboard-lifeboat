@@ -9,13 +9,14 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
  *
  * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
  * worded, never a raw exception message) and the outcome keys `database` and `lease` (restore), `lease` and
- * `target` (a move's target state). Never a secret, a path, a host, a token or the unlock code.
+ * `target` (a move's target state), and the rows a refusal names (`lines`: table, column, id). Never a secret, a path, a host, a token or the unlock code.
  */
 final class Progress
 {
     public const OPS = ['backup', 'restore', 'move'];
     public const STATES = ['running', 'done', 'failed'];
     private const DETAIL_KEYS = ['database', 'lease', 'target'];
+    private const MAX_LINES = 60;
     private const STEP = '/^[a-z_]{1,32}$/D';
 
     public function __construct(private readonly Paths $paths)
@@ -45,8 +46,12 @@ final class Progress
         $this->write($op, $data);
     }
 
-    /** @param array<string, string> $detail only `database`, `lease` and `target` are kept */
-    public function finish(string $op, string $state, ?string $message = null, array $detail = []): void
+    /**
+     * @param array<string, string> $detail only `database`, `lease` and `target` are kept
+     * @param list<string> $lines the rows a refusal is about (ErrorText::details: identifiers, never a value), at
+     *     most MAX_LINES of at most 200 characters each
+     */
+    public function finish(string $op, string $state, ?string $message = null, array $detail = [], array $lines = []): void
     {
         if (!in_array($state, self::STATES, true) || $state === 'running') {
             throw new \InvalidArgumentException('Unknown progress state');
@@ -63,6 +68,10 @@ final class Progress
         );
         if ($kept !== []) {
             $data['detail'] = $kept;
+        }
+        $lines = array_slice(array_values(array_filter($lines, 'is_string')), 0, self::MAX_LINES);
+        if ($lines !== []) {
+            $data['lines'] = array_map(fn (string $l) => mb_substr($l, 0, 200), $lines);
         }
         $this->write($op, $data);
     }

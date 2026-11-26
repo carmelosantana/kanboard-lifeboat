@@ -9,13 +9,17 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * HTML-escapes): templates and flash messages escape it, and lifeboat.js shows the progress copy as textContent. Re-auth gets one message for every reason,
  * plus at most a "try again in 15 minutes" hint when throttled (Task 12 carry, ruling R27).
  *
+ * Ruling R50: a move passes `op: move` and gets its own wording wherever the restore's would be wrong for it
+ * (moveCode), and details() names the rows a refusal is about from allow-listed fields.
+ *
  * Ruling R36: 0.1.0 has no log viewer, so a failure without its own wording shows the code its lifeboat_log row
  * carries (`database`, `error` or a code), and a setup I/O failure (archive_invalid {reason: io}) names
  * data/lifeboat/.
  */
 final class ErrorText
 {
-    public static function of(\Throwable $e): string
+    /** @param ?string $op `move` for a move's wording (ruling R50); null for the restore's and the others' */
+    public static function of(\Throwable $e, ?string $op = null): string
     {
         if (!$e instanceof LifeboatException) {
             return $e instanceof \PDOException
@@ -23,11 +27,73 @@ final class ErrorText
                 : self::fallback('error');
         }
 
-        return self::code($e->code(), $e->context());
+        return self::code($e->code(), ($op === null ? [] : ['op' => $op]) + $e->context());
+    }
+
+    /**
+     * Ruling R50: the rows a refusal is about, one line each, built from allow-listed context fields only (table,
+     * column, integer id, reason, read-order row, plugin, engine; each an identifier or an integer), never a value
+     * or any other key. Value findings read as the restore's pre-flight lists them. Empty for anything else.
+     *
+     * @return list<string> plain text (templates and the CLI escape it)
+     */
+    public static function details(\Throwable $e): array
+    {
+        if (!$e instanceof LifeboatException) {
+            return [];
+        }
+        $c = $e->context();
+        $name = static fn ($v): ?string => is_string($v) && preg_match('/^[A-Za-z][A-Za-z0-9_]{0,63}$/D', $v) === 1 ? $v : null;
+        if (is_array($c['findings'] ?? null)) {
+            $findings = [];
+            foreach ($c['findings'] as $f) {
+                $table = $name($f['table'] ?? null);
+                $column = $name($f['column'] ?? null);
+                if ($table === null || $column === null) {
+                    continue;
+                }
+                $reason = in_array($f['reason'] ?? null, ['trailing_space', 'float_range'], true) ? ['reason' => $f['reason']] : [];
+                $findings[] = ['table' => $table, 'column' => $column, 'id' => is_int($f['id'] ?? null) ? $f['id'] : null] + $reason;
+            }
+
+            return PreflightReport::findingLines(['detail' => ['findings' => $findings, 'truncated' => ($c['truncated'] ?? false) === true]]);
+        }
+        if ($e->code() === 'table_unowned') {
+            $plugin = $name($c['plugin'] ?? null);
+            $engine = in_array($c['engine'] ?? null, ['sqlite', 'mysql', 'postgres'], true) ? $c['engine'] : null;
+
+            return $plugin !== null && $engine !== null ? [e('%s has no schema for %s', $plugin, $engine)] : [];
+        }
+        if ($e->code() === 'fk_cycle' && is_array($c['tables'] ?? null)) {
+            $tables = array_values(array_filter(array_map($name, $c['tables'])));
+
+            return $tables === [] ? [] : [implode(', ', $tables)];
+        }
+        $table = $name($c['table'] ?? null);
+        if ($table === null) {
+            return [];
+        }
+        if (is_array($c['columns'] ?? null) && is_int($c['row'] ?? null)) {
+            $columns = array_values(array_filter(array_map($name, $c['columns'])));
+
+            return [e('%s (%s), row %d in read order', $table, implode(', ', $columns), $c['row'])];
+        }
+        if (is_int($c['id'] ?? null)) {
+            return [e('%s, row id %d', $table, $c['id'])];
+        }
+        if (is_int($c['row'] ?? null)) {
+            return [e('%s, row %d in read order', $table, $c['row'])];
+        }
+
+        return [$table];
     }
 
     public static function code(string $code, array $context = []): string
     {
+        if (($context['op'] ?? null) === 'move' && ($move = self::moveCode($code)) !== null) {
+            return $move;
+        }
+
         return match ($code) {
             'archive_invalid' => match (true) {
                 in_array($context['where'] ?? null, ['lifeboat', 'tmp'], true) => e('Lifeboat cannot create or write its directory, data/lifeboat/. Check that it exists and that the web server\'s user owns it and can write to it.'),
@@ -50,9 +116,7 @@ final class ErrorText
             'reauth_required' => ($context['reason'] ?? null) === 'throttled'
                 ? e('Your identity could not be confirmed. Too many attempts: try again in 15 minutes.')
                 : e('Your identity could not be confirmed.'),
-            'web_restore_disabled' => ($context['op'] ?? null) === 'move'
-                ? e('Moving the database from the web is turned off on this instance. Use the command line: ./cli lifeboat:migrate')
-                : e('Restore from the web is turned off on this instance. Use the command line: ./cli lifeboat:restore'),
+            'web_restore_disabled' => e('Restore from the web is turned off on this instance. Use the command line: ./cli lifeboat:restore'),
             'target_is_source' => ($context['reason'] ?? null) === 'identity_changed'
                 ? e('The target database is not the one you confirmed. Check the connection and confirm the target again.')
                 : e('The target database is the database Kanboard is using now.'),
@@ -75,6 +139,26 @@ final class ErrorText
     private static function fallback(string $code): string
     {
         return e('The operation failed (error code: %s).', preg_match('/^[a-z_]{1,40}$/D', $code) ? $code : 'error');
+    }
+
+    /**
+     * Ruling R50: a move's own wording where the restore's would speak of an archive, a pre-flight list, boxes to
+     * tick or the restore. Null: the code reads the same for both.
+     */
+    private static function moveCode(string $code): ?string
+    {
+        return match ($code) {
+            'length_exceeded' => e('A value in the current database is longer than its column allows in the target database, and Lifeboat never shortens one. The rows are listed below. Nothing was copied.'),
+            'nul_in_text' => e('A text value in the current database holds a NUL byte, which the target database cannot store, and Lifeboat never removes one. The rows are listed below. Nothing was copied.'),
+            'invalid_utf8' => e('A text value in the current database is not valid UTF-8, so it cannot be copied as it is. The rows are listed below. Nothing was copied.'),
+            'duplicate_casefold' => e('Two values in the current database differ only by letter case, and the target database treats them as the same. The row is listed below. Nothing was copied.'),
+            'table_unowned' => e('An installed plugin with its own tables has no schema for the target engine, so the move cannot build its tables there. Nothing was written.'),
+            'verify_failed' => e('The copied data did not match the current database, so the copy was rolled back.'),
+            'fk_cycle' => e('The database\'s foreign keys form a cycle the target database cannot load.'),
+            'requests_running' => e('Other requests were still running after 30 seconds, so the move stopped before copying anything. Stop queue workers (./cli worker) and close long-running pages (such as a chat stream), then try again.'),
+            'web_restore_disabled' => e('Moving the database from the web is turned off on this instance. Use the command line: ./cli lifeboat:migrate'),
+            default => null,
+        };
     }
 
     /**

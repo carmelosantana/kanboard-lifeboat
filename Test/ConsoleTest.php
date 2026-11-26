@@ -936,4 +936,44 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertSame("error: lease_held\n", $t->getErrorOutput());
         $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
     }
+
+    public function testMigratePreflightRefusalListsItsRowsInMoveWording(): void
+    {
+        // Ruling R50 / Decision 13: stderr names table, column and id under the move's wording.
+        unset($this->container['lifeboatMove']);
+        $this->container['lifeboatMove'] = new class ($this->container) extends MoveService {
+            public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
+            {
+                $onFailure(['code' => 'length_exceeded', 'phase' => 'preflight', 'target_state' => 'left_as_is']);
+
+                throw new LifeboatException('length_exceeded', ['findings' => [
+                    ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'title', 'id' => 7],
+                    ['code' => 'length_exceeded', 'table' => 'users', 'column' => 'name', 'id' => 3, 'reason' => 'trailing_space'],
+                ], 'truncated' => false]);
+            }
+        };
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertStringStartsWith("error: length_exceeded\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('length_exceeded', ['op' => 'move'])."\n  tasks.title, row id 7\n  users.name, row id 3 ", $t->getErrorOutput());
+        foreach (['archive', 'restore', 'Tick', 'pre-flight lists'] as $word) {
+            $this->assertStringNotContainsStringIgnoringCase($word, $t->getErrorOutput().$t->getDisplay(), $word);
+        }
+    }
+
+    public function testMigrateNamesInvalidUtf8NeverShowsIt(): void
+    {
+        $this->container['db']->getConnection()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["lb-secret-value\xff"]);
+
+        $t = $this->migrate(['--yes' => true], [json_encode(self::MOVE_TARGET)]);
+
+        $this->assertSame(1, $t->getStatusCode());
+        $this->assertStringContainsString("\nerror: invalid_utf8\n".\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('invalid_utf8', ['op' => 'move'])."\n  tasks, row 1 in read order\n", $t->getErrorOutput());
+        $all = $t->getErrorOutput().$t->getDisplay().json_encode($this->logRows());
+        $this->assertStringNotContainsString('lb-secret-value', $all);
+        foreach (['archive', 'restore'] as $word) {
+            $this->assertStringNotContainsStringIgnoringCase($word, $t->getErrorOutput().$t->getDisplay(), $word);
+        }
+    }
 }

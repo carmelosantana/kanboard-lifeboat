@@ -41,6 +41,18 @@
             message.textContent = lines.join(' ');
             message.hidden = false;
             message.classList.add('alert', 'alert-error');
+            // The rows a refusal names (identifiers only), as a list under the message.
+            var next = message.nextElementSibling;
+            if (Array.isArray(progress.lines) && progress.lines.length && !(next && next.classList.contains('lifeboat-findings'))) {
+                var ul = document.createElement('ul');
+                ul.className = 'lifeboat-findings';
+                progress.lines.forEach(function (line) {
+                    var li = document.createElement('li');
+                    li.textContent = String(line);
+                    ul.appendChild(li);
+                });
+                message.parentNode.insertBefore(ul, message.nextSibling);
+            }
         }
     }
 

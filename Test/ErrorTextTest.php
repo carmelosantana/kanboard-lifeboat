@@ -88,4 +88,48 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringNotContainsString('alice', ErrorText::of($pdo));
         $this->assertStringNotContainsString('boom', ErrorText::of(new \RuntimeException('boom /srv/data')));
     }
+
+    /** Ruling R50: every code a move can raise is worded for a move: no archive to read, no restore, nothing to tick. */
+    public function testMoveWordingNeverSpeaksOfAnArchiveOrARestore(): void
+    {
+        foreach (['length_exceeded', 'nul_in_text', 'invalid_utf8', 'duplicate_casefold', 'table_unowned', 'verify_failed', 'fk_cycle',
+            'requests_running', 'disk_space', 'target_is_source', 'target_not_empty', 'target_unreachable', 'web_restore_disabled'] as $code) {
+            $text = ErrorText::code($code, ['op' => 'move']);
+            foreach (['archive', 'restore', 'Tick', 'pre-flight lists'] as $word) {
+                $this->assertStringNotContainsStringIgnoringCase($word, $text, "$code: $word");
+            }
+        }
+        $this->assertStringContainsString('move', ErrorText::code('requests_running', ['op' => 'move']));
+        // lease_held names the other operation, whichever it is (a restore among them): the same for both.
+        $this->assertStringContainsString('move', ErrorText::code('lease_held', ['op' => 'move']));
+        $this->assertStringContainsString('archive', ErrorText::code('length_exceeded'), 'the restore keeps its wording');
+        $this->assertSame(ErrorText::code('nul_in_text', ['op' => 'move']), ErrorText::of(new LifeboatException('nul_in_text', ['findings' => []]), 'move'));
+    }
+
+    /** Ruling R50: a refusal's rows, from allow-listed context fields only, never a value or any other key. */
+    public function testDetailsNameTheRowsAndNothingElse(): void
+    {
+        $e = new LifeboatException('length_exceeded', ['findings' => [
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'title', 'id' => 7, 'value' => 'SECRET-VALUE'],
+            ['code' => 'length_exceeded', 'table' => 'password_reset', 'column' => 'token', 'id' => null],
+            ['code' => 'length_exceeded', 'table' => 'users', 'column' => 'name', 'id' => 3, 'reason' => 'trailing_space'],
+            ['code' => 'length_exceeded', 'table' => "x'; DROP", 'column' => 'c', 'id' => 1],
+        ], 'truncated' => true, 'value' => 'SECRET-VALUE']);
+        $lines = ErrorText::details($e);
+
+        $this->assertSame('tasks.title, row id 7', $lines[0]);
+        $this->assertStringContainsString('password_reset.token', $lines[1]);
+        $this->assertStringContainsString('users.name, row id 3', $lines[2]);
+        $this->assertStringContainsString('spaces', $lines[2]);
+        $this->assertCount(4, $lines, 'three rows (the malformed name dropped) and the truncation note');
+        $this->assertStringNotContainsString('SECRET', implode("\n", $lines));
+        $this->assertStringNotContainsString('DROP', implode("\n", $lines));
+
+        $this->assertSame(['tasks, row 2 in read order'], ErrorText::details(new LifeboatException('invalid_utf8', ['table' => 'tasks', 'row' => 2])));
+        $this->assertSame(['tasks (email, username), row 4 in read order'], ErrorText::details(new LifeboatException('duplicate_casefold', ['table' => 'tasks', 'columns' => ['email', 'username'], 'row' => 4])));
+        $this->assertSame(['Gizmo has no schema for postgres'], ErrorText::details(new LifeboatException('table_unowned', ['plugin' => 'Gizmo', 'engine' => 'postgres'])));
+        $this->assertSame(['tasks, row id 5'], ErrorText::details(new LifeboatException('verify_failed', ['table' => 'tasks', 'id' => 5, 'row' => null, 'check' => 'orphan'])));
+        $this->assertSame([], ErrorText::details(new LifeboatException('target_unreachable', ['engine' => 'mysql'])));
+        $this->assertSame([], ErrorText::details(new \RuntimeException('tasks.title')));
+    }
 }

@@ -421,7 +421,7 @@ class LifeboatController extends BaseController
 
             return;
         } catch (\Throwable $e) {
-            $this->renderMove(['error' => ErrorText::of($e), 'form' => $form]);
+            $this->renderMove(['error' => ErrorText::of($e, 'move'), 'details' => ErrorText::details($e), 'form' => $form]);
 
             return;
         }
@@ -511,13 +511,15 @@ class LifeboatController extends BaseController
             $this->track(fn (Progress $p) => $p->finish('move', 'done', null, $held ? ['lease' => 'held'] : []));
         } catch (\Throwable $e) {
             unset($settings);
-            $message = $e instanceof \InvalidArgumentException ? ErrorText::moveSettings() : ErrorText::of($e);
+            $message = $e instanceof \InvalidArgumentException ? ErrorText::moveSettings() : ErrorText::of($e, 'move');
+            // Ruling R50: the rows a refusal is about (allow-listed identifiers, never a value).
+            $details = ErrorText::details($e);
             $state = is_string($failure['target_state'] ?? null) ? $failure['target_state'] : 'untouched';
             if ($started) {
-                $this->track(fn (Progress $p) => $p->finish('move', 'failed', $message, ['target' => $state]));
+                $this->track(fn (Progress $p) => $p->finish('move', 'failed', $message, ['target' => $state], $details));
             }
             if (!$sent) {
-                $this->renderMove(['error' => $message.' '.ErrorText::targetState($state), 'form' => $form]);
+                $this->renderMove(['error' => $message.' '.ErrorText::targetState($state), 'details' => $details, 'form' => $form]);
             }
         }
     }
@@ -669,7 +671,7 @@ class LifeboatController extends BaseController
         ]);
     }
 
-    /** @param array<string, mixed> $params error, form (MOVE_FIELDS), target (?{identity, engine}) */
+    /** @param array<string, mixed> $params error, details (ErrorText::details), form (MOVE_FIELDS), target (?{identity, engine}) */
     private function renderMove(array $params = []): void
     {
         $this->render('Lifeboat:move', $params + [
@@ -679,6 +681,7 @@ class LifeboatController extends BaseController
             'form' => [],
             'target' => null,
             'error' => null,
+            'details' => [],
         ]);
     }
 

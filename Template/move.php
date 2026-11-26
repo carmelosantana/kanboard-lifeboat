@@ -6,7 +6,7 @@
  * fields, in this request only. No file path is taken here: the SSL files of a MySQL target are for the command
  * line (./cli lifeboat:migrate).
  * Params from LifeboatController::renderMove: $web_move, $can_finish_early, $mode, $form (driver, hostname, port,
- * database, username, filename), $target (?{identity, engine}), $error.
+ * database, username, filename), $target (?{identity, engine}), $error, $details (the rows a refusal names).
  */
 $engines = ['sqlite' => 'SQLite', 'mysql' => 'MySQL / MariaDB', 'postgres' => 'Postgres'];
 $field = fn (string $name): string => (string) ($form[$name] ?? '');
@@ -15,6 +15,13 @@ $field = fn (string $name): string => (string) ($form[$name] ?? '');
 
 <?php if ($error !== null): ?>
 <p class="alert alert-error lifeboat-error"><?= $this->text->e($error) ?></p>
+<?php if (!empty($details)): ?>
+<ul class="lifeboat-findings">
+    <?php foreach ($details as $line): ?>
+    <li><?= $this->text->e($line) ?></li>
+    <?php endforeach ?>
+</ul>
+<?php endif ?>
 <?php endif ?>
 
 <?php if (!$web_move): ?>

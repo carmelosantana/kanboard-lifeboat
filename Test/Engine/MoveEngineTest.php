@@ -11,6 +11,7 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Core\Schema\TargetSchemaBuilder;
 use Kanboard\Plugin\Lifeboat\Model\Environment;
+use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\MoveService;
@@ -231,6 +232,10 @@ class MoveEngineTest extends TestCase
         });
 
         $this->assertSame([['code' => 'nul_in_text', 'table' => 'tasks', 'column' => 'title', 'id' => 2]], $e->context()['findings']);
+        // Ruling R50: what the page and the CLI print of it: the row, under the move's wording, never the value.
+        $this->assertSame(['tasks.title, row id 2'], ErrorText::details($e));
+        $this->assertStringNotContainsString('archive', ErrorText::of($e, 'move'));
+        $this->assertStringNotContainsString('kept', implode(' ', ErrorText::details($e)).ErrorText::of($e, 'move'));
         $this->assertSame(['code' => 'nul_in_text', 'phase' => 'preflight', 'target_state' => 'left_as_is'], $failure);
         $target = $this->open('postgres', $settings);
         $this->assertContains('tasks', (new Introspector($target))->tables(), 'the built schema stays');
