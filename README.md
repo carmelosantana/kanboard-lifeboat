@@ -103,6 +103,9 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
 Version 0.2.0 moves a live Kanboard between SQLite, MySQL/MariaDB and Postgres, in any direction: from
 **Settings → Lifeboat → Move database**, or with `./cli lifeboat:migrate`. The new database is built and filled
 before you switch, and the current one is never changed, so a rollback is not switching (or switching back).
+Archive files stay in `data/lifeboat/` and each database keeps its own list of them, so after switching back the
+old list may name an archive that retention removed while you ran on the new engine (its download answers 404), and
+not list one made there.
 
 ### Before you start
 
