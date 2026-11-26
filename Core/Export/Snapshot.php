@@ -13,7 +13,9 @@ use PDO;
  *   takes the snapshot there and then); end() rolls back. The session's isolation level stays REPEATABLE READ,
  *   InnoDB's default.
  * - Postgres: `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` on the same PDO, then one SELECT, because
- *   Postgres takes the snapshot at a transaction's first statement, not at BEGIN; end() rolls back.
+ *   Postgres takes the snapshot at a transaction's first statement, not at BEGIN; end() rolls back. The
+ *   transaction sets `extra_float_digits = 3` (LOCAL: the connection is often Kanboard's own, which never sets
+ *   it, and a server before 12 would send a real with 6 digits), so every float reads whole.
  *
  * Call end() in a `finally`. begin() refuses a PDO already in a transaction: on MySQL, START TRANSACTION would
  * silently commit it.
@@ -54,6 +56,8 @@ final class Snapshot
 
                 default: // postgres
                     $pdo->exec('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+                    // Kanboard's own connection never sets it; before Postgres 12 a real reads at 6 digits.
+                    $pdo->exec('SET LOCAL extra_float_digits = 3');
                     $pdo->query('SELECT 1')->fetchAll();
 
                     return $pdo;

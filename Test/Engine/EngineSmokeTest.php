@@ -112,4 +112,50 @@ class EngineSmokeTest extends TestCase
         $pdo->exec('INSERT INTO lb_float_probe VALUES (0.123456789)');
         $this->assertSame('0.12345679', \Kanboard\Plugin\Lifeboat\Core\Data\Normaliser::float($pdo->query('SELECT r FROM lb_float_probe')->fetchColumn(), 'single'));
     }
+
+    /**
+     * Review I1 (Task 18): backups, the move's snapshot and the restore's copy and verify read through Kanboard's own
+     * PicoDb connection, which never sets extra_float_digits. `SET extra_float_digits = 0` on Postgres 17 gives the
+     * output a server before 12 sends by default (a real at 6 digits): the snapshot must still read every digit.
+     */
+    public function testSnapshotReadsFullPrecisionOnAConnectionLifeboatDidNotOpen(): void
+    {
+        EngineFixture::skipUnlessEngine($this, 'postgres');
+        $pdo = EngineFixture::fresh('postgres');
+        $pdo->exec("INSERT INTO currencies (currency, rate) VALUES ('XTS', 0.123456789)");
+        $pdo->exec('SET extra_float_digits = 0');
+        $this->assertSame('0.123457', (string) $pdo->query("SELECT rate FROM currencies WHERE currency = 'XTS'")->fetchColumn(), 'pre-12 output reproduced');
+        $dir = sys_get_temp_dir().'/lifeboat-float-'.bin2hex(random_bytes(6));
+        $snapshot = new \Kanboard\Plugin\Lifeboat\Core\Export\Snapshot();
+        try {
+            $read = $snapshot->begin($pdo, new \Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles($dir.'/tmp'));
+            $this->assertSame('0.12345679', \Kanboard\Plugin\Lifeboat\Core\Data\Normaliser::float($read->query("SELECT rate FROM currencies WHERE currency = 'XTS'")->fetchColumn(), 'single'));
+        } finally {
+            $snapshot->end();
+            \Kanboard\Plugin\Lifeboat\Test\Engine\RestoreFixture::rmTree($dir);
+        }
+        $this->assertSame('0', $pdo->query('SHOW extra_float_digits')->fetchColumn(), "Kanboard's session setting is left as it was");
+    }
+
+    /** Review I1: the restore's copy and its verify, on Kanboard's connection, read the target at full precision. */
+    public function testCopyAndVerifyReadFullPrecisionOnAConnectionLifeboatDidNotOpen(): void
+    {
+        EngineFixture::skipUnlessEngine($this, 'postgres');
+        $pdo = EngineFixture::fresh('postgres');
+        $pdo->exec('SET extra_float_digits = 0');
+        $m = new \Kanboard\Plugin\Lifeboat\Core\Archive\Manifest(str_repeat('a', 32), 0, '1.2.47', 'postgres', [], [
+            ['name' => 'currencies', 'rows' => 1, 'sha256' => str_repeat('0', 64), 'columns' => ['currency', 'rate'], 'float_precision' => ['rate' => 'single']],
+        ], [], false);
+        $plan = \Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan::forTarget(new \Kanboard\Plugin\Lifeboat\Core\Db\Introspector($pdo), $m, []);
+        $rowsFor = fn (string $t) => [['currency' => 'XTS', 'rate' => '0.12345679']];
+        $seen = null;
+
+        (new \Kanboard\Plugin\Lifeboat\Core\Copy\RowCopier($pdo))->replace($plan, $rowsFor, function () use ($pdo, $plan, $m, $rowsFor, &$seen): void {
+            $seen = (string) $pdo->query("SELECT rate FROM currencies WHERE currency = 'XTS'")->fetchColumn();
+            (new \Kanboard\Plugin\Lifeboat\Core\Copy\Verifier())->verify($pdo, $plan, $m, $rowsFor);
+        });
+
+        $this->assertSame('0.12345679', \Kanboard\Plugin\Lifeboat\Core\Data\Normaliser::float($seen, 'single'));
+        $this->assertSame('0', $pdo->query('SHOW extra_float_digits')->fetchColumn(), "Kanboard's session setting is left as it was");
+    }
 }

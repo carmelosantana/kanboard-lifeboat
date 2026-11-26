@@ -68,6 +68,10 @@ final class RowCopier
             try {
                 if ($this->driver === 'sqlite') {
                     $this->target->exec('PRAGMA defer_foreign_keys = ON');
+                } elseif ($this->driver === 'postgres') {
+                    // The Verifier reads inside this transaction, often on Kanboard's own connection: every float
+                    // digit, whatever the server's default (6 for a real before Postgres 12). LOCAL ends with it.
+                    $this->target->exec('SET LOCAL extra_float_digits = 3');
                 }
                 foreach (array_keys($plan->guarded) as $table) {
                     if ($this->target->query('SELECT 1 FROM '.$this->quote($table).' LIMIT 1')->fetchColumn() !== false) {
