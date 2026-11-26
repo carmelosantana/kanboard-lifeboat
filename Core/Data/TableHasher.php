@@ -7,7 +7,8 @@ use InvalidArgumentException;
  * The per-table hash in the manifest: SHA-256 over Normaliser::line() . "\n" per row, rows in canonical order
  * (RowReader). Comparable across engines once both sides use the same columns (the intersection: a SQLite-only
  * legacy column is left out) and the same float precision (Decision 13: a column that is single precision on
- * either side is compared at single precision).
+ * either side is compared at single precision). A restore also compares a column that is fixed-length CHAR on the
+ * target without trailing spaces ($padded).
  */
 final class TableHasher
 {
@@ -16,6 +17,8 @@ final class TableHasher
     private \HashContext $ctx;
     private int $rows = 0;
     private ?string $digest = null;
+    /** @var array<string, int> */
+    private array $padded;
 
     /**
      * Incremental form of hash(): add() each row in canonical order, then digest(). The archive writer stores
@@ -23,9 +26,12 @@ final class TableHasher
      *
      * @param string[] $columns the columns to hash; their order doesn't matter (rows are projected by name)
      * @param array<string, string> $floatPrecision column => 'single'|'double', re-applied to that column's value
+     * @param list<string> $padded columns compared without trailing spaces: fixed-length CHAR(n) on the target
+     *     (Normaliser::isFixedChar()), where the engine pads or strips them
      */
-    public function __construct(array $columns, private readonly array $floatPrecision)
+    public function __construct(array $columns, private readonly array $floatPrecision, array $padded = [])
     {
+        $this->padded = array_flip($padded);
         sort($columns, SORT_STRING);
         $this->columns = $columns;
         $this->ctx = hash_init('sha256');
@@ -35,11 +41,12 @@ final class TableHasher
      * @param iterable<array<string, int|string|null>> $normalisedRows Normaliser::row() output, in canonical order
      * @param string[] $columns
      * @param array<string, string> $floatPrecision
+     * @param list<string> $padded
      * @return string lowercase hex digest
      */
-    public static function hash(iterable $normalisedRows, array $columns, array $floatPrecision): string
+    public static function hash(iterable $normalisedRows, array $columns, array $floatPrecision, array $padded = []): string
     {
-        $h = new self($columns, $floatPrecision);
+        $h = new self($columns, $floatPrecision, $padded);
         foreach ($normalisedRows as $row) {
             $h->add($row);
         }
@@ -67,6 +74,8 @@ final class TableHasher
             // Only numbers: text the Normaliser kept ('abc', Postgres 'Infinity') must not become "0".
             if (is_string($value) && is_numeric($value) && isset($this->floatPrecision[$column])) {
                 $value = Normaliser::float($value, $this->floatPrecision[$column]);
+            } elseif (is_string($value) && isset($this->padded[$column])) {
+                $value = rtrim($value, ' ');
             }
             $projected[$column] = $value;
         }

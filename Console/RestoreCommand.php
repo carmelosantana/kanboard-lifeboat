@@ -166,6 +166,9 @@ class RestoreCommand extends BaseCommand
             $warning = ($check['detail']['level'] ?? null) === 'warning';
             $status = $check['ok'] ? 'yes' : ($warning ? 'warning' : 'no');
             $output->writeln(sprintf('  [%-7s] %s', $status, $labels[$check['id']] ?? $check['id']));
+            foreach (PreflightReport::findingLines($check) as $line) {
+                $output->writeln('    '.self::text($line));
+            }
         }
         if ($r['dropped_columns'] !== []) {
             // Ruling R35: shown, not gated (an acknowledgement waits for v1.0.0).

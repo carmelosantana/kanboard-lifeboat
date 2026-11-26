@@ -14,6 +14,10 @@ use PDO;
  * last one seen, $batch rows at a time, so a large table never sits in memory. Otherwise (a composite or text key,
  * or none) it loads the table and sorts in PHP by strcmp of the JSON-encoded normalised key tuple, or of the whole
  * normalised row when there is no key: byte order, so no engine's collation or case folding decides it.
+ *
+ * MySQL hands a FLOAT column back rounded to 6 significant digits (MariaDB 10.11: 0.123456789 stored as the
+ * single 0.12345679 reads 0.123457), fewer than the 7 a single-precision comparison keeps, so a FLOAT column is
+ * read as CAST(… AS DOUBLE): the stored single exactly. Every other column is read as it is.
  */
 final class RowReader
 {
@@ -38,8 +42,9 @@ final class RowReader
         $table = $this->quote($this->t->name);
         $key = $this->t->primaryKey[0];
         $pk = $this->quote($key);
-        $first = $this->pdo->prepare("SELECT * FROM $table ORDER BY $pk LIMIT $this->batch");
-        $next = $this->pdo->prepare("SELECT * FROM $table WHERE $pk > ? ORDER BY $pk LIMIT $this->batch");
+        $select = $this->select();
+        $first = $this->pdo->prepare("SELECT $select FROM $table ORDER BY $pk LIMIT $this->batch");
+        $next = $this->pdo->prepare("SELECT $select FROM $table WHERE $pk > ? ORDER BY $pk LIMIT $this->batch");
 
         $stmt = $first;
         $stmt->execute();
@@ -76,7 +81,7 @@ final class RowReader
 
     private function sorted(): Generator
     {
-        $rows = $this->pdo->query('SELECT * FROM '.$this->quote($this->t->name))->fetchAll(PDO::FETCH_ASSOC);
+        $rows = $this->pdo->query('SELECT '.$this->select().' FROM '.$this->quote($this->t->name))->fetchAll(PDO::FETCH_ASSOC);
         $keys = [];
         foreach ($rows as $i => $row) {
             $normalised = Normaliser::row($row, $this->t);
@@ -87,6 +92,22 @@ final class RowReader
         uksort($rows, fn (int $a, int $b) => strcmp($keys[$a], $keys[$b]) ?: $a <=> $b);
 
         yield from array_values($rows);
+    }
+
+    /** The select list: `*`, except on MySQL with a FLOAT column, which is read as CAST(… AS DOUBLE). */
+    private function select(): string
+    {
+        $singles = $this->driver === 'mysql' ? array_filter($this->t->columns, fn (array $c) => $c['float'] === 'single') : [];
+        if ($singles === []) {
+            return '*';
+        }
+        $list = [];
+        foreach ($this->t->columns as $name => $column) {
+            $q = $this->quote((string) $name);
+            $list[] = isset($singles[$name]) ? "CAST($q AS DOUBLE) AS $q" : $q;
+        }
+
+        return implode(', ', $list);
     }
 
     private function quote(string $identifier): string

@@ -13,6 +13,8 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  *   writes them as digits)
  * - NULL: null
  * - float columns: a string, Normaliser::float() at the column's precision
+ * - fixed-length CHAR(n) columns (isFixedChar()): a string without its trailing spaces, which are padding there
+ *   (Postgres pads 'en' to 'en   ', MySQL strips them, SQLite keeps what it was given)
  * - everything else: a string
  *
  * A value that doesn't fit its column (SQLite stores what it is given: 1.5 or '12a' in an INTEGER column, 'abc'
@@ -61,7 +63,16 @@ final class Normaliser
         return $s === '-0' ? '0' : $s;
     }
 
-    /** @param array{float: ?string, int: bool} $column */
+    /**
+     * True for a fixed-length character type as the Introspector names it: Postgres `character` (bpchar), MySQL
+     * and SQLite `char`. Not VARCHAR, whose trailing spaces are data.
+     */
+    public static function isFixedChar(string $type): bool
+    {
+        return in_array($type, ['character', 'char', 'bpchar', 'nchar'], true);
+    }
+
+    /** @param array{type: string, float: ?string, int: bool} $column */
     private static function value(mixed $v, array $column): int|string|null
     {
         if ($v === null) {
@@ -79,7 +90,9 @@ final class Normaliser
             }
         }
 
-        return self::text($v);
+        $text = self::text($v);
+
+        return self::isFixedChar($column['type']) ? rtrim($text, ' ') : $text;
     }
 
     private static function text(mixed $v): string

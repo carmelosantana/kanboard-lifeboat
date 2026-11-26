@@ -3,6 +3,7 @@ namespace Kanboard\Plugin\Lifeboat\Model;
 
 use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
 use Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan;
+use Kanboard\Plugin\Lifeboat\Core\Copy\ValueChecks;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Core\Policy;
@@ -14,9 +15,8 @@ use Kanboard\Plugin\Lifeboat\Core\Policy;
  * - Version gate (thrown at once): the archive's Kanboard version must equal the target's (version_mismatch), and
  *   each archive plugin with tables that the target has installed must be at the archive's version
  *   (plugin_version_mismatch; names compared case-insensitively). Lifeboat itself is exempt: its tables are never
- *   restored. An archive plugin the target lacks is not a mismatch: its tables show up as unowned. Phase 1
- *   restores into the same engine only; a cross-engine archive is version_mismatch {reason: engine} until the
- *   cross-engine checks land (Task 17).
+ *   restored. An archive plugin the target lacks is not a mismatch: its tables show up as unowned. An archive
+ *   from another engine passes the same two gates; per-engine schema numbers are never compared (Decision 6).
  * - table_unowned (blocking until acknowledged exactly): archive tables the target lacks, each with the archive
  *   plugin that would own it when that can be told (a missing plugin whose lowercase name prefixes the table, or
  *   the only missing plugin with tables), else null.
@@ -26,6 +26,11 @@ use Kanboard\Plugin\Lifeboat\Core\Policy;
  * - duplicate_casefold (blocking, MySQL target only): unique columns (and the primary key) whose archive values
  *   collide once MySQL folds case and trailing spaces. mb_strtolower approximates utf8mb4_unicode_ci, which also
  *   folds accents: an accent-only collision is not caught here (the copy itself would then fail and roll back).
+ * - Cross-engine only (the archive's source engine is not the target's): every planned table's archive rows go
+ *   through ValueChecks before anything is written (Decision 13). length_exceeded, invalid_utf8 and, on a Postgres
+ *   target, nul_in_text are each a check (blocking), whose detail lists up to ValueChecks::LIMIT findings
+ *   {code, table, column, id}: never a value, and the id only for an integer key. Columns the target lacks are
+ *   dropped, not scanned, and listed in the report (ruling R35).
  * - disk_space: free space under tmp/ must be twice the archive size (the plaintext copy plus staging); thrown by
  *   diskSpace(), which the restore runs before it decrypts.
  * - files_in_webroot (warning): realpath(FILES_DIR) lies inside the Kanboard root and the exposure probe (ruling
@@ -74,6 +79,7 @@ final class Preflight
     }
 
     /**
+     * @param bool $crossEngine the archive comes from another engine than the target's: the value scan runs
      * @throws LifeboatException version_mismatch, plugin_version_mismatch; fk_cycle and archive_invalid from the
      *     copy plan
      */
@@ -82,9 +88,6 @@ final class Preflight
         $checks = $this->diskCheck === null ? [] : [$this->diskCheck];
         if ($m->kanboardVersion !== $env->kanboardVersion()) {
             throw new LifeboatException('version_mismatch', ['archive' => $m->kanboardVersion, 'target' => $env->kanboardVersion()]);
-        }
-        if ($crossEngine) {
-            throw new LifeboatException('version_mismatch', ['reason' => 'engine', 'archive' => $m->sourceEngine, 'target' => $env->driver()]);
         }
         $checks[] = ['id' => 'version', 'ok' => true, 'detail' => ['archive' => $m->kanboardVersion, 'target' => $env->kanboardVersion()]];
         $checks[] = ['id' => 'plugin_versions', 'ok' => true, 'detail' => ['plugins' => $this->pluginGate($m, $env)]];
@@ -99,6 +102,9 @@ final class Preflight
 
         if ($env->driver() === 'mysql') {
             $checks[] = $this->caseFold($plan);
+        }
+        if ($crossEngine) {
+            array_push($checks, ...$this->values($plan, $env->driver()));
         }
         if ($this->exposed !== null && self::inside($env->filesDir(), $env->rootDir())) {
             $exposed = ($this->exposed)();
@@ -253,6 +259,31 @@ final class Preflight
         }
 
         return ['id' => 'duplicate_casefold', 'ok' => true, 'detail' => []];
+    }
+
+    /**
+     * The cross-engine value scan over every planned table: one check per code the target can raise, each listing
+     * at most ValueChecks::LIMIT findings.
+     *
+     * @return list<array{id: string, ok: bool, detail: array}>
+     */
+    private function values(CopyPlan $plan, string $engine): array
+    {
+        $codes = $engine === 'postgres' ? ['length_exceeded', 'nul_in_text', 'invalid_utf8'] : ['length_exceeded', 'invalid_utf8'];
+        $found = array_fill_keys($codes, []);
+        foreach ($plan->tables as $table) {
+            foreach (ValueChecks::scan($plan->info[$table], ($this->rowsFor)($table), $engine) as $finding) {
+                if (count($found[$finding['code']]) < ValueChecks::LIMIT) {
+                    $found[$finding['code']][] = $finding;
+                }
+            }
+        }
+        $checks = [];
+        foreach ($found as $code => $findings) {
+            $checks[] = ['id' => $code, 'ok' => $findings === [], 'detail' => $findings === [] ? [] : ['findings' => $findings]];
+        }
+
+        return $checks;
     }
 
     private static function inside(string $dir, string $root): bool

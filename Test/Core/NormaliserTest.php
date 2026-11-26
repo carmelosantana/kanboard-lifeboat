@@ -127,6 +127,20 @@ class NormaliserTest extends TestCase
         Normaliser::float(1.0, 'half');
     }
 
+    public function testFixedLengthCharDropsItsPadding(): void
+    {
+        // Postgres pads CHAR(n) with spaces ('en' in users.language CHAR(5) reads 'en   '), MySQL strips them and
+        // SQLite keeps what it was given: trailing spaces in a fixed-length column are padding on every engine.
+        $t = self::table(['id' => ['integer', null], 'language' => ['character', null], 'currency' => ['char', null],
+            'name' => ['character varying', null], 'body' => ['text', null]]);
+
+        $this->assertSame(['body' => 'b  ', 'currency' => 'US', 'id' => 1, 'language' => '', 'name' => 'n  '],
+            Normaliser::row(['id' => 1, 'language' => '     ', 'currency' => 'US ', 'name' => 'n  ', 'body' => 'b  '], $t));
+        $this->assertSame(' x', Normaliser::row(['language' => ' x   '], $t)['language'], 'leading spaces are data');
+        $this->assertTrue(Normaliser::isFixedChar('character') && Normaliser::isFixedChar('char') && Normaliser::isFixedChar('bpchar'));
+        $this->assertFalse(Normaliser::isFixedChar('character varying') || Normaliser::isFixedChar('varchar') || Normaliser::isFixedChar('text'));
+    }
+
     public function testLineRefusesInvalidUtf8(): void
     {
         $this->expectException(JsonException::class);

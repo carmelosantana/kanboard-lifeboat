@@ -22,8 +22,10 @@ use PDO;
 use Pimple\Container;
 
 /**
- * Container key `lifeboatRestore`: restore an archive into the current database, same engine (spec: Flows →
- * Restore, steps 1–8; Decisions 6, 14, 17; ruling R25).
+ * Container key `lifeboatRestore`: restore an archive into the current database (spec: Flows → Restore, steps 1–8;
+ * Decisions 6, 13, 14, 17; ruling R25). The archive may come from another engine (Task 17): the pre-flight then
+ * also runs the value scan (ValueChecks), so a value the target would refuse or cut stops the restore before the
+ * lease, and the copy keeps the shared columns at the target's float precision.
  *
  * An archive is a lifeboat_archives id, or the bare file name of an archive dropped into DATA_DIR/lifeboat/import/
  * (the archive-name pattern, a regular file directly in that directory, never a symlink or a path).

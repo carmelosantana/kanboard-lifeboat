@@ -6,8 +6,9 @@ namespace Kanboard\Plugin\Lifeboat\Model;
  *
  * A check is {id, ok, detail}. A failing check with detail level `warning` informs only. A failing check otherwise
  * blocks, and its id is the frozen error code the restore refuses with: `table_unowned` (lifted by acknowledging
- * exactly the unowned tables) and `duplicate_casefold`. Names only: usernames, table and setting names, never a
- * token, hash or secret.
+ * exactly the unowned tables), `duplicate_casefold` and, for an archive from another engine, `length_exceeded`,
+ * `nul_in_text` and `invalid_utf8` (detail `findings`: {code, table, column, id} each, at most 50 per code). Names
+ * only: usernames, table, column and setting names and integer row ids, never a value, token, hash or secret.
  */
 final readonly class PreflightReport
 {
@@ -43,9 +44,33 @@ final readonly class PreflightReport
             'table_unowned' => t('Every table has an owner here'),
             'no_usable_admin' => t('The archive has an admin with a local password'),
             'duplicate_casefold' => t('No values that collide by letter case'),
+            'length_exceeded' => t('Every value fits its column here'),
+            'nul_in_text' => t('No text value holds a NUL byte'),
+            'invalid_utf8' => t('Every text value is valid UTF-8'),
             'files_in_webroot' => t('Attachments are not served by the web server'),
             'files_in_webroot_unknown' => t('Attachments are not served by the web server (could not check)'),
         ];
+    }
+
+    /**
+     * Where a value check found something, one line per finding: "table.column, row id N", or without the id when
+     * the row's key is not one integer (it may be a secret). Plain text: the caller escapes it.
+     *
+     * @param array{id: string, ok: bool, detail: array} $check
+     * @return list<string>
+     */
+    public static function findingLines(array $check): array
+    {
+        $lines = [];
+        foreach ($check['detail']['findings'] ?? [] as $f) {
+            $where = $f['table'].'.'.$f['column'];
+            $lines[] = is_int($f['id']) ? t('%s, row id %d', $where, $f['id']) : t('%s, a row whose key is not shown', $where);
+        }
+        if (count($lines) >= \Kanboard\Plugin\Lifeboat\Core\Copy\ValueChecks::LIMIT) {
+            $lines[] = t('(the first %d)', \Kanboard\Plugin\Lifeboat\Core\Copy\ValueChecks::LIMIT);
+        }
+
+        return $lines;
     }
 
     /**

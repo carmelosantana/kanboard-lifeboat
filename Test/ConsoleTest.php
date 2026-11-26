@@ -436,6 +436,25 @@ class ConsoleTest extends LifeboatTestCase
         $this->assertSame(['plug_extra'], $this->lastDetail()['skipped_tables']);
     }
 
+    public function testValueFindingsBlockTheRestore(): void
+    {
+        // A SQLite archive into a MySQL Kanboard: users.api_access_token is VARCHAR(255), MySQL refuses longer.
+        $this->container['db']->getConnection()->prepare('UPDATE users SET api_access_token = ? WHERE id = 1')->execute(['leaked'.str_repeat('x', 250)]);
+        $id = $this->backup();
+        $this->setTitle('changed title');
+        $this->container['lifeboatEnv']->driverName = 'mysql';
+        $archives = count($this->archiveRows());
+
+        $t = $this->cli('lifeboat:restore', ['archive' => (string) $id, '--yes' => true]);
+
+        $this->assertSame(2, $t->getStatusCode());
+        $this->assertSame("error: length_exceeded\n", $t->getErrorOutput());
+        $this->assertStringContainsString('[no     ] Every value fits its column here', $t->getDisplay());
+        $this->assertStringContainsString('    users.api_access_token, row id 1', $t->getDisplay());
+        $this->assertStringNotContainsString('leaked', $t->getDisplay());
+        $this->assertUntouched($archives);
+    }
+
     public function testCommandsHonourTheLease(): void
     {
         $id = $this->backup();

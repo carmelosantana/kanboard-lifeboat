@@ -152,6 +152,23 @@ class RestoreUiTest extends LifeboatControllerCase
         $this->assertStringContainsString('name="confirm"', $out, 'shown, not blocking (ack gate is v1.0.0)');
     }
 
+    public function testPreflightListsValueFindingsWithoutTheValue(): void
+    {
+        // A SQLite archive into a Postgres Kanboard: a NUL byte in a title is named by table, column and id.
+        $this->container['db']->getConnection()->prepare('UPDATE tasks SET title = ? WHERE id = 1')->execute(["nul\0leaked"]);
+        $id = $this->backup();
+        $this->container['lifeboatEnv']->driverName = 'postgres';
+
+        [, , $out] = $this->ui('preflight', [], ['csrf_token' => $this->csrf(), 'source' => 'a'.$id]);
+
+        $this->assertStringContainsString('lifeboat-findings', $out);
+        $this->assertStringContainsString('tasks.title, row id 1', $out);
+        $this->assertStringContainsString('No text value holds a NUL byte', $out);
+        $this->assertStringNotContainsString('leaked', $out);
+        $this->assertStringContainsString('cannot be restored here', $out);
+        $this->assertStringNotContainsString('name="confirm"', $out);
+    }
+
     public function testPreflightShowsTheChecklistAndTheWarning(): void
     {
         $id = $this->backup();

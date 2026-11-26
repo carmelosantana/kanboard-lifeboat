@@ -2,6 +2,7 @@
 namespace Kanboard\Plugin\Lifeboat\Core\Copy;
 
 use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
+use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
@@ -28,6 +29,9 @@ final readonly class CopyPlan
      * @param array<string, list<string>> $droppedColumns table => manifest columns the target lacks (only tables with any)
      * @param array<string, TableInfo> $info table => the target's TableInfo
      * @param array<string, TableInfo> $guarded target tables outside the plan with a foreign key into it, sorted
+     * @param array<string, list<string>> $padded table => planned columns that are fixed-length CHAR on the target
+     *     (Normaliser::isFixedChar()): the engine pads or strips their trailing spaces, so the Verifier compares
+     *     them without (only tables with any)
      */
     public function __construct(
         public array $tables,
@@ -36,6 +40,7 @@ final readonly class CopyPlan
         public array $droppedColumns,
         public array $info,
         public array $guarded = [],
+        public array $padded = [],
     ) {
     }
 
@@ -62,6 +67,7 @@ final readonly class CopyPlan
         $precision = [];
         $dropped = [];
         $info = [];
+        $padded = [];
         foreach ($m->tables as $t) {
             $name = $t['name'];
             if (in_array($name, Policy::NEVER_COPIED, true) || Policy::isOwnTable($name) || isset($skip[$name])) {
@@ -79,6 +85,10 @@ final readonly class CopyPlan
             $missing = array_values(array_diff($t['columns'], $columns[$name]));
             if ($missing !== []) {
                 $dropped[$name] = $missing;
+            }
+            $fixed = array_values(array_filter($columns[$name], fn (string $c) => Normaliser::isFixedChar($have[$c]['type'])));
+            if ($fixed !== []) {
+                $padded[$name] = $fixed;
             }
             $precision[$name] = [];
             foreach ($columns[$name] as $c) {
@@ -105,6 +115,6 @@ final readonly class CopyPlan
             }
         }
 
-        return new self($order, $columns, $precision, $dropped, $info, $guarded);
+        return new self($order, $columns, $precision, $dropped, $info, $guarded, $padded);
     }
 }

@@ -29,6 +29,14 @@ $checkLabels = \Kanboard\Plugin\Lifeboat\Model\PreflightReport::checkLabels();
     <li class="<?= $check['ok'] ? 'lifeboat-ok' : ($warning ? 'lifeboat-warn' : 'lifeboat-fail') ?>">
         <?= $this->text->e($checkLabels[$check['id']] ?? $check['id']) ?>
         — <?= $this->text->e($check['ok'] ? t('yes') : ($warning ? t('warning') : t('no'))) ?>
+        <?php $findings = \Kanboard\Plugin\Lifeboat\Model\PreflightReport::findingLines($check) ?>
+        <?php if ($findings !== []): ?>
+        <ul class="lifeboat-findings">
+            <?php foreach ($findings as $line): ?>
+            <li><?= $this->text->e($line) ?></li>
+            <?php endforeach ?>
+        </ul>
+        <?php endif ?>
     </li>
     <?php endforeach ?>
 </ul>

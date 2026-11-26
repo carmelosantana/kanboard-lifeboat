@@ -40,7 +40,8 @@ class PreflightTest extends LifeboatTestCase
     {
         $preflight = new Preflight(fn (string $t): array => $rows[$t] ?? [], $exposed);
 
-        return $preflight->run($m, new Introspector($this->container['db']->getConnection()), $this->env(), false);
+        // As RestoreService decides it: the archive's engine against the target's.
+        return $preflight->run($m, new Introspector($this->container['db']->getConnection()), $this->env(), $m->sourceEngine !== $this->env()->driver());
     }
 
     private static function user(int $id, string $name, array $over = []): array
@@ -232,6 +233,111 @@ class PreflightTest extends LifeboatTestCase
         } finally {
             rmdir($this->env()->files);
         }
+    }
+
+    public function testCrossEngineKeepsTheVersionGates(): void
+    {
+        // Task 17 lifts the engine refusal; the Kanboard and plugin version gates stay (Decision 6).
+        $this->env()->driverName = 'postgres';
+        $e = self::assertCode('version_mismatch', fn () => $this->preflight($this->manifest(['users' => self::USER_COLUMNS], [], '1.0.0')));
+        $this->assertSame(['archive' => '1.0.0', 'target' => $this->env()->kanboardVersion()], $e->context());
+
+        $this->env()->pluginList = [['name' => 'Notes', 'version' => '2.0.0', 'has_tables' => true]];
+        self::assertCode('plugin_version_mismatch', fn () => $this->preflight($this->manifest(['users' => self::USER_COLUMNS], [['name' => 'Notes', 'version' => '1.0.0', 'has_tables' => true]])));
+
+        $report = $this->preflight($this->manifest(['users' => self::USER_COLUMNS]), ['users' => [self::user(1, 'admin', ['role' => 'app-admin'])]]);
+        $this->assertFalse($report->blocking([]), 'a SQLite archive restores into a Postgres target');
+        $this->assertSame('sqlite', $report->archive['source_engine']);
+    }
+
+    public function testNulToPostgresRefused(): void
+    {
+        $m = $this->manifest(['users' => self::USER_COLUMNS]);
+        $rows = ['users' => [self::user(1, 'admin', ['role' => 'app-admin']), self::user(2, "ad\0min-leak")]];
+
+        // Same engine (SQLite into SQLite): no value scan.
+        $this->assertNull(self::check($this->preflight($m, $rows), 'nul_in_text'));
+        // MySQL keeps a NUL byte: only a Postgres target refuses it.
+        $this->env()->driverName = 'mysql';
+        $this->assertNull(self::check($this->preflight($m, $rows), 'nul_in_text'));
+
+        $this->env()->driverName = 'postgres';
+        $report = $this->preflight($m, $rows);
+        $check = self::check($report, 'nul_in_text');
+        $this->assertSame(['id' => 'nul_in_text', 'ok' => false, 'detail' => ['findings' => [
+            ['code' => 'nul_in_text', 'table' => 'users', 'column' => 'username', 'id' => 2],
+        ]]], $check);
+        $this->assertTrue($report->blocking([]));
+        $this->assertSame('nul_in_text', $report->firstBlocking([])['id']);
+        $this->assertStringNotContainsString('leak', json_encode($report->toArray()), 'the value is never shown');
+        $this->assertSame("ad\0min-leak", $rows['users'][1]['username'], 'never stripped');
+    }
+
+    public function testInvalidUtf8Refused(): void
+    {
+        $this->env()->driverName = 'postgres';
+        $m = $this->manifest(['users' => self::USER_COLUMNS]);
+        $report = $this->preflight($m, ['users' => [self::user(1, 'admin', ['role' => 'app-admin']), self::user(5, "bad-\xC3\x28-leak")]]);
+
+        $check = self::check($report, 'invalid_utf8');
+        $this->assertFalse($check['ok']);
+        $this->assertSame([['code' => 'invalid_utf8', 'table' => 'users', 'column' => 'username', 'id' => 5]], $check['detail']['findings']);
+        $this->assertTrue(self::check($report, 'length_exceeded')['ok']);
+        $this->assertSame('invalid_utf8', $report->firstBlocking([])['id']);
+        $this->assertStringNotContainsString('leak', json_encode($report->toArray(), JSON_INVALID_UTF8_SUBSTITUTE));
+    }
+
+    public function testLongStringToMysqlRefusedNamesRow(): void
+    {
+        // users.api_access_token is VARCHAR(255): MySQL counts characters there, so 255 emoji (1020 bytes) fit
+        // and 256 ASCII characters do not. The token itself never reaches the report.
+        $this->env()->driverName = 'mysql';
+        $m = $this->manifest(['users' => self::USER_COLUMNS]);
+        $report = $this->preflight($m, ['users' => [
+            self::user(1, 'admin', ['role' => 'app-admin']),
+            self::user(3, 'long', ['api_access_token' => 'tok-leak'.str_repeat('a', 248)]),
+            self::user(4, 'emoji', ['api_access_token' => str_repeat('🛟', 255)]),
+        ]]);
+
+        $check = self::check($report, 'length_exceeded');
+        $this->assertSame(['id' => 'length_exceeded', 'ok' => false, 'detail' => ['findings' => [
+            ['code' => 'length_exceeded', 'table' => 'users', 'column' => 'api_access_token', 'id' => 3],
+        ]]], $check);
+        $this->assertTrue(self::check($report, 'invalid_utf8')['ok']);
+        $this->assertNull(self::check($report, 'nul_in_text'), 'a MySQL target keeps NUL bytes');
+        $this->assertSame('length_exceeded', $report->firstBlocking([])['id']);
+        $this->assertStringNotContainsString('tok-leak', json_encode($report->toArray()));
+    }
+
+    public function testValueFindingsStopAtFiftyPerCode(): void
+    {
+        $this->env()->driverName = 'postgres';
+        $users = [self::user(1, 'admin', ['role' => 'app-admin'])];
+        for ($id = 2; $id <= 80; $id++) {
+            $users[] = self::user($id, "nul\0$id");
+        }
+        $report = $this->preflight($this->manifest(['users' => self::USER_COLUMNS]), ['users' => $users]);
+
+        $this->assertSame(range(2, 51), array_column(self::check($report, 'nul_in_text')['detail']['findings'], 'id'));
+    }
+
+    public function testLegacyColumnsDroppedAndReported(): void
+    {
+        // A SQLite archive still carries users.is_admin and is_project_admin; a MySQL or Postgres Kanboard never
+        // had them. Ruling R35: listed in the pre-flight, not a refusal.
+        $pdo = $this->container['db']->getConnection();
+        $pdo->exec('DROP INDEX users_admin_idx');
+        $pdo->exec('ALTER TABLE users DROP COLUMN is_admin');
+        $pdo->exec('ALTER TABLE users DROP COLUMN is_project_admin');
+        $this->env()->driverName = 'postgres';
+        $m = $this->manifest(['users' => [...self::USER_COLUMNS, 'is_admin', 'is_project_admin']]);
+
+        $report = $this->preflight($m, ['users' => [self::user(1, 'admin', ['role' => 'app-admin', 'is_admin' => "\0", 'is_project_admin' => 0])]]);
+
+        $this->assertSame(['users' => ['is_admin', 'is_project_admin']], $report->droppedColumns);
+        $this->assertSame(['users' => ['is_admin', 'is_project_admin']], $report->toArray()['dropped_columns']);
+        $this->assertTrue(self::check($report, 'nul_in_text')['ok'], 'a dropped column is never copied, so never scanned');
+        $this->assertFalse($report->blocking([]));
     }
 
     private static function check(PreflightReport $r, string $id): ?array

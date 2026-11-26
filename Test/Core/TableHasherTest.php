@@ -62,6 +62,20 @@ class TableHasherTest extends TestCase
         );
     }
 
+    public function testPaddedColumnsIgnoreTrailingSpaces(): void
+    {
+        // A fixed-length CHAR column on the target: an archive's 'US ' (SQLite TEXT, or Postgres padding kept by
+        // an older archive) and the target's 'US' hash alike there, and only there.
+        $columns = ['currency', 'id'];
+        $archive = [['id' => 1, 'currency' => 'US ']];
+        $target = [['id' => 1, 'currency' => 'US']];
+
+        $this->assertNotSame(TableHasher::hash($archive, $columns, []), TableHasher::hash($target, $columns, []));
+        $this->assertSame(TableHasher::hash($archive, $columns, [], ['currency']), TableHasher::hash($target, $columns, [], ['currency']));
+        $this->assertNotSame(TableHasher::hash([['id' => 1, 'currency' => ' US']], $columns, [], ['currency']), TableHasher::hash($target, $columns, [], ['currency']));
+        $this->assertSame('{"currency":"US","id":1}', (new TableHasher($columns, [], ['currency']))->add($archive[0]));
+    }
+
     public function testOverrideLeavesNonNumericTextAlone(): void
     {
         // Normaliser keeps a value that isn't a number as text ('abc' in SQLite NUMERIC, Postgres 'Infinity');

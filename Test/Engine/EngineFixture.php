@@ -3,6 +3,7 @@ namespace Kanboard\Plugin\Lifeboat\Test\Engine;
 
 use Kanboard\Core\Security\Role;
 use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use PDO;
 use PHPUnit\Framework\TestCase;
 use PicoDb\Database;
@@ -182,13 +183,21 @@ final class EngineFixture
         $rows = self::basicRows();
         if ($profile === 'edge') {
             $rows = array_merge_recursive($rows, self::edgeRows());
+            // Plugin rows only where the plugin's tables exist (fresh() builds Kanboard's core tables only).
+            $have = (new Introspector($pdo))->tables();
+            foreach (self::pluginEdgeRows() as $table => $list) {
+                if (in_array($table, $have, true)) {
+                    $rows[$table] = $list;
+                }
+            }
         }
 
+        $q = fn (string $id) => Connection::quoteIdentifier(Connection::driver($pdo), $id);
         $pdo->beginTransaction();
         foreach ($rows as $table => $list) {
             foreach ($list as $row) {
                 $cols = array_keys($row);
-                $pdo->prepare('INSERT INTO '.$table.' ('.implode(', ', $cols).') VALUES ('.implode(', ', array_fill(0, count($cols), '?')).')')
+                $pdo->prepare('INSERT INTO '.$q($table).' ('.implode(', ', array_map($q, $cols)).') VALUES ('.implode(', ', array_fill(0, count($cols), '?')).')')
                     ->execute(array_values($row));
             }
         }
@@ -197,7 +206,7 @@ final class EngineFixture
         // Ids are explicit so every engine holds the same rows; Postgres sequences don't follow explicit ids.
         if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
             foreach (array_keys($rows) as $table) {
-                if (array_key_exists('id', $rows[$table][0])) {
+                if ($rows[$table] !== [] && array_key_exists('id', $rows[$table][0])) {
                     $pdo->query("SELECT setval(pg_get_serial_sequence('$table', 'id'), (SELECT MAX(id) FROM $table))");
                 }
             }
@@ -327,6 +336,25 @@ final class EngineFixture
         require_once $want;
     }
 
+    /**
+     * SchedulerPlugin's rows for the edge profile (its tables exist when a test builds them, as
+     * CrossRestoreEngineTest does through TargetSchemaBuilder): ids at 2^31−1, the INT maximum on MySQL and
+     * Postgres, and `trigger`, a reserved word on MySQL.
+     */
+    private static function pluginEdgeRows(): array
+    {
+        $t = 1795000000;
+
+        return [
+            'scheduler_runs' => [
+                ['id' => 2147483647, 'started_at' => $t, 'finished_at' => $t + 2, 'trigger' => 'cron', 'moved_count' => 1, 'is_dry_run' => 0],
+            ],
+            'scheduler_moves' => [
+                ['id' => 2147483646, 'run_id' => 2147483647, 'project_id' => 1, 'task_id' => 2147483000, 'old_date' => $t, 'new_date' => $t + 86400, 'reason' => 'overdue 🛟'],
+            ],
+        ];
+    }
+
     /** @return array<string, array<int, array<string, mixed>>> table => rows, in insert order */
     private static function basicRows(): array
     {
@@ -385,8 +413,10 @@ final class EngineFixture
     }
 
     /**
-     * Values a cross-engine copy can get wrong: emoji, ids near 2^31−1, a BIGINT timestamp near 2^53, and
-     * case-folding pairs where no unique constraint applies.
+     * Values a cross-engine copy can get wrong: emoji, ids near 2^31−1, a BIGINT timestamp near 2^53, case-folding
+     * pairs where no unique constraint applies, floats with more digits than a 4-byte float keeps (MySQL FLOAT,
+     * Postgres real: compared at single precision, Decision 13), and a currency code shorter than its CHAR(3) on
+     * MySQL and Postgres (Postgres pads it, MySQL strips the padding).
      */
     private static function edgeRows(): array
     {
@@ -397,13 +427,17 @@ final class EngineFixture
                 ['id' => 2147483000, 'title' => 'Emoji 🛟 and ü, ß, 漢字', 'description' => "Line one\nLine two\t🚣", 'date_creation' => $t,
                     'date_modification' => $t, 'date_moved' => $t, 'date_due' => 9007199254740000, 'color_id' => 'red', 'project_id' => 1,
                     'column_id' => 1, 'swimlane_id' => 1, 'owner_id' => 2, 'creator_id' => 2, 'position' => 2, 'is_active' => 1, 'score' => 2147483000,
-                    'time_estimated' => 0.1, 'time_spent' => 0.2],
+                    'time_estimated' => 0.123456789, 'time_spent' => 0.2],
                 ['id' => 2147483001, 'title' => 'Case pair', 'description' => '', 'date_creation' => $t, 'date_modification' => $t, 'date_moved' => $t,
                     'color_id' => 'grey', 'project_id' => 1, 'column_id' => 1, 'swimlane_id' => 1, 'owner_id' => 0, 'creator_id' => 2,
                     'position' => 3, 'is_active' => 1, 'score' => 0, 'time_estimated' => 0, 'time_spent' => 0],
                 ['id' => 2147483002, 'title' => 'CASE PAIR', 'description' => '', 'date_creation' => $t, 'date_modification' => $t, 'date_moved' => $t,
                     'color_id' => 'grey', 'project_id' => 1, 'column_id' => 1, 'swimlane_id' => 1, 'owner_id' => 0, 'creator_id' => 2,
                     'position' => 4, 'is_active' => 1, 'score' => 0, 'time_estimated' => 0, 'time_spent' => 0],
+            ],
+            'currencies' => [
+                ['currency' => 'XTS', 'rate' => 1.23456789],
+                ['currency' => 'ZZ', 'rate' => 0.5],
             ],
             'comments' => [
                 ['id' => 2147483000, 'task_id' => 2147483000, 'user_id' => 2, 'date_creation' => $t, 'date_modification' => $t,

@@ -21,9 +21,11 @@ use PDO;
  *    (LEFT JOIN … WHERE parent IS NULL). Needed because MySQL copies with foreign key checks off and SQLite defers
  *    them.
  * 2. Per planned table, in insert order: the row count, then the SHA-256 over the plan's columns at the plan's
- *    float precision. Against the manifest's own count and hash when the plan copies exactly the manifest's
- *    columns at its precision; otherwise (a dropped column, a single-precision side) against the same hash of
- *    the archive's rows, which then needs $rowsFor.
+ *    float precision (single for a column that is single on either side, Decision 13), fixed-length CHAR columns
+ *    of the target without trailing spaces (CopyPlan::$padded). Against the manifest's own count and hash when the
+ *    plan copies exactly the manifest's columns at its precision with no padded column; otherwise (a dropped
+ *    column, a single-precision side, a CHAR column) against the same hash of the archive's rows, which then needs
+ *    $rowsFor. A cross-engine restore takes the second path for most tables.
  *
  * Failures are verify_failed {table, id, row, check: orphan|count|hash}, naming the first bad row without any of its
  * values. A primary key can be a secret (password_reset.token, invites' token), so `id` is the key only when it is
@@ -84,17 +86,18 @@ final class Verifier
     {
         $columns = $plan->columns[$table];
         $precision = $plan->floatPrecision[$table];
+        $padded = $plan->padded[$table] ?? [];
         $info = $plan->info[$table];
-        $actual = new TableHasher($columns, $precision);
+        $actual = new TableHasher($columns, $precision, $padded);
         foreach (self::targetRows($pdo, $info) as $row) {
             $actual->add($row);
         }
 
         $meta = $m->table($table);
-        if (self::sameAsManifest($columns, $precision, $meta)) {
+        if ($padded === [] && self::sameAsManifest($columns, $precision, $meta)) {
             [$rows, $sha] = [$meta['rows'], $meta['sha256']];
         } elseif ($rowsFor !== null) {
-            $expected = new TableHasher($columns, $precision);
+            $expected = new TableHasher($columns, $precision, $padded);
             foreach ($rowsFor($table) as $row) {
                 $expected->add($row);
             }
@@ -105,7 +108,7 @@ final class Verifier
 
         $check = $actual->rows() !== $rows ? 'count' : ($actual->digest() !== $sha ? 'hash' : null);
         if ($check !== null) {
-            [$id, $row] = $rowsFor === null ? [null, null] : $this->firstDifference($pdo, $info, $columns, $precision, $rowsFor($table));
+            [$id, $row] = $rowsFor === null ? [null, null] : $this->firstDifference($pdo, $info, $columns, $precision, $padded, $rowsFor($table));
             throw new LifeboatException('verify_failed', ['table' => $table, 'id' => $id, 'row' => $row, 'check' => $check]);
         }
     }
@@ -116,11 +119,11 @@ final class Verifier
      *
      * @return array{0: ?int, 1: ?int}
      */
-    private function firstDifference(PDO $pdo, TableInfo $info, array $columns, array $precision, iterable $expectedRows): array
+    private function firstDifference(PDO $pdo, TableInfo $info, array $columns, array $precision, array $padded, iterable $expectedRows): array
     {
         $position = 0;
-        $expectedHasher = new TableHasher($columns, $precision);
-        $actualHasher = new TableHasher($columns, $precision);
+        $expectedHasher = new TableHasher($columns, $precision, $padded);
+        $actualHasher = new TableHasher($columns, $precision, $padded);
         $expected = (fn () => yield from $expectedRows)();
         $actual = self::targetRows($pdo, $info);
         while ($expected->valid() || $actual->valid()) {
