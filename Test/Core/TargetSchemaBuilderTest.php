@@ -282,6 +282,7 @@ class TargetSchemaBuilderTest extends TestCase
             'dot segment' => ["require_once __DIR__.'/../Model/../Model/Probe.php';"],
             'a symlink' => ["require_once __DIR__.'/../Model/Link.php';"],
             'into Schema/' => ["require_once __DIR__.'/../Schema/Other.php';"],
+            'into schema/, lower case' => ["require_once __DIR__.'/../schema/Other.php';"],
             'not a .php file' => ["require_once __DIR__.'/../Model/Probe.txt';"],
             'missing file' => ["require_once __DIR__.'/../Model/Missing.php';"],
             'not __DIR__' => ["require_once dirname(__DIR__).'/Model/Probe.php';"],
@@ -302,8 +303,26 @@ class TargetSchemaBuilderTest extends TestCase
         file_put_contents("$plugin/Model/Probe.php", "<?php\n");
         file_put_contents("$plugin/Model/Probe.txt", "<?php\n");
         file_put_contents("$plugin/Schema/Other.php", "<?php\n");
+        mkdir("$plugin/schema", 0700);
+        file_put_contents("$plugin/schema/Other.php", "<?php\n");
         symlink("$plugin/Model/Probe.php", "$plugin/Model/Link.php");
         file_put_contents("$plugin/Schema/Sqlite.php", "<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nconst VERSION = 1;\n\nfunction version_1(\$pdo)\n{\n    $line\n}\n");
+
+        $this->assertRefused(new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()), [self::lifeboat(), ['name' => 'LbProbe', 'dir' => $plugin]]);
+    }
+
+    /**
+     * The plugin's Model/ is a symlink to a directory outside it holding a regular Probe.php: the file itself is no
+     * link, so only the realpath($path) !== $path comparison catches it.
+     */
+    public function testRefusesARequireThroughASymlinkedDirectory(): void
+    {
+        $plugin = $this->dir.'/LbProbe';
+        mkdir("$plugin/Schema", 0700, true);
+        mkdir($this->dir.'/outside', 0700);
+        file_put_contents($this->dir.'/outside/Probe.php', "<?php\n");
+        symlink($this->dir.'/outside', "$plugin/Model");
+        file_put_contents("$plugin/Schema/Sqlite.php", "<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nconst VERSION = 1;\n\nfunction version_1(\$pdo)\n{\n    require_once __DIR__.'/../Model/Probe.php';\n}\n");
 
         $this->assertRefused(new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()), [self::lifeboat(), ['name' => 'LbProbe', 'dir' => $plugin]]);
     }

@@ -141,9 +141,9 @@ final class TargetSchemaBuilder
 
     /**
      * R47: every `require_once __DIR__.'/../<rel>.php';` line of a plugin schema, rewritten to the absolute path.
-     * <rel> is plain segments ending in .php and must name a regular file inside $pluginDir, outside Schema/, with no
-     * symlink on the way (its realpath is exactly the joined path). Answers the rewritten source and the source with
-     * those lines removed, which strip() then checks for anything else.
+     * <rel> is plain segments ending in .php and must name a regular file inside $pluginDir, outside Schema/ (in any
+     * case), with no symlink on the way (its realpath is exactly the joined path). Answers the rewritten source and the
+     * source with those lines removed, which strip() then checks for anything else.
      *
      * @return array{0: string, 1: string}
      */
@@ -155,7 +155,7 @@ final class TargetSchemaBuilder
         }
         $rewritten = preg_replace_callback(self::PLUGIN_REQUIRE, function (array $m) use ($root): string {
             $path = $root.'/'.$m[2];
-            if (preg_match(self::PLUGIN_REQUIRE_PATH, $m[2]) !== 1 || str_starts_with($m[2], 'Schema/')
+            if (preg_match(self::PLUGIN_REQUIRE_PATH, $m[2]) !== 1 || str_starts_with(strtolower($m[2]), 'schema/')
                 || is_link($path) || !is_file($path) || realpath($path) !== $path) {
                 throw new LifeboatException('archive_invalid', ['reason' => 'plugin require']);
             }
