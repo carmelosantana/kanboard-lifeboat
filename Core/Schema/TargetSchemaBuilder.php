@@ -18,8 +18,11 @@ use RuntimeException;
  * Lifeboat\TargetSchema\<Engine>\Plugin\<Name>. The copy rewrites exactly two anchored lines (ruling R39): the
  * namespace line and Kanboard's literal Migration require, pointed at the cached Migration copy. Anything else that
  * could load code or switch namespace (another namespace, require or include, a second Migration reference) is
- * refused with archive_invalid. A copy is named for the sha256 of its own content and checked against that hash
- * again right before it is included.
+ * refused with archive_invalid. A plugin schema may also load its own code (ruling R47): each
+ * `require_once __DIR__.'/../<rel>.php';` line, inside a function body too, becomes the absolute path literal,
+ * which must be a regular .php file inside that plugin's directory, outside Schema/, reached through no symlink.
+ * A copy is named for the sha256 of its own content and checked against that hash again right before it is
+ * included.
  *
  * The migrations then run the way Kanboard's database layer runs them (ruling R40): core per version (foreign keys
  * off, begin, version_<i>(), record the version, commit, foreign keys on), with the version in a schema_version
@@ -37,12 +40,11 @@ final class TargetSchemaBuilder
     // Statements a copy may not carry besides its two rewritten lines; \b keeps cfd_include_closed_tasks clear.
     private const FORBIDDEN = '/\bnamespace\b|\b(?:require|include)(?:_once)?\b|Migration\.php/i';
 
-    // Kanboard's Migration.php picks its last-insert-id query by reading the process's database driver constant,
-    // unqualified. PHP resolves that against the copy's own namespace first, so a constant of this name defined
-    // there gives the copy the target's engine (a Postgres process building MySQL would otherwise send LASTVAL()
-    // to MySQL). Core never reads the process's constant; the name is spelled in two parts only because the core
-    // isolation scan forbids the global name as text.
-    private const DRIVER_CONSTANT = 'DB_'.'DRIVER';
+    // R47's line: indentation, then a require of a path under the plugin dir, relative to Schema/.
+    private const PLUGIN_REQUIRE = "/^([ \t]*)require_once __DIR__\\.'\\/\\.\\.\\/([^']*)';$/m";
+
+    // The path itself: plain segments (no `.` or `..`, no empty one) ending in .php.
+    private const PLUGIN_REQUIRE_PATH = '/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\.php$/D';
 
     /**
      * Namespace => sha256 of the copy loaded into it in this process. The same content from another cache path
@@ -65,6 +67,10 @@ final class TargetSchemaBuilder
      */
     public function build(PDO $target, string $engine, array $plugins): void
     {
+        // A target that hides SQL errors would let a failed migration pass as built.
+        if ($target->getAttribute(PDO::ATTR_ERRMODE) !== PDO::ERRMODE_EXCEPTION) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'pdo_errmode']);
+        }
         if (!isset(self::DIALECTS[$engine]) || Connection::driver($target) !== $engine) {
             throw new InvalidArgumentException('The target is not a database of that engine');
         }
@@ -101,15 +107,15 @@ final class TargetSchemaBuilder
         foreach ($plugins as $plugin) {
             $from = 'Kanboard[\\\\]Plugin[\\\\]'.$plugin['name'].'[\\\\]Schema';
             $source = self::read(rtrim($plugin['dir'], '/').'/Schema/'.$dialect.'.php');
-            self::strip($source, $from, false);
+            [$source, $checked] = self::pluginRequires($source, $plugin['dir']);
+            self::strip($checked, $from, false);
             $pluginNamespaces[$plugin['name']] = $namespace.'\\Plugin\\'.$plugin['name'];
             $copies[] = [$this->store($dir, self::rewrite($source, $from, $pluginNamespaces[$plugin['name']])), $pluginNamespaces[$plugin['name']]];
         }
 
         // 2. Include each copy after checking it still holds what was written. Nothing has run yet.
-        $driverConstant = $namespace.'\\'.self::DRIVER_CONSTANT;
-        if (!defined($driverConstant)) {
-            define($driverConstant, $engine);
+        foreach ([$namespace, ...array_values($pluginNamespaces)] as $name) {
+            self::defineDriver($name, $engine);
         }
         foreach ($copies as [$path, $key]) {
             self::includeVerified($path, $key);
@@ -120,6 +126,48 @@ final class TargetSchemaBuilder
         foreach ($pluginNamespaces as $name => $pluginNamespace) {
             $this->migratePlugin($target, $engine, $name, $pluginNamespace);
         }
+    }
+
+    /**
+     * Kanboard's Migration.php picks its last-insert-id query by reading the database driver constant, unqualified;
+     * a plugin schema may do the same. PHP resolves such a name against the copy's own namespace first, so this
+     * constant there gives the copy the target's engine (a Postgres process building MySQL would otherwise send
+     * LASTVAL() to MySQL). It defines a new constant in Lifeboat's namespace and never reads Kanboard's global one.
+     */
+    private static function defineDriver(string $name, string $engine): void
+    {
+        defined($name.'\\DB_DRIVER') || define($name.'\\DB_DRIVER', $engine);
+    }
+
+    /**
+     * R47: every `require_once __DIR__.'/../<rel>.php';` line of a plugin schema, rewritten to the absolute path.
+     * <rel> is plain segments ending in .php and must name a regular file inside $pluginDir, outside Schema/, with no
+     * symlink on the way (its realpath is exactly the joined path). Answers the rewritten source and the source with
+     * those lines removed, which strip() then checks for anything else.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private static function pluginRequires(string $source, string $pluginDir): array
+    {
+        $root = realpath($pluginDir);
+        if ($root === false) {
+            throw new RuntimeException('A plugin directory is missing');
+        }
+        $rewritten = preg_replace_callback(self::PLUGIN_REQUIRE, function (array $m) use ($root): string {
+            $path = $root.'/'.$m[2];
+            if (preg_match(self::PLUGIN_REQUIRE_PATH, $m[2]) !== 1 || str_starts_with($m[2], 'Schema/')
+                || is_link($path) || !is_file($path) || realpath($path) !== $path) {
+                throw new LifeboatException('archive_invalid', ['reason' => 'plugin require']);
+            }
+
+            return $m[1].'require_once '.var_export($path, true).';';
+        }, $source);
+        $checked = preg_replace(self::PLUGIN_REQUIRE, '', $source);
+        if ($rewritten === null || $checked === null) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'plugin require']);
+        }
+
+        return [$rewritten, $checked];
     }
 
     private static function read(string $path): string
@@ -147,7 +195,7 @@ final class TargetSchemaBuilder
             $rest = preg_replace('/^'.preg_quote(self::MIGRATION_REQUIRE, '/').'$/m', '', $rest, 1, $requires);
         }
         if ($namespaces !== 1 || $rest === null || preg_match(self::FORBIDDEN, $rest) !== 0) {
-            throw new LifeboatException('archive_invalid', ['schema' => 'unexpected statement']);
+            throw new LifeboatException('archive_invalid', ['reason' => 'unexpected statement']);
         }
 
         return [$rest, $requires === 1];
@@ -180,16 +228,19 @@ final class TargetSchemaBuilder
     {
         $path = $dir.'/'.hash('sha256', $content).'.php';
         if (is_link($path)) {
-            throw new LifeboatException('archive_invalid', ['schema' => 'cache copy is a link']);
+            throw new LifeboatException('archive_invalid', ['reason' => 'cache copy is a link']);
         }
         if (!file_exists($path)) {
             $tmp = $dir.'/.'.bin2hex(random_bytes(8)).'.tmp';
             $fh = PrivateFile::create($tmp);
             try {
                 PrivateFile::writeAll($fh, $content);
-            } finally {
+            } catch (\Throwable $e) {
                 fclose($fh);
+                @unlink($tmp);
+                throw $e;
             }
+            fclose($fh);
             if (!rename($tmp, $path)) {
                 @unlink($tmp);
                 throw new RuntimeException('Cannot write the schema cache');
@@ -205,7 +256,7 @@ final class TargetSchemaBuilder
         $hash = basename($path, '.php');
         $content = is_link($path) ? false : @file_get_contents($path);
         if ($content === false || !hash_equals($hash, hash('sha256', $content))) {
-            throw new LifeboatException('archive_invalid', ['schema' => 'cache copy changed']);
+            throw new LifeboatException('archive_invalid', ['reason' => 'cache copy changed']);
         }
         if (isset(self::$loaded[$key])) {
             if (self::$loaded[$key] !== $hash) {

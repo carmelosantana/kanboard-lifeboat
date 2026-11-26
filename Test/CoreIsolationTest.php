@@ -11,6 +11,14 @@ class CoreIsolationTest extends TestCase
     private const CORE_FORBIDDEN_REGEX = '/\\\\?Kanboard\\\\(?!Plugin\\\\Lifeboat\\\\Core)/';
     private const CORE_FORBIDDEN_TEXT = ['PicoDb', '$this->container', 'DATA_DIR', 'FILES_DIR', 'DB_DRIVER', 'APP_VERSION'];
 
+    // The one exception, matched as the exact line: TargetSchemaBuilder defines a namespaced driver constant inside
+    // each cached schema copy's own namespace (Kanboard's Migration.php reads it unqualified, so the copy sees the
+    // target's engine, not the process's). It defines a new constant there and never reads Kanboard's global one; any
+    // other mention of the name in Core, that file included, still fails.
+    private const CORE_ALLOWED_LINES = [
+        'Core/Schema/TargetSchemaBuilder.php' => ["        defined(\$name.'\\\\DB_DRIVER') || define(\$name.'\\\\DB_DRIVER', \$engine);"],
+    ];
+
     // Global functions the plugin never calls (spec Security rules; the plan's Global Constraints).
     private const FORBIDDEN_CALLS = ['unserialize', 'eval', 'exec', 'proc_open', 'shell_exec', 'system', 'passthru', 'pcntl_exec', 'popen'];
 
@@ -78,10 +86,34 @@ class CoreIsolationTest extends TestCase
             $src = file_get_contents($file);
             $rel = substr($file, strlen(self::ROOT) + 1);
             $this->assertDoesNotMatchRegularExpression(self::CORE_FORBIDDEN_REGEX, $src, "$rel references Kanboard");
-            foreach (self::CORE_FORBIDDEN_TEXT as $needle) {
-                $this->assertStringNotContainsString($needle, $src, "$rel references $needle");
-            }
+            $this->assertSame([], self::forbiddenText($rel, $src), "$rel references a Kanboard-only symbol");
         }
+    }
+
+    /**
+     * CORE_FORBIDDEN_TEXT needles in $src, after dropping the exact lines CORE_ALLOWED_LINES grants $rel.
+     *
+     * @return list<string>
+     */
+    public static function forbiddenText(string $rel, string $src): array
+    {
+        $lines = array_filter(explode("\n", $src), fn (string $line) => !in_array($line, self::CORE_ALLOWED_LINES[$rel] ?? [], true));
+        $kept = implode("\n", $lines);
+
+        return array_values(array_filter(self::CORE_FORBIDDEN_TEXT, fn (string $needle) => str_contains($kept, $needle)));
+    }
+
+    public function testDriverConstantAllowanceIsNarrow(): void
+    {
+        $rel = 'Core/Schema/TargetSchemaBuilder.php';
+        $allowed = self::CORE_ALLOWED_LINES[$rel][0];
+        $this->assertSame([], self::forbiddenText($rel, "<?php\n$allowed\n"));
+        // A read of the global constant, the same define elsewhere, or the line in another file all still fail.
+        $this->assertSame(['DB_DRIVER'], self::forbiddenText($rel, "<?php\n$allowed\n        if (DB_DRIVER === 'mysql') {}\n"));
+        $this->assertSame(['DB_DRIVER'], self::forbiddenText($rel, "<?php\n        define(\$name.'\\\\DB_DRIVER', DB_DRIVER);\n"));
+        $this->assertSame(['DB_DRIVER'], self::forbiddenText($rel, "<?php\n// see DB_DRIVER\n$allowed\n"));
+        $this->assertSame(['DB_DRIVER'], self::forbiddenText('Core/Copy/RowCopier.php', "<?php\n$allowed\n"));
+        $this->assertStringContainsString('DB_DRIVER', file_get_contents(self::ROOT.'/'.$rel), 'the allowance is in use');
     }
 
     public function testCoreRuleAllowsOwnNamespace(): void

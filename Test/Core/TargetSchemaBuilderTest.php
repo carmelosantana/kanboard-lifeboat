@@ -75,13 +75,13 @@ class TargetSchemaBuilderTest extends TestCase
         return $changed;
     }
 
-    /** The one cached copy of $source (its lines differ from $source in at most two places). */
-    private static function copyOf(string $source, array $copies): array
+    /** The one cached copy of $source (its lines differ from $source in at most $maxChanged places). */
+    private static function copyOf(string $source, array $copies, int $maxChanged = 2): array
     {
         $found = [];
         foreach ($copies as $path => $copy) {
             $changed = self::changedLines($source, $copy);
-            if ($changed !== null && count($changed) <= 2) {
+            if ($changed !== null && count($changed) <= $maxChanged) {
                 $found[$path] = $changed;
             }
         }
@@ -210,7 +210,7 @@ class TargetSchemaBuilderTest extends TestCase
         return [
             'another plugin\'s namespace' => ["<?php\nnamespace Kanboard\\Plugin\\Other\\Schema;\n\nconst VERSION = 1;\n"],
             'Kanboard\'s core namespace' => ["<?php\nnamespace Schema;\n\nconst VERSION = 1;\n"],
-            'a require' => ["<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nfunction version_1(\$pdo) { require_once __DIR__.'/../Model/X.php'; }\n"],
+            'a require not on its own line' => ["<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nfunction version_1(\$pdo) { require_once __DIR__.'/../Model/X.php'; }\n"],
             'a second namespace' => ["<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nnamespace Kanboard\\Plugin\\LbProbe\\Other;\n"],
             'a Migration reference' => ["<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\n// see Migration.php\n"],
         ];
@@ -237,6 +237,89 @@ class TargetSchemaBuilderTest extends TestCase
         }
         $this->assertSame([], self::tables($target), 'nothing ran on the target');
         $this->assertFalse(function_exists('Lifeboat\\TargetSchema\\Sqlite\\lb_probe_migration'), 'nothing was included');
+    }
+
+    private static function agents(): array
+    {
+        return ['name' => 'Agents', 'dir' => dirname(__DIR__, 3).'/Agents'];
+    }
+
+    // R47: a plugin schema's `require_once __DIR__.'/../<rel>.php';` lines (Agents loads its backfill models from
+    // inside version_2 and version_3) become the absolute path literal; nothing else in the copy changes.
+    public function testPluginModelRequiresBecomeAbsolutePaths(): void
+    {
+        $agents = self::agents();
+        if (!is_file($agents['dir'].'/Schema/Sqlite.php')) {
+            $this->markTestSkipped('the Agents plugin is not checked out beside Lifeboat');
+        }
+        $target = $this->target();
+        (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()))->build($target, 'sqlite', [self::lifeboat(), $agents]);
+
+        $copies = [];
+        foreach (glob($this->cache().'/sqlite/*.php') as $path) {
+            $copies[$path] = file_get_contents($path);
+        }
+        [, $changed] = self::copyOf(file_get_contents($agents['dir'].'/Schema/Sqlite.php'), $copies, 3);
+        $real = realpath($agents['dir']);
+        $this->assertSame([
+            2 => 'namespace Lifeboat\\TargetSchema\\Sqlite\\Plugin\\Agents;',
+            19 => '    require_once '.var_export($real.'/Model/ProvenanceBackfill.php', true).';',
+            25 => '    require_once '.var_export($real.'/Model/ProvenanceRelabel.php', true).';',
+        ], $changed);
+        preg_match('/^const VERSION = (\d+);$/m', file_get_contents($agents['dir'].'/Schema/Sqlite.php'), $m);
+        $this->assertSame((int) $m[1], (int) $target->query("SELECT version FROM plugin_schema_versions WHERE plugin = 'agents'")->fetchColumn());
+        $this->assertContains('agents', self::tables($target));
+        // Each plugin namespace gets the target's driver constant too.
+        $this->assertSame('sqlite', constant('Lifeboat\\TargetSchema\\Sqlite\\Plugin\\Agents\\DB_DRIVER'));
+        $this->assertSame('sqlite', constant('Lifeboat\\TargetSchema\\Sqlite\\Plugin\\Lifeboat\\DB_DRIVER'));
+    }
+
+    /** @return array<string, array{0: string}> a require line in LbProbe's version_1 */
+    public static function refusedPluginRequires(): array
+    {
+        return [
+            'escapes the plugin dir' => ["require_once __DIR__.'/../../Lifeboat/Plugin.php';"],
+            'dot segment' => ["require_once __DIR__.'/../Model/../Model/Probe.php';"],
+            'a symlink' => ["require_once __DIR__.'/../Model/Link.php';"],
+            'into Schema/' => ["require_once __DIR__.'/../Schema/Other.php';"],
+            'not a .php file' => ["require_once __DIR__.'/../Model/Probe.txt';"],
+            'missing file' => ["require_once __DIR__.'/../Model/Missing.php';"],
+            'not __DIR__' => ["require_once dirname(__DIR__).'/Model/Probe.php';"],
+            'absolute path' => ["require_once '/tmp/Model/Probe.php';"],
+            'same dir' => ["require_once __DIR__.'/Other.php';"],
+            'plain require' => ["require __DIR__.'/../Model/Probe.php';"],
+            'include_once' => ["include_once __DIR__.'/../Model/Probe.php';"],
+            'two on one line' => ["require_once __DIR__.'/../Model/Probe.php'; require_once '/tmp/x.php';"],
+        ];
+    }
+
+    /** @dataProvider refusedPluginRequires */
+    public function testRefusesPluginRequiresOutsideR47(string $line): void
+    {
+        $plugin = $this->dir.'/LbProbe';
+        mkdir("$plugin/Schema", 0700, true);
+        mkdir("$plugin/Model", 0700);
+        file_put_contents("$plugin/Model/Probe.php", "<?php\n");
+        file_put_contents("$plugin/Model/Probe.txt", "<?php\n");
+        file_put_contents("$plugin/Schema/Other.php", "<?php\n");
+        symlink("$plugin/Model/Probe.php", "$plugin/Model/Link.php");
+        file_put_contents("$plugin/Schema/Sqlite.php", "<?php\nnamespace Kanboard\\Plugin\\LbProbe\\Schema;\n\nconst VERSION = 1;\n\nfunction version_1(\$pdo)\n{\n    $line\n}\n");
+
+        $this->assertRefused(new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()), [self::lifeboat(), ['name' => 'LbProbe', 'dir' => $plugin]]);
+    }
+
+    public function testRefusesATargetWithoutExceptions(): void
+    {
+        $target = $this->target();
+        $target->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+        try {
+            (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache()))->build($target, 'sqlite', [self::lifeboat()]);
+            $this->fail('a target that hides SQL errors was accepted');
+        } catch (LifeboatException $e) {
+            $this->assertSame('archive_invalid', $e->code());
+            $this->assertSame(['reason' => 'pdo_errmode'], $e->context());
+        }
+        $this->assertSame([], self::tables($target));
     }
 
     /** @return array<string, array{0: mixed}> */

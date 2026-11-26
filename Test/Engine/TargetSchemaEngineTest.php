@@ -152,6 +152,25 @@ class TargetSchemaEngineTest extends TestCase
         $this->assertBuilt($target, 'sqlite');
     }
 
+    // R47 on every engine: the real Agents plugin, whose schema loads its backfill models from inside version_2 and
+    // version_3, builds on a target of another engine (and its own), with its plugin_schema_versions row.
+    public function testBuildsAgentsPluginSchema(): void
+    {
+        EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);
+        $agents = dirname(__DIR__, 3).'/Agents';
+        $this->assertFileExists($agents.'/Schema/Sqlite.php', 'testing/lifeboat/engine-tests.sh mounts Agents');
+        $process = EngineFixture::engine();
+        EngineFixture::fresh($process);
+        foreach (EngineFixture::ENGINES as $engine) {
+            $target = EngineFixture::blank($engine);
+            (new TargetSchemaBuilder(self::kanboardRoot(), $this->cache))->build($target, $engine, [...self::plugins(), ['name' => 'Agents', 'dir' => $agents]]);
+
+            preg_match('/^const VERSION = (\d+);$/m', file_get_contents($agents.'/Schema/'.self::DIALECTS[$engine].'.php'), $m);
+            $this->assertSame((int) $m[1], (int) $target->query("SELECT version FROM plugin_schema_versions WHERE plugin = 'agents'")->fetchColumn(), "$engine from $process");
+            $this->assertContains('agents', (new Introspector($target))->tables(), "$engine from $process");
+        }
+    }
+
     /**
      * On the process's own engine: the built target records the same core version and plugin_schema_versions rows
      * as a database Kanboard built (core through its migrations, the plugins through its SchemaHandler).
