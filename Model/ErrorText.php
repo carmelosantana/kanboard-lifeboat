@@ -62,7 +62,13 @@ final class ErrorText
             $plugin = $name($c['plugin'] ?? null);
             $engine = in_array($c['engine'] ?? null, ['sqlite', 'mysql', 'postgres'], true) ? $c['engine'] : null;
 
-            return $plugin !== null && $engine !== null ? [e('%s has no schema for %s', $plugin, $engine)] : [];
+            if ($plugin !== null && $engine !== null) {
+                return [e('%s has no schema for %s', $plugin, $engine)];
+            }
+            // Ruling R51: the source tables no installed plugin owns, one per line.
+            if (is_array($c['tables'] ?? null)) {
+                return array_values(array_filter(array_map($name, $c['tables'])));
+            }
         }
         if ($e->code() === 'fk_cycle' && is_array($c['tables'] ?? null)) {
             $tables = array_values(array_filter(array_map($name, $c['tables'])));
@@ -92,7 +98,7 @@ final class ErrorText
 
     public static function code(string $code, array $context = []): string
     {
-        if (($context['op'] ?? null) === 'move' && ($move = self::moveCode($code)) !== null) {
+        if (($context['op'] ?? null) === 'move' && ($move = self::moveCode($code, $context)) !== null) {
             return $move;
         }
 
@@ -148,14 +154,17 @@ final class ErrorText
      * Ruling R50: a move's own wording where the restore's would speak of an archive, a pre-flight list, boxes to
      * tick or the restore. Null: the code reads the same for both.
      */
-    private static function moveCode(string $code): ?string
+    private static function moveCode(string $code, array $context): ?string
     {
         return match ($code) {
             'length_exceeded' => e('A value in the current database does not fit its column in the target database (too long, or not a number the column holds), and Lifeboat never shortens or converts one. The rows are listed below. Nothing was copied.'),
             'nul_in_text' => e('A text value in the current database holds a NUL byte, which the target database cannot store, and Lifeboat never removes one. The rows are listed below. Nothing was copied.'),
             'invalid_utf8' => e('A text value in the current database is not valid UTF-8, so it cannot be copied as it is. The rows are listed below. Nothing was copied.'),
             'duplicate_casefold' => e('Two values in the current database differ only by letter case, and the target database treats them as the same. The row is listed below. Nothing was copied.'),
-            'table_unowned' => e('An installed plugin with its own tables has no schema for the target engine, so the move cannot build its tables there. Nothing was written.'),
+            'table_unowned' => isset($context['plugin'])
+                ? e('An installed plugin with its own tables has no schema for the target engine, so the move cannot build its tables there. Nothing was written.')
+                // Ruling R51: a leftover table (its plugin removed); there is no skip in this version.
+                : e('The current database has a table no installed plugin owns (listed below), so the move cannot build it on the target. Drop the leftover table from the current database, or reinstall its plugin, then try again. Nothing was copied.'),
             'verify_failed' => e('The copied data did not match the current database, so the copy was rolled back.'),
             'fk_cycle' => e('The database\'s foreign keys form a cycle the target database cannot load.'),
             'requests_running' => e('Other requests were still running after 30 seconds, so the move stopped before copying anything. Stop queue workers (./cli worker) and close long-running pages (such as a chat stream), then try again.'),

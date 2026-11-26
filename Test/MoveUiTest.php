@@ -309,7 +309,7 @@ class MoveUiTest extends LifeboatControllerCase
         [, , $out] = $this->runMove(self::TARGET + ['identity' => $this->identity(), 'lease' => '1', 'secret' => self::PASSWORD]);
 
         $this->assertSame([], LifeboatTestController::$finished);
-        $this->assertStringContainsString($this->container['helper']->text->e(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('table_unowned', ['op' => 'move'])), $out);
+        $this->assertStringContainsString($this->container['helper']->text->e(\Kanboard\Plugin\Lifeboat\Model\ErrorText::code('table_unowned', ['op' => 'move', 'plugin' => 'Doohickey', 'engine' => 'sqlite'])), $out);
         $this->assertStringContainsString('<li>Doohickey has no schema for sqlite</li>', $out);
         self::assertMoveWording(strip_tags(substr($out, (int) strpos($out, 'lifeboat-error'), 2000)));
     }

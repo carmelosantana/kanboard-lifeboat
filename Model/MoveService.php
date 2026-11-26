@@ -41,8 +41,9 @@ use Pimple\Container;
  * run() holds run.lock from start to end (rulings R21, R25, R44), then:
  *  1. the plugins whose schemas the target gets (ruling R40): Lifeboat always, and every installed plugin that
  *     ships Schema/<TargetEngine>.php. A plugin with tables here but no schema for the target engine is
- *     table_unowned {plugin, engine}, before anything is written. Free disk for the local writes is checked here
- *     too (assertDiskSpace(): disk_space);
+ *     table_unowned {plugin, engine}, before anything is written. A source table none of those schemas creates
+ *     (ruling R51) is table_unowned {table, tables}, here too (assertSourceTablesOwned()). Free disk for the local
+ *     writes is checked here too (assertDiskSpace(): disk_space);
  *  2. the target again: the identity must equal $confirmedIdentity (else target_is_source {reason:
  *     identity_changed}: the settings now reach another database than the one confirmed), must not be the
  *     source's, and the target must have no table;
@@ -215,6 +216,7 @@ class MoveService extends Base
                 $enter('target');
                 $plugins = $this->env()->plugins();
                 $schemas = $this->schemaPlugins($engine, $plugins);
+                $this->assertSourceTablesOwned($schemas);
                 $tmp = $this->tempFiles();
                 $this->assertDiskSpace($sourceEngine, $tmp, $engine === 'sqlite' ? dirname($this->sqlitePath($targetSettings)) : null);
                 [$target, $settings] = $this->openTarget($engine, $targetSettings, $confirmedIdentity, $created);
@@ -362,6 +364,41 @@ class MoveService extends Base
         ksort($out, SORT_STRING);
 
         return array_values($out);
+    }
+
+    /**
+     * Ruling R51: a source table that no schema the move builds creates (a plugin removed, its table left behind)
+     * is refused here, before the target is touched, the lease is taken or anything is built. Which tables the build
+     * creates is read off a scratch build in memory: SQLite, with each of $schemas' Schema/Sqlite.php. When that
+     * cannot tell (a plugin ships no SQLite schema, or a scratch migration fails), nothing is refused here: the copy
+     * plan refuses such a table after the build instead, by name (table_unowned {table}). There is no skip.
+     *
+     * @param list<array{name: string, dir: string}> $schemas schemaPlugins()
+     * @throws LifeboatException table_unowned {table, tables}: the first and every unowned source table, sorted
+     */
+    private function assertSourceTablesOwned(array $schemas): void
+    {
+        foreach ($schemas as $plugin) {
+            if (!is_file($plugin['dir'].'/Schema/Sqlite.php')) {
+                return;
+            }
+        }
+        try {
+            $scratch = Connection::open(['driver' => 'sqlite', 'filename' => ':memory:']);
+            (new TargetSchemaBuilder($this->env()->rootDir(), $this->paths()->schemaCache()))->build($scratch, 'sqlite', $schemas);
+            $built = array_flip((new Introspector($scratch))->tables());
+        } catch (\Throwable) {
+            return;
+        }
+        $unowned = [];
+        foreach ((new Introspector($this->env()->pdo()))->tables() as $table) {
+            if (!isset($built[$table]) && !in_array($table, Policy::NEVER_COPIED, true) && $table !== Policy::LEASE_TABLE) {
+                $unowned[] = $table;
+            }
+        }
+        if ($unowned !== []) {
+            throw new LifeboatException('table_unowned', ['table' => $unowned[0], 'tables' => $unowned]);
+        }
     }
 
     /**

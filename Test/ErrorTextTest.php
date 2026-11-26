@@ -156,4 +156,19 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringNotContainsString('longer than', ErrorText::code('length_exceeded', ['op' => 'move']), 'the wording covers a value that is not a number');
         $this->assertStringNotContainsString('longer than', ErrorText::code('length_exceeded'));
     }
+
+    /** Final review I1 / ruling R51: a source table no installed plugin owns, named, in the move's own wording. */
+    public function testUnownedSourceTableIsNamedAndWordedForTheMove(): void
+    {
+        $text = ErrorText::code('table_unowned', ['op' => 'move', 'tables' => ['bigboard_stale']]);
+        $this->assertStringContainsString('Drop the leftover table', $text);
+        $this->assertStringContainsString('reinstall', $text);
+        $this->assertStringNotContainsString('has no schema for the target engine', $text);
+        $this->assertSame($text, ErrorText::code('table_unowned', ['op' => 'move', 'table' => 'bigboard_stale']), 'the after-build refusal reads the same');
+        $this->assertStringContainsString('no schema for the target engine', ErrorText::code('table_unowned', ['op' => 'move', 'plugin' => 'Gizmo', 'engine' => 'mysql']));
+
+        $this->assertSame(['bigboard_stale', 'zz_old'], ErrorText::details(new LifeboatException('table_unowned', ['table' => 'bigboard_stale', 'tables' => ['bigboard_stale', "x'; DROP", 'zz_old']])));
+        $this->assertSame(['bigboard_stale'], ErrorText::details(new LifeboatException('table_unowned', ['table' => 'bigboard_stale'])));
+        $this->assertSame(['bigboard_stale'], ErrorText::details(new LifeboatException('table_unowned', ['table' => 'bigboard_stale', 'side' => 'skip_exists'])));
+    }
 }

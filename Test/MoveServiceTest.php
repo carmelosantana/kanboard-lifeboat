@@ -320,6 +320,61 @@ class MoveServiceTest extends LifeboatTestCase
         $this->assertSame([], $this->service()->run(self::TARGET, $identity, false, 1)->warnings);
     }
 
+    public function testLeftoverSourceTableRefusedBeforeTheLeaseAndTheBuild(): void
+    {
+        // Final review I1 / ruling R51: a table a removed plugin left behind. Nothing installed builds it on the
+        // target, so the move refuses up front, naming it: no lease, no target file, no build.
+        $this->source()->exec('CREATE TABLE bigboard_stale (id INTEGER PRIMARY KEY, note TEXT)');
+        $this->source()->exec("INSERT INTO bigboard_stale (note) VALUES ('kept')");
+        $this->source()->exec('CREATE TABLE zz_old (id INTEGER PRIMARY KEY)');
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $failure = null;
+        $phases = [];
+
+        $e = self::assertCode('table_unowned', function () use ($identity, &$phases, &$failure): void {
+            $this->service()->run(self::TARGET, $identity, true, 1, function (): void {
+                $this->fail('no lease, no unlock code');
+            }, function (string $phase) use (&$phases): void {
+                $phases[] = $phase;
+            }, function (array $d) use (&$failure): void {
+                $failure = $d;
+            });
+        });
+
+        $this->assertSame(['table' => 'bigboard_stale', 'tables' => ['bigboard_stale', 'zz_old']], $e->context());
+        $this->assertSame(['bigboard_stale', 'zz_old'], \Kanboard\Plugin\Lifeboat\Model\ErrorText::details($e));
+        $this->assertStringContainsString('Drop the leftover table', \Kanboard\Plugin\Lifeboat\Model\ErrorText::of($e, 'move'));
+        $this->assertSame(['target'], $phases);
+        $this->assertSame(['code' => 'table_unowned', 'phase' => 'target', 'target_state' => 'untouched'], $failure);
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $this->assertNotContains('lease', array_column($this->logRows(), 'action'));
+    }
+
+    public function testTableThatAppearsAfterTheCheckIsRefusedAfterTheBuildByName(): void
+    {
+        // Ruling R51: the up-front check reads the source's table list before the lease; a table created after it
+        // reaches the snapshot, and the copy plan refuses it against the built target, by name, worded the same.
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $failure = null;
+
+        $e = self::assertCode('table_unowned', function () use ($identity, &$failure): void {
+            $this->service()->run(self::TARGET, $identity, true, 1, null, function (string $phase): void {
+                if ($phase === 'lease') {
+                    $this->source()->exec('CREATE TABLE late_table (id INTEGER PRIMARY KEY)');
+                }
+            }, function (array $d) use (&$failure): void {
+                $failure = $d;
+            });
+        });
+
+        $this->assertSame(['table' => 'late_table'], $e->context());
+        $this->assertSame(['late_table'], \Kanboard\Plugin\Lifeboat\Model\ErrorText::details($e));
+        $this->assertStringContainsString('Drop the leftover table', \Kanboard\Plugin\Lifeboat\Model\ErrorText::of($e, 'move'));
+        $this->assertSame(['code' => 'table_unowned', 'phase' => 'preflight', 'target_state' => 'left_as_is'], $failure);
+        $this->assertFalse($this->container['lifeboatLease']->held());
+    }
+
     public function testFailureAfterTheBuildLeavesTheTargetAsItIs(): void
     {
         // A plugin migration that fails part-way: the core schema is already built on the target.
