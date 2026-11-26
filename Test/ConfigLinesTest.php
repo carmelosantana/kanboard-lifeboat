@@ -70,6 +70,16 @@ class ConfigLinesTest extends TestCase
         $this->assertContains("define('DB_SSL_CA', '/ca.pem');", $lines['config']);
     }
 
+    public function testSslLinesForMysqlOnly(): void
+    {
+        // Task 18 review M5: Kanboard's Postgres driver takes no SSL settings, so a DB_SSL_* line would do nothing.
+        $ssl = ['ssl_key' => '/k.pem', 'ssl_cert' => '/c.pem', 'ssl_ca' => '/ca.pem'];
+        $pg = ConfigLines::for($ssl + self::PG);
+
+        $this->assertStringNotContainsString('DB_SSL', implode("\n", array_merge($pg['config'], $pg['env'])));
+        $this->assertContains('DB_SSL_CA=/ca.pem', ConfigLines::for(['driver' => 'mysql'] + $ssl + self::PG)['env']);
+    }
+
     public function testSqliteNamesTheFile(): void
     {
         $this->assertSame([

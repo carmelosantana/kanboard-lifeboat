@@ -17,7 +17,8 @@ use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
  *   Postgres archive made by Lifeboat before 0.2.0, whose Normaliser did not trim it). Anywhere else the exception
  *   would only let a Postgres VARCHAR value with trailing spaces into a MySQL CHAR, so it is off.
  *   Also length_exceeded with `reason: float_range`: a value a 4-byte float column (the target's `float` is
- *   single: MySQL FLOAT, Postgres real) cannot hold: a number past FLT_MAX in size, an infinity or NaN.
+ *   single: MySQL FLOAT, Postgres real) cannot hold: a number past FLT_MAX in size, an infinity or NaN. A MySQL
+ *   DOUBLE holds no infinity or NaN either (a Postgres double precision can), so those refuse there too.
  * - nul_in_text (Postgres target only): a value holding "\0". Postgres text cannot hold one, and pdo_pgsql would cut
  *   the value at it without an error.
  * - invalid_utf8 (any target): a value that fails mb_check_encoding. Its length means nothing, so it is not also
@@ -105,7 +106,9 @@ final class ValueChecks
         if (!mb_check_encoding($value, 'UTF-8')) {
             return [['invalid_utf8', null]];
         }
-        if (($column['float'] ?? null) === 'single' && !self::fitsSingle($value)) {
+        $float = $column['float'] ?? null;
+        if (($float === 'single' && !self::fitsSingle($value))
+            || ($float === 'double' && $engine === 'mysql' && !self::isFinite($value))) {
             return [['length_exceeded', 'float_range']];
         }
         $found = [];
@@ -132,14 +135,19 @@ final class ValueChecks
      */
     private static function fitsSingle(string $value): bool
     {
+        return self::isFinite($value) && (!is_numeric($value) || abs((float) $value) <= self::FLT_MAX);
+    }
+
+    /**
+     * Not an infinity or NaN, as a number ('1e999') or as text ('INF', '-Infinity', 'NaN'). Other text is not a
+     * number at all, and not this check's to judge.
+     */
+    private static function isFinite(string $value): bool
+    {
         if (preg_match('/^\s*[+-]?(inf|infinity|nan)\s*$/iD', $value) === 1) {
             return false;
         }
-        if (!is_numeric($value)) {
-            return true;
-        }
-        $v = (float) $value;
 
-        return is_finite($v) && abs($v) <= self::FLT_MAX;
+        return !is_numeric($value) || is_finite((float) $value);
     }
 }

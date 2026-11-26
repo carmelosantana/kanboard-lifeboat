@@ -12,9 +12,10 @@ use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
  *
  * - every engine: the driver (`sqlite`, `mysql` or `postgres`, Kanboard's names; DRIVER_NAME);
  * - SQLite: DB_FILENAME, the target's absolute path;
- * - MySQL and Postgres: DB_HOSTNAME, DB_PORT (when set), DB_USERNAME, DB_PASSWORD, DB_NAME, and DB_SSL_KEY,
- *   DB_SSL_CERT and DB_SSL_CA when set. A bracketed IPv6 host is printed bare for Postgres (libpq takes it so,
- *   as Connection does).
+ * - MySQL and Postgres: DB_HOSTNAME, DB_PORT (when set), DB_USERNAME, DB_PASSWORD, DB_NAME. A bracketed IPv6
+ *   host is printed bare for Postgres (libpq takes it so, as Connection does);
+ * - MySQL only: DB_SSL_KEY, DB_SSL_CERT and DB_SSL_CA when set. Kanboard's Postgres driver takes no SSL settings
+ *   (Connection refuses them for Postgres), so a line for one would do nothing.
  *
  * DB_PASSWORD is always the literal `<password>`: the admin types the password in. The real one never reaches a
  * line, whatever the settings hold.
@@ -75,7 +76,7 @@ final class ConfigLines
             'DB_NAME' => (string) ($settings['database'] ?? ''),
         ];
         foreach (['ssl_key' => 'DB_SSL_KEY', 'ssl_cert' => 'DB_SSL_CERT', 'ssl_ca' => 'DB_SSL_CA'] as $key => $name) {
-            if ((string) ($settings[$key] ?? '') !== '') {
+            if ($driver === 'mysql' && (string) ($settings[$key] ?? '') !== '') {
                 $values[$name] = (string) $settings[$key];
             }
         }

@@ -179,7 +179,7 @@ final class Exporter
      */
     private function preflight(array $files, string $outPath): void
     {
-        $estimate = $this->tableBytes() + array_sum(array_column($files, 2));
+        $estimate = self::tableBytes($this->pdo) + array_sum(array_column($files, 2));
         $tmpDir = $this->tmp->dir();
         $free = ($this->freeBytes)($tmpDir);
         if ($free !== false && $free < 2 * $estimate) {
@@ -198,13 +198,13 @@ final class Exporter
     }
 
     /** The engine's own size of the data: SQLite's page count × page size, MySQL data_length, Postgres relation sizes. */
-    private function tableBytes(): int
+    public static function tableBytes(PDO $pdo): int
     {
-        return match (Connection::driver($this->pdo)) {
-            'sqlite' => (int) $this->pdo->query('PRAGMA page_count')->fetchColumn() * (int) $this->pdo->query('PRAGMA page_size')->fetchColumn(),
-            'mysql' => (int) $this->pdo->query("SELECT COALESCE(SUM(data_length), 0) FROM information_schema.tables
+        return match (Connection::driver($pdo)) {
+            'sqlite' => (int) $pdo->query('PRAGMA page_count')->fetchColumn() * (int) $pdo->query('PRAGMA page_size')->fetchColumn(),
+            'mysql' => (int) $pdo->query("SELECT COALESCE(SUM(data_length), 0) FROM information_schema.tables
                 WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'")->fetchColumn(),
-            'postgres' => (int) $this->pdo->query("SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0) FROM pg_class c
+            'postgres' => (int) $pdo->query("SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0) FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')")->fetchColumn(),
         };
     }

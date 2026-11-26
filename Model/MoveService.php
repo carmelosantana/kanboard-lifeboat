@@ -15,6 +15,7 @@ use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
 use Kanboard\Plugin\Lifeboat\Core\Db\Identity;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
+use Kanboard\Plugin\Lifeboat\Core\Export\Exporter;
 use Kanboard\Plugin\Lifeboat\Core\Export\Snapshot;
 use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
@@ -40,7 +41,8 @@ use Pimple\Container;
  * run() holds run.lock from start to end (rulings R21, R25, R44), then:
  *  1. the plugins whose schemas the target gets (ruling R40): Lifeboat always, and every installed plugin that
  *     ships Schema/<TargetEngine>.php. A plugin with tables here but no schema for the target engine is
- *     table_unowned {plugin, engine}, before anything is written;
+ *     table_unowned {plugin, engine}, before anything is written. Free disk for the local writes is checked here
+ *     too (assertDiskSpace(): disk_space);
  *  2. the target again: the identity must equal $confirmedIdentity (else target_is_source {reason:
  *     identity_changed}: the settings now reach another database than the one confirmed), must not be the
  *     source's, and the target must have no table;
@@ -57,9 +59,12 @@ use Pimple\Container;
  *     before commit (Verifier: counts, hashes, orphans);
  *  8. the snapshot ends, the lease is released, `migrate ok` is logged, and the report carries the config lines.
  *
- * A failure releases the lease (the source was never changed) and is logged `migrate fail`. The target is left
- * as it is, never dropped: after step 5 it holds the built schema (and, before a rollback, nothing else), so the
- * next attempt needs an empty database again. $onFailure hears {code, phase, target_state: untouched|left_as_is}.
+ * The lease is released in one `finally`, whatever happened (the source was never changed); a release that fails
+ * is the warning lease_not_released. A failure is logged `migrate fail`. The target is left as it is, never
+ * dropped: after step 5 it holds the built schema (and, before a rollback, nothing else), so the next attempt
+ * needs an empty database again. $onFailure hears {code, phase, target_state}: `untouched` (nothing was created
+ * or built), `created_empty` (this run created the SQLite target file, still empty; a retry may use it) or
+ * `left_as_is` (the schema was built).
  *
  * Log rows (ruling R45) hold the two engines, the elapsed seconds and the first 12 hex of sha256(identity), plus
  * the error code and phase on a failure: never the identity, host, port, database name, user or password.
@@ -84,10 +89,18 @@ class MoveService extends Base
 
     private float $drainSeconds;
 
-    public function __construct(Container $container, ?float $drainSeconds = null)
+    /** @var \Closure(string): (int|float|false) */
+    private \Closure $freeBytes;
+
+    /**
+     * @param ?\Closure(string): (int|float|false) $freeBytes free bytes under a directory; disk_free_space() unless a
+     *     test says otherwise (false: unknown)
+     */
+    public function __construct(Container $container, ?float $drainSeconds = null, ?\Closure $freeBytes = null)
     {
         parent::__construct($container);
         $this->drainSeconds = $drainSeconds ?? self::DRAIN_SECONDS;
+        $this->freeBytes = $freeBytes ?? static fn (string $dir): float|false => @disk_free_space($dir);
     }
 
     /**
@@ -141,65 +154,75 @@ class MoveService extends Base
         $base = ['from' => $sourceEngine, 'to' => $engine, 'target' => substr(hash('sha256', $confirmedIdentity), 0, 12)];
         $lock = null;
         $leased = false;
+        $leaseStuck = false;
         $drain = null;
         $snapshot = null;
         $tmp = null;
         $run = null;
+        $created = false;
         $built = false;
         try {
-            $lock = RunLock::acquire($this->paths()->runLock(), 'move');
-            $enter('target');
-            $plugins = $this->env()->plugins();
-            $schemas = $this->schemaPlugins($engine, $plugins);
-            [$target, $settings] = $this->openTarget($engine, $targetSettings, $confirmedIdentity);
+            try {
+                $lock = RunLock::acquire($this->paths()->runLock(), 'move');
+                $enter('target');
+                $plugins = $this->env()->plugins();
+                $schemas = $this->schemaPlugins($engine, $plugins);
+                $tmp = $this->tempFiles();
+                $this->assertDiskSpace($sourceEngine, $tmp, $engine === 'sqlite' ? dirname($this->sqlitePath($targetSettings)) : null);
+                [$target, $settings] = $this->openTarget($engine, $targetSettings, $confirmedIdentity, $created);
 
-            if ($lease) {
-                $enter('lease');
-                $code = $this->lease()->acquire('move', $userId);
-                $leased = true;
-                Lease::own();
-                if ($onLeaseCode !== null) {
-                    $onLeaseCode($code);
+                if ($lease) {
+                    $enter('lease');
+                    $code = $this->lease()->acquire('move', $userId);
+                    $leased = true;
+                    Lease::own();
+                    if ($onLeaseCode !== null) {
+                        $onLeaseCode($code);
+                    }
+                    unset($code);
+                    $enter('drain');
+                    $drain = InFlight::drain($this->paths()->inFlight(), $this->drainSeconds);
                 }
-                unset($code);
-                $enter('drain');
-                $drain = InFlight::drain($this->paths()->inFlight(), $this->drainSeconds);
+
+                $enter('snapshot');
+                $tmp->sweep();
+                $run = self::track($tmp);
+                $snapshot = new Snapshot();
+                $read = $snapshot->begin($this->env()->pdo(), $tmp);
+                [$manifest, $sourceInfo] = $this->describe($read, $sourceEngine, $plugins);
+                $rowsFor = fn (string $table) => self::rows($read, $sourceInfo[$table]);
+
+                $enter('build');
+                $built = true;
+                (new TargetSchemaBuilder($this->env()->rootDir(), $this->paths()->schemaCache()))->build($target, $engine, $schemas);
+
+                $enter('preflight');
+                $plan = CopyPlan::forMove(new Introspector($target), $manifest);
+                $preflight = (new Preflight($rowsFor))->forMove($manifest, $plan, $engine);
+                $blocking = $preflight->firstBlocking();
+                if ($blocking !== null) {
+                    throw new LifeboatException($blocking['id'], $blocking['detail']);
+                }
+
+                $enter('copy');
+                $warnings = (new RowCopier($target))->replace($plan, $rowsFor, fn () => (new Verifier())->verify($target, $plan, $manifest, $rowsFor));
+            } finally {
+                // The read transaction ends before anything writes to the source (lease, log). The lease goes
+                // whatever happened: the source was never changed, so there is nothing for it to protect.
+                unset($read, $rowsFor);
+                $snapshot?->end();
+                if ($leased) {
+                    try {
+                        $this->lease()->release();
+                        $leased = false;
+                    } catch (\Throwable) {
+                        $leaseStuck = true;
+                    }
+                }
             }
 
-            $enter('snapshot');
-            $tmp = $this->tempFiles();
-            $tmp->sweep();
-            $run = self::track($tmp);
-            $snapshot = new Snapshot();
-            $read = $snapshot->begin($this->env()->pdo(), $tmp);
-            [$manifest, $sourceInfo] = $this->describe($read, $sourceEngine, $plugins);
-            $rowsFor = fn (string $table) => self::rows($read, $sourceInfo[$table]);
-
-            $enter('build');
-            $built = true;
-            (new TargetSchemaBuilder($this->env()->rootDir(), $this->paths()->schemaCache()))->build($target, $engine, $schemas);
-
-            $enter('preflight');
-            $plan = CopyPlan::forMove(new Introspector($target), $manifest);
-            $preflight = (new Preflight($rowsFor))->forMove($manifest, $plan, $engine);
-            $blocking = $preflight->firstBlocking();
-            if ($blocking !== null) {
-                throw new LifeboatException($blocking['id'], $blocking['detail']);
-            }
-
-            $enter('copy');
-            $warnings = (new RowCopier($target))->replace($plan, $rowsFor, fn () => (new Verifier())->verify($target, $plan, $manifest, $rowsFor));
-
-            // The read transaction ends before anything writes to the source (lease, log).
-            unset($read, $rowsFor);
-            $snapshot->end();
-            if ($leased) {
-                try {
-                    $this->lease()->release();
-                    $leased = false;
-                } catch (\Throwable) {
-                    $warnings[] = 'lease_not_released';
-                }
+            if ($leaseStuck) {
+                $warnings[] = 'lease_not_released';
             }
             $seconds = self::seconds($started);
             $report = new MoveReport($sourceEngine, $engine, $plan->tables, $seconds, ConfigLines::for($settings), $warnings, $lease, $preflight);
@@ -207,27 +230,16 @@ class MoveService extends Base
 
             return $report;
         } catch (\Throwable $e) {
-            unset($read, $rowsFor);
-            $snapshot?->end();
-            if ($leased) {
-                // The source was never changed: nothing for the lease to protect.
-                try {
-                    $this->lease()->release();
-                    $leased = false;
-                } catch (\Throwable) {
-                }
-            }
             $code = LogModel::errorCode($e);
             $this->log()->addSafely('migrate', 'fail', $base + ['seconds' => self::seconds($started), 'code' => $code, 'phase' => $phase], $userId);
             if ($onFailure !== null) {
                 try {
-                    $onFailure(['code' => $code, 'phase' => $phase, 'target_state' => $built ? 'left_as_is' : 'untouched']);
+                    $onFailure(['code' => $code, 'phase' => $phase, 'target_state' => $built ? 'left_as_is' : ($created ? 'created_empty' : 'untouched')]);
                 } catch (\Throwable) {
                 }
             }
             throw $e;
         } finally {
-            $snapshot?->end();
             Lease::disown();
             if ($drain !== null) {
                 InFlight::end($drain);
@@ -238,6 +250,39 @@ class MoveService extends Base
             }
             if ($lock !== null) {
                 RunLock::release($lock);
+            }
+        }
+    }
+
+    /**
+     * Free disk for the move's local writes, before any is made, as the Exporter checks a backup's: a SQLite source
+     * is copied whole into tmp/ (Snapshot's VACUUM INTO), and a SQLite target fills a file in DATA_DIR. Each needs
+     * the source's size (Exporter::tableBytes); two on one device need the sum. Unknown free space (false) does not
+     * refuse.
+     *
+     * @param ?string $targetDir the SQLite target's directory (DATA_DIR), null for a server target
+     * @throws LifeboatException disk_space {need, free, where: tmp|data}
+     */
+    private function assertDiskSpace(string $sourceEngine, TempFiles $tmp, ?string $targetDir): void
+    {
+        $writes = [];
+        if ($sourceEngine === 'sqlite') {
+            $writes['tmp'] = $tmp->dir();
+        }
+        if ($targetDir !== null) {
+            $writes['data'] = $targetDir;
+        }
+        if ($writes === []) {
+            return;
+        }
+        $size = Exporter::tableBytes($this->env()->pdo());
+        $needs = [];
+        foreach ($writes as $where => $dir) {
+            $device = @stat($dir)['dev'] ?? $dir;
+            $needs[$device] = ($needs[$device] ?? 0) + $size;
+            $free = ($this->freeBytes)($dir);
+            if ($free !== false && $free < $needs[$device]) {
+                throw new LifeboatException('disk_space', ['need' => $needs[$device], 'free' => (int) $free, 'where' => $where]);
             }
         }
     }
@@ -274,15 +319,16 @@ class MoveService extends Base
      * The target for run(): its identity checked against the confirmed one and the source's, and empty. A SQLite
      * file is created (0600) only once its name and identity check out.
      *
+     * @param bool $created set once this run has created the SQLite target file (empty until the copy)
      * @return array{0: PDO, 1: array} the connection, and the settings for the config lines
      */
-    private function openTarget(string $engine, array $settings, string $confirmed): array
+    private function openTarget(string $engine, array $settings, string $confirmed, bool &$created): array
     {
         if ($engine === 'sqlite') {
             $path = $this->sqlitePath($settings);
             $this->sameIdentity($confirmed, 'sqlite:'.$path);
             $this->notSource($confirmed);
-            $this->createSqlite($path);
+            $created = $this->createSqlite($path);
             $settings = ['driver' => 'sqlite', 'filename' => $path];
             $pdo = $this->connect($engine, $settings);
             // The file opened is the file checked (no link swapped in between).
@@ -363,9 +409,14 @@ class MoveService extends Base
         }
     }
 
-    /** Creates the SQLite target file (0600) unless it is already there; it must then be an empty regular file. */
-    private function createSqlite(string $path): void
+    /**
+     * Creates the SQLite target file (0600) unless it is already there; it must then be an empty regular file.
+     *
+     * @return bool true when this call created the file
+     */
+    private function createSqlite(string $path): bool
     {
+        $created = false;
         if (!file_exists($path) && !is_link($path)) {
             $old = umask(0077);
             try {
@@ -375,12 +426,15 @@ class MoveService extends Base
             }
             if ($fh !== false) {
                 fclose($fh);
+                $created = true;
             }
         }
         self::assertFreshFile($path);
         if (!is_file($path)) {
             throw new LifeboatException('target_unreachable', ['engine' => 'sqlite']);
         }
+
+        return $created;
     }
 
     /**

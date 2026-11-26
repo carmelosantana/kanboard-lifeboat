@@ -38,9 +38,9 @@ class MoveServiceTest extends LifeboatTestCase
         return $this->container['lifeboatEnv'];
     }
 
-    private function service(?float $drain = null): MoveService
+    private function service(?float $drain = null, ?\Closure $freeBytes = null): MoveService
     {
-        return new MoveService($this->container, $drain);
+        return new MoveService($this->container, $drain, $freeBytes);
     }
 
     private function source(): PDO
@@ -179,7 +179,8 @@ class MoveServiceTest extends LifeboatTestCase
             fclose($other);
         }
 
-        $this->assertSame(['code' => 'requests_running', 'phase' => 'drain', 'target_state' => 'untouched'], $failure);
+        $this->assertSame(['code' => 'requests_running', 'phase' => 'drain', 'target_state' => 'created_empty'], $failure);
+        $this->assertSame(0, filesize($this->base.'/moved.sqlite'), 'the target file was created, and left empty');
         $this->assertFalse($this->container['lifeboatLease']->held(), 'lease released');
         $this->assertSame([], (new Introspector($this->target()))->tables(), 'nothing built');
         $detail = json_decode($this->lastLog()['detail'], true);
@@ -347,5 +348,100 @@ class MoveServiceTest extends LifeboatTestCase
         $this->assertSame([], self::names($this->root.'/tmp'));
         // The next attempt at the same target is refused: it is no longer empty.
         self::assertCode('target_not_empty', fn () => $this->service()->check(self::TARGET));
+    }
+
+    public function testTargetStateSaysWhetherTheMoveCreatedTheFile(): void
+    {
+        // Task 18 review M4: `untouched` only when no target file was created.
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $this->container['lifeboatLease']->acquire('restore', 1);
+        $states = [];
+        $onFailure = function (array $d) use (&$states): void {
+            $states[] = $d['target_state'];
+        };
+        try {
+            // The file is created once the target checks out; the lease is taken after it.
+            self::assertCode('lease_held', fn () => $this->service()->run(self::TARGET, $identity, true, 1, null, null, $onFailure));
+            // The second attempt finds the empty file already there: it creates nothing.
+            self::assertCode('lease_held', fn () => $this->service()->run(self::TARGET, $identity, true, 1, null, null, $onFailure));
+        } finally {
+            $this->container['lifeboatLease']->release();
+        }
+
+        $this->assertSame(['created_empty', 'untouched'], $states);
+        $this->assertSame(0, filesize($this->base.'/moved.sqlite'));
+    }
+
+    public function testMoveNeedsFreeDiskForItsLocalWrites(): void
+    {
+        // Task 18 review M3: a SQLite source is copied whole into tmp/ (VACUUM INTO) and a SQLite target fills a file
+        // in DATA_DIR, so both need the source's size free (twice that when they share a disk), checked before
+        // either is written.
+        $identity = $this->service()->check(self::TARGET)['identity'];
+        $source = $this->source();
+        $size = fn () => (int) $source->query('PRAGMA page_count')->fetchColumn() * (int) $source->query('PRAGMA page_size')->fetchColumn();
+        $tmp = realpath($this->root.'/tmp') ?: $this->root.'/tmp';
+        $failure = null;
+        $onFailure = function (array $d) use (&$failure): void {
+            $failure = $d;
+        };
+
+        $seen = [];
+        $need = $size();
+        $service = $this->service(null, function (string $dir) use (&$seen) {
+            $seen[] = $dir;
+
+            return 0;
+        });
+        $e = self::assertCode('disk_space', fn () => $service->run(self::TARGET, $identity, true, 1, null, null, $onFailure));
+        $this->assertSame(['need' => $need, 'free' => 0, 'where' => 'tmp'], $e->context());
+        $this->assertSame([realpath($this->root.'/tmp')], $seen);
+        $this->assertSame(['code' => 'disk_space', 'phase' => 'target', 'target_state' => 'untouched'], $failure);
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite', 'refused before the target file is created');
+        $this->assertFalse($this->container['lifeboatLease']->held());
+        $this->assertSame([], self::names($tmp), 'no snapshot copy made');
+
+        // tmp/ has room for the copy, but the target file on the same disk needs as much again.
+        $seen = [];
+        $need = $size();
+        $service = $this->service(null, function (string $dir) use (&$seen, $need) {
+            $seen[] = $dir;
+
+            return 2 * $need - 1;
+        });
+        $e = self::assertCode('disk_space', fn () => $service->run(self::TARGET, $identity, true, 1));
+        $this->assertSame(['need' => 2 * $need, 'free' => 2 * $need - 1, 'where' => 'data'], $e->context());
+        $this->assertSame([realpath($this->root.'/tmp'), realpath($this->base)], $seen);
+        $this->assertFileDoesNotExist($this->base.'/moved.sqlite');
+
+        // Exactly the need runs; so does unknown free space (false).
+        $need = $size();
+        $this->assertSame([], $this->service(null, fn () => 2 * $need)->run(self::TARGET, $identity, false, 1)->warnings);
+        unlink($this->base.'/moved.sqlite');
+        $this->assertSame([], $this->service(null, fn () => false)->run(self::TARGET, $identity, false, 1)->warnings);
+    }
+
+    public function testLeaseThatWillNotGoIsAWarning(): void
+    {
+        // Task 18 review M2: the one release in a finally still turns a failed release into a warning.
+        $real = $this->container['lifeboatLease'];
+        unset($this->container['lifeboatLease']);
+        $this->container['lifeboatLease'] = new class ($this->container) extends Lease {
+            public int $releases = 0;
+
+            public function release(): void
+            {
+                $this->releases++;
+                throw new \RuntimeException('cannot remove the lease file');
+            }
+        };
+        try {
+            $report = $this->service()->run(self::TARGET, $this->service()->check(self::TARGET)['identity'], true, 1);
+            $this->assertSame(['lease_not_released'], $report->warnings);
+            $this->assertSame(1, $this->container['lifeboatLease']->releases);
+            $this->assertSame(['migrate', 'ok'], [$this->lastLog()['action'], $this->lastLog()['outcome']]);
+        } finally {
+            $real->release();
+        }
     }
 }

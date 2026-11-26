@@ -117,7 +117,8 @@ class ValueChecksTest extends TestCase
     public function testFloatOutsideSingleRangeRefused(): void
     {
         // Task 17 re-review: a double a 4-byte float cannot hold (|v| > FLT_MAX, an infinity, NaN) would fail or
-        // turn into Infinity in a MySQL FLOAT or Postgres real. A double column takes it; so does SQLite.
+        // turn into Infinity in a MySQL FLOAT or Postgres real. A double column takes a large one (an infinity in
+        // a MySQL DOUBLE is testInfinityOrNanIntoMysqlDoubleRefused's); so does SQLite.
         $t = self::table(['id' => ['int', null], 'rate' => ['float', null, 'single'], 'big' => ['double', null, 'double']]);
         $finding = fn (int $id) => ['code' => 'length_exceeded', 'table' => 't', 'column' => 'rate', 'id' => $id, 'reason' => 'float_range'];
         $rows = [
@@ -125,7 +126,7 @@ class ValueChecksTest extends TestCase
             ['id' => 2, 'rate' => '-3.4028234663852886e+38', 'big' => '1e300'],
             ['id' => 3, 'rate' => '3.5e+38', 'big' => '0'],
             ['id' => 4, 'rate' => '-1e39', 'big' => '0'],
-            ['id' => 5, 'rate' => 'INF', 'big' => 'INF'],
+            ['id' => 5, 'rate' => 'INF', 'big' => '1.7976931348623157e+308'],
             ['id' => 6, 'rate' => '-INF', 'big' => '0'],
             ['id' => 7, 'rate' => 'NaN', 'big' => '0'],
             ['id' => 8, 'rate' => 'Infinity', 'big' => '0'],
@@ -138,6 +139,22 @@ class ValueChecksTest extends TestCase
             $this->assertSame(array_map($finding, range(3, 9)), ValueChecks::scan($t, $rows, $engine), $engine);
         }
         $this->assertSame([], ValueChecks::scan(self::table(['id' => ['integer', null], 'rate' => ['real', null, 'double']]), $rows, 'sqlite'));
+    }
+
+    public function testInfinityOrNanIntoMysqlDoubleRefused(): void
+    {
+        // Task 18 review M6: MySQL's DOUBLE holds no infinity or NaN, so a Postgres double precision one would fail
+        // the copy part-way. Postgres and SQLite take them; a finite double passes everywhere.
+        $t = self::table(['id' => ['int', null], 'big' => ['double', null, 'double']]);
+        $rows = [
+            ['id' => 1, 'big' => '1.7976931348623157e+308'], ['id' => 2, 'big' => 'Infinity'], ['id' => 3, 'big' => '-Infinity'],
+            ['id' => 4, 'big' => 'NaN'], ['id' => 5, 'big' => '1e999'], ['id' => 6, 'big' => '-INF'], ['id' => 7, 'big' => null],
+        ];
+        $finding = fn (int $id) => ['code' => 'length_exceeded', 'table' => 't', 'column' => 'big', 'id' => $id, 'reason' => 'float_range'];
+
+        $this->assertSame(array_map($finding, range(2, 6)), ValueChecks::scan($t, $rows, 'mysql'));
+        $this->assertSame([], ValueChecks::scan($t, $rows, 'postgres'));
+        $this->assertSame([], ValueChecks::scan($t, $rows, 'sqlite'));
     }
 
     public function testLimitCanBeRaised(): void

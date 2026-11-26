@@ -98,13 +98,16 @@ Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any dir
 `./cli lifeboat:migrate` come with the move's screens; this section describes what the move does.
 
 - **The target.** For MySQL or Postgres, an empty database you created, with its host, port, name, user and
-  password. For SQLite, a file name such as `kanboard-new.sqlite` (lowercase letters, digits, `.`, `_` and `-`,
-  ending in `.sqlite`), created in Kanboard's `data/` directory; it must not exist yet, or be an empty file. A
-  path is never accepted, and a link is refused.
+  password (and for MySQL only, the SSL key, certificate and CA files: Kanboard connects to Postgres without
+  them, so Lifeboat refuses them there). For SQLite, a file name such as `kanboard-new.sqlite` (lowercase
+  letters, digits, `.`, `_` and `-`, ending in `.sqlite`), created in Kanboard's `data/` directory; it must not
+  exist yet, or be an empty file. A path is never accepted, and a link is refused.
 - **Checks first.** Lifeboat connects, shows the target's identity (the server's and database's own name for
   it) for you to confirm, and refuses when it is the database Kanboard is using now (`target_is_source`) or when
   it already has tables (`target_not_empty`). A failed connection or login is `target_unreachable`, without the
-  server's message. The identity is checked again when the move starts.
+  server's message. The identity is checked again when the move starts, along with free disk space: a SQLite
+  source is copied to `data/lifeboat/tmp/` first, and a SQLite target fills a file in `data/`, each needing the
+  size of the current database (`disk_space`).
 - **The schema.** Kanboard's own migrations build the target's tables, for Kanboard and for every installed
   plugin that has tables. A plugin with tables here but no schema for the target engine stops the move before
   anything is written (`table_unowned`).
@@ -121,7 +124,8 @@ Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any dir
   read `DATABASE_URL`, so no such line is printed. Change the settings and restart; to roll back, change them back.
 - **When a move fails** after the target's schema was built, the target database is left as it is: Lifeboat
   never drops anything there. Empty it, or create a new database (or choose a new SQLite file name), before the
-  next attempt.
+  next attempt. A failure before that leaves the target untouched, or, for SQLite, the new file created and
+  still empty, which the next attempt can use.
 - **The log.** A move's log row holds the two engines, how long it took, the error code on a failure, and a short
   hash of the target's identity: never its host, port, database name, user or password.
 

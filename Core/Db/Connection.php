@@ -17,13 +17,23 @@ final class Connection
     /**
      * @param array{driver: string, hostname?: ?string, port?: int|string|null, username?: ?string, password?: ?string,
      *     database?: ?string, filename?: ?string, ssl_key?: ?string, ssl_cert?: ?string, ssl_ca?: ?string,
-     *     timeout?: int|null} $settings Kanboard's database settings (ssl_* apply to MySQL, as in Kanboard)
+     *     timeout?: int|null} $settings Kanboard's database settings (ssl_* apply to MySQL, as in Kanboard, and are
+     *     refused for Postgres)
      */
     public static function open(array $settings): PDO
     {
         $driver = (string) ($settings['driver'] ?? '');
         if (!in_array($driver, self::DRIVERS, true)) {
             throw new InvalidArgumentException('Unsupported database driver');
+        }
+        // Kanboard's Postgres driver takes no SSL settings and neither does this one: a Postgres target with them
+        // would be reached without TLS, so they are refused rather than ignored.
+        if ($driver === 'postgres') {
+            foreach (['ssl_key', 'ssl_cert', 'ssl_ca'] as $key) {
+                if ((string) ($settings[$key] ?? '') !== '') {
+                    throw new InvalidArgumentException('The SSL settings apply to MySQL only: Kanboard connects to Postgres without them');
+                }
+            }
         }
         // Validated before options(): the MySQL constants exist only where pdo_mysql is loaded.
         $dsn = match ($driver) {

@@ -54,6 +54,26 @@ class ConnectionTest extends TestCase
         Connection::open(['driver' => 'mssql', 'database' => 'x']);
     }
 
+    public function testSslSettingsRefusedForPostgres(): void
+    {
+        // Task 18 review M5: ssl_* apply to MySQL only (as in Kanboard). A Postgres target with them would be reached
+        // without TLS, so they are refused before any connection is tried; empty values are no setting at all.
+        foreach (['ssl_key', 'ssl_cert', 'ssl_ca'] as $key) {
+            try {
+                Connection::open(['driver' => 'postgres', $key => '/etc/ssl/x.pem'] + self::OK);
+                $this->fail("expected $key to be refused");
+            } catch (InvalidArgumentException $e) {
+                $this->assertStringContainsString('MySQL', $e->getMessage(), $key);
+            }
+        }
+        try {
+            Connection::open(['driver' => 'postgres', 'ssl_ca' => '', 'ssl_key' => null] + self::OK);
+            $this->fail('expected the host to have no pdo_pgsql');
+        } catch (PDOException $e) {
+            $this->assertStringContainsString('driver', $e->getMessage(), 'refused by PDO, not by the SSL check');
+        }
+    }
+
     /**
      * pdo_pgsql turns `;` into a space and hands the rest to libpq as conninfo, where a space starts a new
      * keyword (sslmode=, options=-c…, passfile=, service=, host lists); MySQL splits on `;`.
