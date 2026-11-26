@@ -344,10 +344,6 @@ class RowCopierTest extends TestCase
         $this->assertSame(self::copied(RestoreFixture::dump($this->a)), self::copied(RestoreFixture::dump($this->b)));
     }
 
-    /**
-     * A manifest naming $tables, with B's own columns unless $columns says otherwise. Hashes are placeholders:
-     * the plan never reads them.
-     */
     public function testArchiveFromBeforeFloat32FormattingStillVerifies(): void
     {
         // Review I1: archives made before the fix wrote a single-precision value at %.7g, and their manifest hash is
@@ -370,6 +366,10 @@ class RowCopierTest extends TestCase
         $this->assertSame(80074460.0, (float) $this->b->query('SELECT rate FROM currencies')->fetchColumn());
     }
 
+    /**
+     * A manifest naming $tables, with B's own columns unless $columns says otherwise. Hashes are placeholders:
+     * the plan never reads them.
+     */
     private function manifest(array $tables, array $columns = [], array $precision = []): Manifest
     {
         $introspector = new Introspector($this->b);

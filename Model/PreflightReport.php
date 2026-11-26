@@ -7,9 +7,9 @@ namespace Kanboard\Plugin\Lifeboat\Model;
  * A check is {id, ok, detail}. A failing check with detail level `warning` informs only. A failing check otherwise
  * blocks, and its id is the frozen error code the restore refuses with: `table_unowned` (lifted by acknowledging
  * exactly the unowned tables), `duplicate_casefold` and, for an archive from another engine, `length_exceeded`,
- * `nul_in_text` and `invalid_utf8` (detail `findings`: {code, table, column, id} each, at most 50 per code, and
- * `truncated` when there were more). Names
- * only: usernames, table, column and setting names and integer row ids, never a value, token, hash or secret.
+ * `nul_in_text` and `invalid_utf8` (detail `findings`: {code, table, column, id} each, plus `reason` trailing_space
+ * or float_range for some, at most 50 per code, and `truncated` when there were more). Names only: usernames,
+ * table, column and setting names and integer row ids, never a value, token, hash or secret.
  */
 final readonly class PreflightReport
 {
@@ -69,9 +69,11 @@ final readonly class PreflightReport
         foreach ($check['detail']['findings'] ?? [] as $f) {
             $where = $f['table'].'.'.$f['column'];
             $line = is_int($f['id']) ? t('%s, row id %d', $where, $f['id']) : t('%s, a row whose key is not shown', $where);
-            if (($f['reason'] ?? null) === 'trailing_space') {
-                $line .= ' '.t('(ends in spaces this database would drop)');
-            }
+            $line .= match ($f['reason'] ?? null) {
+                'trailing_space' => ' '.t('(ends in spaces this database would drop)'),
+                'float_range' => ' '.t('(a number too large for this column, or not a number)'),
+                default => '',
+            };
             $lines[] = $line;
         }
         if ($check['detail']['truncated'] ?? false) {

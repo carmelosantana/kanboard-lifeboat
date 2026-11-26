@@ -104,7 +104,7 @@ final class Preflight
             $checks[] = $this->caseFold($plan);
         }
         if ($crossEngine) {
-            array_push($checks, ...$this->values($plan, $env->driver(), $m->sourceEngine));
+            array_push($checks, ...$this->values($plan, $env->driver(), ValueChecks::mayHoldCharPadding($m)));
         }
         if ($this->exposed !== null && self::inside($env->filesDir(), $env->rootDir())) {
             $exposed = ($this->exposed)();
@@ -275,14 +275,14 @@ final class Preflight
      *
      * @return list<array{id: string, ok: bool, detail: array}>
      */
-    private function values(CopyPlan $plan, string $engine, string $sourceEngine): array
+    private function values(CopyPlan $plan, string $engine, bool $charPadding): array
     {
         $codes = $engine === 'postgres' ? ['length_exceeded', 'nul_in_text', 'invalid_utf8'] : ['length_exceeded', 'invalid_utf8'];
         $found = array_fill_keys($codes, []);
         $truncated = array_fill_keys($codes, false);
         foreach ($plan->tables as $table) {
             // One more than the list keeps, so a cut-off list is told from one of exactly LIMIT.
-            foreach (ValueChecks::scan($plan->info[$table], ($this->rowsFor)($table), $engine, $sourceEngine, ValueChecks::LIMIT + 1) as $finding) {
+            foreach (ValueChecks::scan($plan->info[$table], ($this->rowsFor)($table), $engine, $charPadding, ValueChecks::LIMIT + 1) as $finding) {
                 if (count($found[$finding['code']]) < ValueChecks::LIMIT) {
                     $found[$finding['code']][] = $finding;
                 } else {

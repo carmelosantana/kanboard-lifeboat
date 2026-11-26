@@ -333,6 +333,21 @@ class PreflightTest extends LifeboatTestCase
         $this->assertNotContains('(the first 50)', PreflightReport::findingLines($exact));
     }
 
+    public function testFindingLinesSayWhyAValueDoesNotFit(): void
+    {
+        $check = ['id' => 'length_exceeded', 'ok' => false, 'detail' => ['truncated' => false, 'findings' => [
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'reference', 'id' => 2],
+            ['code' => 'length_exceeded', 'table' => 'currencies', 'column' => 'currency', 'id' => null, 'reason' => 'trailing_space'],
+            ['code' => 'length_exceeded', 'table' => 'tasks', 'column' => 'time_spent', 'id' => 7, 'reason' => 'float_range'],
+        ]]];
+
+        $this->assertSame([
+            'tasks.reference, row id 2',
+            'currencies.currency, a row whose key is not shown (ends in spaces this database would drop)',
+            'tasks.time_spent, row id 7 (a number too large for this column, or not a number)',
+        ], PreflightReport::findingLines($check));
+    }
+
     public function testSinglePrecisionColumnsListed(): void
     {
         // Decision 13, last clause: the report lists the columns compared at single precision. Here the archive's

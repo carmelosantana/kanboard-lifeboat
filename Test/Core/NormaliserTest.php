@@ -148,6 +148,26 @@ class NormaliserTest extends TestCase
         }
     }
 
+    public function testSingleNeverTurnsAFiniteValueIntoInfinity(): void
+    {
+        // Task 17 re-review: past FLT_MAX the float32 is INF, which wrote 'INF' (and every such value alike). No
+        // float32 holds the value, so it keeps its double text; the pre-flight refuses it into a 4-byte column.
+        $this->assertSame('1.0e+39', Normaliser::float(1e39, 'single'));
+        $this->assertSame('-3.5e+38', Normaliser::float('-3.5e38', 'single'));
+        $this->assertNotSame(Normaliser::float(1e39, 'single'), Normaliser::float(2e39, 'single'));
+        $this->assertSame('3.40282347e+38', Normaliser::float(3.4028234663852886e38, 'single'), 'FLT_MAX itself still fits');
+        foreach ([1e39, -1e39, 3.5e38, '1e300', PHP_FLOAT_MAX] as $v) {
+            $text = Normaliser::float($v, 'single');
+            $this->assertDoesNotMatchRegularExpression('/inf|nan/i', $text, (string) $v);
+            $this->assertSame($text, Normaliser::float($text, 'single'), 'idempotent');
+        }
+        // A value that already is an infinity or NaN (pdo_pgsql reads a real 'Infinity' as INF) is written as the
+        // double path writes it, so the two precisions and older archives agree.
+        $this->assertSame(Normaliser::float(INF, 'double'), Normaliser::float(INF, 'single'));
+        $this->assertSame(Normaliser::float(-INF, 'double'), Normaliser::float(-INF, 'single'));
+        $this->assertSame(Normaliser::float(NAN, 'double'), Normaliser::float(NAN, 'single'));
+    }
+
     public function testUnknownPrecisionThrows(): void
     {
         $this->expectException(InvalidArgumentException::class);

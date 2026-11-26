@@ -53,7 +53,10 @@ final class Normaliser
      * FLOAT, Postgres real): the value is rounded to a float32 first, once, and written as the shortest decimal that
      * names that same float32 (at most 9 digits), so the archive's double and the float32 the target stored from it
      * write alike. Rounding the double straight to 7 digits did not (review I1): 1.1234565 gave 1.123457, its
-     * float32 1.123456. Re-applying it to its own output gives the same text.
+     * float32 1.123456. Re-applying it to its own output gives the same text. A finite value no float32 holds
+     * (past FLT_MAX) is never written as INF: it keeps its double's own digits, and the pre-flight refuses it into a
+     * 4-byte column (ValueChecks, float_range). A value that already is an infinity or NaN (pdo_pgsql reads a real
+     * 'Infinity' as INF) is written as 'double' writes it, so both precisions and older archives agree.
      */
     public static function float(int|float|string $v, string $precision): string
     {
@@ -73,6 +76,9 @@ final class Normaliser
     private static function single(float $v): string
     {
         $f = self::float32($v);
+        if (!is_finite($f)) {
+            return self::outOfRange($v);
+        }
         $intDigits = $f == 0.0 || !is_finite($f) ? 1 : max(1, (int) floor(log10(abs($f))) + 1);
         for ($digits = 1; $digits < 9; $digits++) {
             if (self::float32((float) sprintf('%.'.$digits.'g', $f)) === $f) {
@@ -81,6 +87,25 @@ final class Normaliser
         }
 
         return sprintf('%.'.min(9, max($digits, $intDigits)).'g', $f);
+    }
+
+    /**
+     * A value no float32 holds: an infinity or NaN as 'double' writes it, else the fewest digits from 15 up that
+     * read back as the same double (so the text never rounds past DBL_MAX into INF on the next pass).
+     */
+    private static function outOfRange(float $v): string
+    {
+        if (!is_finite($v)) {
+            return sprintf('%.15g', $v);
+        }
+        for ($digits = 15; $digits < 17; $digits++) {
+            $s = sprintf('%.'.$digits.'g', $v);
+            if ((float) $s === $v) {
+                return $s;
+            }
+        }
+
+        return sprintf('%.17g', $v);
     }
 
     private static function float32(float $v): float

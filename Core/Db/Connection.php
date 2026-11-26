@@ -8,7 +8,7 @@ use PDO;
  * Every database connection Lifeboat opens, source or target. Exceptions are on everywhere; on MySQL, LOAD DATA
  * LOCAL INFILE is off (Adminer CVE-2021-43008: a hostile server asking the client for a file), the connection is
  * utf8mb4, and the session's sql_mode gains STRICT_ALL_TABLES so a value the column can't hold fails instead of
- * being truncated.
+ * being truncated. On Postgres, extra_float_digits is 3, so a server before 12 sends every float digit too.
  */
 final class Connection
 {
@@ -57,6 +57,8 @@ final class Connection
             case 'postgres':
                 $pdo = new PDO($dsn, $settings['username'] ?? null, $settings['password'] ?? null, $options);
                 $pdo->exec("SET client_encoding = 'UTF8'");
+                // Postgres before 12 sends a real with 6 significant digits (and a double with 15) unless asked.
+                $pdo->exec('SET extra_float_digits = 3');
 
                 return $pdo;
         }

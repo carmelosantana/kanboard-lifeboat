@@ -98,4 +98,18 @@ class EngineSmokeTest extends TestCase
         sort($found);
         $this->assertSame(['lifeboat_archives_created_at_idx', 'lifeboat_log_created_at_idx'], $found);
     }
+
+    public function testPostgresReadsFloatsAtFullPrecision(): void
+    {
+        // Task 17 re-review: before Postgres 12 a real reads back with 6 digits unless extra_float_digits is 3,
+        // which every Lifeboat connection sets. Postgres 17 already sends the shortest exact text; the setting is
+        // asserted so an older server reads the same.
+        EngineFixture::skipUnlessEngine($this, 'postgres');
+        $pdo = EngineFixture::blank('postgres');
+
+        $this->assertSame('3', $pdo->query('SHOW extra_float_digits')->fetchColumn());
+        $pdo->exec('CREATE TABLE lb_float_probe (r real)');
+        $pdo->exec('INSERT INTO lb_float_probe VALUES (0.123456789)');
+        $this->assertSame('0.12345679', \Kanboard\Plugin\Lifeboat\Core\Data\Normaliser::float($pdo->query('SELECT r FROM lb_float_probe')->fetchColumn(), 'single'));
+    }
 }

@@ -26,8 +26,8 @@ use PDO;
  *    plan copies exactly the manifest's columns at its precision with no padded and no single-precision column;
  *    otherwise (a dropped column, a single-precision column, a CHAR column) against the same hash of the archive's
  *    rows, which then needs $rowsFor. A single column is never checked against the manifest's hash: archives made
- *    before review I1 wrote single values at %.7g, so their hash would never match today's formatting, while the
- *    archive's rows re-formatted now always do. A cross-engine restore takes the second path for most tables.
+ *    before review I1 wrote single values at %.7g, so their hash may differ from today's formatting (single values
+ *    from ~1e7 up), while the archive's rows re-formatted now always match. A cross-engine restore takes the second path for most tables.
  *
  * Failures are verify_failed {table, id, row, check: orphan|count|hash}, naming the first bad row without any of its
  * values. A primary key can be a secret (password_reset.token, invites' token), so `id` is the key only when it is

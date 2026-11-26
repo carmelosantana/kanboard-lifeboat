@@ -1,4 +1,5 @@
 <?php
+use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
 use Kanboard\Plugin\Lifeboat\Core\Copy\ValueChecks;
 use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
 use PHPUnit\Framework\TestCase;
@@ -9,12 +10,13 @@ use PHPUnit\Framework\TestCase;
  */
 class ValueChecksTest extends TestCase
 {
-    /** @param array<string, array{0: string, 1: ?int}> $columns name => [type, length] */
+    /** @param array<string, array{0: string, 1: ?int, 2?: ?string}> $columns name => [type, length, float precision] */
     private static function table(array $columns, bool $intKey = true, array $pk = ['id']): TableInfo
     {
         $info = [];
-        foreach ($columns as $name => [$type, $length]) {
-            $info[$name] = ['type' => $type, 'length' => $length, 'nullable' => true, 'float' => null,
+        foreach ($columns as $name => $c) {
+            [$type, $length] = $c;
+            $info[$name] = ['type' => $type, 'length' => $length, 'nullable' => true, 'float' => $c[2] ?? null,
                 'int' => in_array($type, ['int', 'integer', 'bigint'], true), 'fixed' => in_array($type, ['char', 'character'], true)];
         }
 
@@ -80,16 +82,62 @@ class ValueChecksTest extends TestCase
         $t = self::table(['id' => ['int', null], 'currency' => ['char', 3]]);
         $finding = ['code' => 'length_exceeded', 'table' => 't', 'column' => 'currency', 'id' => 1, 'reason' => 'trailing_space'];
 
-        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'US ']], 'mysql', 'sqlite'));
-        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U ']], 'mysql', 'postgres'), 'shorter than Postgres would pad');
-        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'USD'], ['id' => 2, 'currency' => ' US']], 'mysql', 'sqlite'));
-        // A Postgres CHAR(3) value padded to its length (an archive made before the Normaliser trimmed it): padding.
-        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U  ']], 'mysql', 'postgres'));
+        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'US ']], 'mysql'));
+        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U ']], 'mysql', true), 'shorter than Postgres would pad');
+        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'USD'], ['id' => 2, 'currency' => ' US']], 'mysql'));
+        // A Postgres CHAR(3) value padded to its length, from an archive that may hold padding: let through.
+        $this->assertSame([], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U  ']], 'mysql', true));
+        // Without that (a new archive, a move), a value exactly filling the column with trailing spaces is data.
+        $this->assertSame([$finding], ValueChecks::scan($t, [['id' => 1, 'currency' => 'U  ']], 'mysql'));
         // Postgres keeps CHAR semantics (padding is ignored there) and SQLite stores the value as given.
         $pg = self::table(['id' => ['integer', null], 'currency' => ['character', 3]]);
-        $this->assertSame([], ValueChecks::scan($pg, [['id' => 1, 'currency' => 'US ']], 'postgres', 'sqlite'));
+        $this->assertSame([], ValueChecks::scan($pg, [['id' => 1, 'currency' => 'US ']], 'postgres'));
         // A MySQL VARCHAR keeps trailing spaces.
-        $this->assertSame([], ValueChecks::scan(self::table(['id' => ['int', null], 'v' => ['varchar', 3]]), [['id' => 1, 'v' => 'US ']], 'mysql', 'sqlite'));
+        $this->assertSame([], ValueChecks::scan(self::table(['id' => ['int', null], 'v' => ['varchar', 3]]), [['id' => 1, 'v' => 'US ']], 'mysql'));
+    }
+
+    public function testCharPaddingOnlyInPostgresArchivesBeforeLifeboat020(): void
+    {
+        // Task 17 re-review: Lifeboat 0.2.0 trims Postgres CHAR padding when it reads, so only older Postgres
+        // archives can carry it. Anything else (a new archive, no Lifeboat entry) must not open the exception,
+        // which would let a Postgres VARCHAR value with trailing spaces into a MySQL CHAR.
+        $m = fn (string $engine, array $plugins) => new Manifest(str_repeat('a', 32), 1, '1.2.47', $engine, $plugins, [], [], false);
+        $lifeboat = fn (string $v) => ['name' => 'Lifeboat', 'version' => $v, 'has_tables' => true];
+
+        $this->assertTrue(ValueChecks::mayHoldCharPadding($m('postgres', [$lifeboat('0.1.0')])));
+        $this->assertTrue(ValueChecks::mayHoldCharPadding($m('postgres', [$lifeboat('0.1.9')])));
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('postgres', [$lifeboat('0.2.0')])));
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('postgres', [$lifeboat('1.0.0')])));
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('sqlite', [$lifeboat('0.1.0')])));
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('mysql', [$lifeboat('0.1.0')])));
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('postgres', [])), 'no Lifeboat entry');
+        $this->assertFalse(ValueChecks::mayHoldCharPadding($m('postgres', [['name' => 'SchedulerPlugin', 'version' => '0.1.0', 'has_tables' => true]])));
+    }
+
+    public function testFloatOutsideSingleRangeRefused(): void
+    {
+        // Task 17 re-review: a double a 4-byte float cannot hold (|v| > FLT_MAX, an infinity, NaN) would fail or
+        // turn into Infinity in a MySQL FLOAT or Postgres real. A double column takes it; so does SQLite.
+        $t = self::table(['id' => ['int', null], 'rate' => ['float', null, 'single'], 'big' => ['double', null, 'double']]);
+        $finding = fn (int $id) => ['code' => 'length_exceeded', 'table' => 't', 'column' => 'rate', 'id' => $id, 'reason' => 'float_range'];
+        $rows = [
+            ['id' => 1, 'rate' => '3.4028234663852886e+38', 'big' => '1e300'],
+            ['id' => 2, 'rate' => '-3.4028234663852886e+38', 'big' => '1e300'],
+            ['id' => 3, 'rate' => '3.5e+38', 'big' => '0'],
+            ['id' => 4, 'rate' => '-1e39', 'big' => '0'],
+            ['id' => 5, 'rate' => 'INF', 'big' => 'INF'],
+            ['id' => 6, 'rate' => '-INF', 'big' => '0'],
+            ['id' => 7, 'rate' => 'NaN', 'big' => '0'],
+            ['id' => 8, 'rate' => 'Infinity', 'big' => '0'],
+            ['id' => 9, 'rate' => '1e999', 'big' => '0'],
+            ['id' => 10, 'rate' => '0.1', 'big' => '0'],
+            ['id' => 11, 'rate' => null, 'big' => null],
+        ];
+
+        foreach (['mysql', 'postgres'] as $engine) {
+            $this->assertSame(array_map($finding, range(3, 9)), ValueChecks::scan($t, $rows, $engine), $engine);
+        }
+        $this->assertSame([], ValueChecks::scan(self::table(['id' => ['integer', null], 'rate' => ['real', null, 'double']]), $rows, 'sqlite'));
     }
 
     public function testLimitCanBeRaised(): void
@@ -97,7 +145,7 @@ class ValueChecksTest extends TestCase
         $t = self::table(['id' => ['integer', null], 'b' => ['text', null]]);
         $rows = array_map(fn (int $i) => ['id' => $i, 'b' => "\0"], range(1, 60));
 
-        $this->assertCount(51, ValueChecks::scan($t, $rows, 'postgres', 'sqlite', 51));
+        $this->assertCount(51, ValueChecks::scan($t, $rows, 'postgres', false, 51));
         $this->assertCount(50, ValueChecks::scan($t, $rows, 'postgres'));
     }
 
