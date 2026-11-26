@@ -44,6 +44,19 @@ class IntrospectorEngineTest extends TestCase
         $this->assertNull($tasks->columns['title']['float']);
     }
 
+    public function testMysqlDoubleColumnsAreDouble(): void
+    {
+        // Task 19 review: ValueChecks refuses an infinity or NaN into a MySQL DOUBLE only when the Introspector
+        // tags the column `double` on a real server. Kanboard's own schema has no DOUBLE, so a table of each spelling.
+        EngineFixture::skipUnlessEngine($this, 'mysql');
+        $pdo = EngineFixture::fresh('mysql');
+        $pdo->exec('CREATE TABLE lb_floats (id INT PRIMARY KEY, d DOUBLE, dp DOUBLE PRECISION, r REAL, f FLOAT, f53 FLOAT(53), f24 FLOAT(24), n DECIMAL(10,2))');
+
+        $columns = (new Introspector($pdo))->table('lb_floats')->columns;
+
+        $this->assertSame(['double', 'double', 'double', 'single', 'double', 'single', null], array_map(fn (string $c) => $columns[$c]['float'], ['d', 'dp', 'r', 'f', 'f53', 'f24', 'n']));
+    }
+
     public function testFixedCharOnMysqlAndPostgresOnly(): void
     {
         EngineFixture::skipUnlessEngine($this, ...EngineFixture::ENGINES);

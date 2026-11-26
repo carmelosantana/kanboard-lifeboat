@@ -3,10 +3,9 @@
 Encrypted backup and restore of a Kanboard database and its attachments, in PHP with PDO only (no `mysqldump`,
 `pg_dump` or `sqlite3` binary). Works on SQLite, MySQL/MariaDB and Postgres.
 
-Version 0.1.0 backs up and restores on the same database engine. Version 0.2.0 (in progress) restores an
-archive from another engine and moves a live install to another engine (see
-[Moving to another database engine](#moving-to-another-database-engine)). Offsite copies (S3, FTPS) are planned
-for a later version.
+Version 0.2.0 backs up and restores, restores an archive made on another engine, and moves a live install to
+another engine (see [Moving to another database engine](#moving-to-another-database-engine)). Offsite copies
+(S3, FTPS) are planned for a later version.
 
 ## Requirements
 
@@ -29,7 +28,7 @@ are created with mode 0700 and files with mode 0600.
 
 Every Lifeboat page needs an application administrator, except the unlock form on the maintenance page (see
 [The maintenance lease](#the-maintenance-lease-and-the-unlock-code)), which takes the one-time code instead. The
-**Backups**, **Restore** and **Key** tabs live under Settings → Lifeboat.
+**Backups**, **Restore**, **Move database** and **Key** tabs live under Settings → Lifeboat.
 
 - **Backups:** create a backup (with or without attachments, with an optional passphrase), download or delete
   an archive. Archives are named `lifeboat-<UTC timestamp>-<16 hex>.zip.lbx`. The last 5 manual backups and the
@@ -94,54 +93,125 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
 
 ## Moving to another database engine
 
-Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any direction: from **Settings →
-Lifeboat → Move database**, or with `./cli lifeboat:migrate`.
+Version 0.2.0 moves a live Kanboard between SQLite, MySQL/MariaDB and Postgres, in any direction: from
+**Settings → Lifeboat → Move database**, or with `./cli lifeboat:migrate`. The new database is built and filled
+before you switch, and the current one is never changed, so a rollback is not switching (or switching back).
 
-- **The wizard.** Enter the target, check it, confirm the identity Lifeboat shows, type your password (or a 2FA
-  code) and choose whether to take the maintenance lease. The target's password is never filled back into a
-  page: you type it again at the confirmation. Like a web restore, the web move needs PHP-FPM or LiteSpeed, and
-  `define('LIFEBOAT_WEB_RESTORE', false)` turns it off. A web request is subject to the server's time limit: for
-  a large Kanboard, use the command line. A MySQL target that needs SSL files is for the command line too.
-- **The command line.** `./cli lifeboat:migrate [--target-file=<path>] [--no-lease] [--yes]` reads the target as
-  JSON (`driver`, `hostname`, `port`, `username`, `password`, `database`, `filename`, and for MySQL `ssl_key`,
-  `ssl_cert`, `ssl_ca`) from a mode-0600 file, from stdin, or from prompts at a terminal (the password hidden).
-  There is no option for a URL or DSN, which would end up in shell history. It prints the target's identity,
-  asks you to confirm unless `--yes`, prints the unlock code to stderr when the lease is taken, and prints the
-  config lines at the end. Errors print as `error: <code>` and a sentence, never the database server's message.
-- **What is kept.** The target's settings and identity are shown to you and kept nowhere: not in the session,
-  the database, the progress file or the log.
+### Before you start
 
 - **The target.** For MySQL or Postgres, an empty database you created, with its host, port, name, user and
-  password (and for MySQL only, the SSL key, certificate and CA files: Kanboard connects to Postgres without
-  them, so Lifeboat refuses them there). For SQLite, a file name such as `kanboard-new.sqlite` (lowercase
-  letters, digits, `.`, `_` and `-`, ending in `.sqlite`), created in Kanboard's `data/` directory; it must not
-  exist yet, or be an empty file. A path is never accepted, and a link is refused.
-- **Checks first.** Lifeboat connects, shows the target's identity (the server's and database's own name for
-  it) for you to confirm, and refuses when it is the database Kanboard is using now (`target_is_source`) or when
-  it already has tables (`target_not_empty`). A failed connection or login is `target_unreachable`, without the
-  server's message. The identity is checked again when the move starts, along with free disk space: a SQLite
-  source is copied to `data/lifeboat/tmp/` first, and a SQLite target fills a file in `data/`, each needing the
-  size of the current database (`disk_space`).
-- **The schema.** Kanboard's own migrations build the target's tables, for Kanboard and for every installed
-  plugin that has tables. A plugin with tables here but no schema for the target engine stops the move before
-  anything is written (`table_unowned`).
-- **The copy.** Rows are copied from a consistent snapshot, checked first against the target's columns (values
-  that would not fit, NUL bytes for Postgres, letter-case collisions for MySQL), and verified by row counts and
-  hashes before the copy commits. Lifeboat's own tables come along (archive list, log, settings), but not the
-  maintenance lease. Sessions and "remember me" logins are not copied, so everyone logs in again after the switch.
-- **The lease.** By default the move takes the same maintenance lease as a restore, waits for running requests,
-  and keeps every other request out until it ends, so nothing written during the copy is lost. Without it the
-  site stays up, and whatever is written after the snapshot does not reach the new database.
-- **The switch is yours.** The current database is never changed (apart from the lease and one log row).
-  Lifeboat prints the settings to use: `define('DB_…', …);` lines for `config.php`, and the same names as
-  environment variables. The password is printed as `<password>`; put the real one in yourself. Kanboard does not
-  read `DATABASE_URL`, so no such line is printed. Change the settings and restart; to roll back, change them back.
-- **When a move fails** after the target's schema was built, the target database is left as it is: Lifeboat
-  never drops anything there. Empty it, or create a new database (or choose a new SQLite file name), before the
-  next attempt. A failure before that leaves the target untouched, or, for SQLite, the new file created and
-  still empty, which the next attempt can use.
-- **The log.** A move's log row holds the two engines, how long it took, the error code on a failure, and a short
-  hash of the target's identity: never its host, port, database name, user or password.
+  password. For SQLite, a file name such as `kanboard-new.sqlite` (lowercase letters, digits, `.`, `_` and `-`,
+  ending in `.sqlite`), created in Kanboard's `data/` directory; it must not exist yet, or be an empty file. A
+  path is never accepted, and a link is refused.
+- **SSL files are for the command line.** A MySQL target that needs a client key, certificate or CA file
+  (`ssl_key`, `ssl_cert`, `ssl_ca`) can only be moved to with `./cli lifeboat:migrate`: the web form never takes a
+  file path. Kanboard connects to Postgres without them, so Lifeboat refuses them for a Postgres target.
+- **Large instances.** The pre-flight reads every value of the current database (or, for a cross-engine restore,
+  of the whole archive) to check it against the target's columns, so it takes a while on a large Kanboard. A web
+  move or restore is subject to the server's time limit: for a large Kanboard, use the command line.
+
+### From the command line
+
+Run it as the web server's user, from the Kanboard directory. Put the target's settings in a JSON file only you
+can read (mode 0600; anything else is refused), or pipe the same JSON on stdin, or answer the prompts at a
+terminal (the password is not shown):
+
+```sh
+umask 077
+cat > /tmp/lifeboat-target.json <<'JSON'
+{"driver": "postgres", "hostname": "db.internal", "port": "5432", "database": "kanboard_new",
+ "username": "kanboard", "password": "…"}
+JSON
+./cli lifeboat:migrate --target-file=/tmp/lifeboat-target.json
+rm /tmp/lifeboat-target.json
+```
+
+The keys are `driver` (`sqlite`, `mysql` or `postgres`), `hostname`, `port`, `username`, `password`, `database`,
+`filename` (SQLite), and for MySQL `ssl_key`, `ssl_cert` and `ssl_ca`. There is no option for a URL or DSN, which
+would end up in shell history and process lists, and an empty `--target-file=` is refused.
+
+The command prints the target's identity (the server's and database's own name for it) and asks you to type
+`yes` (`--yes` skips the question). With the lease it prints the one-time unlock code on stderr, then each step,
+then how long the move took, the columns compared at single precision, and the config lines. An error prints as
+`error: <code>` and a sentence on stderr, never the database server's message; a refused value names its table,
+column and row id, never the value.
+
+### From the web
+
+**Settings → Lifeboat → Move database**: enter the target and check it; Lifeboat shows the identity to confirm.
+Type the target's password again (it is never filled back into a page), your own password (or a 2FA code), and
+choose whether to take the maintenance lease (on by default). The progress page shows the unlock code, the steps,
+then how long it took, the columns compared at single precision and the config lines. Like a web restore, it
+needs PHP-FPM or LiteSpeed, and `define('LIFEBOAT_WEB_RESTORE', false)` turns it off (the command line still
+works). If the page loses contact with Kanboard, it says so: the move may still be running, and its outcome is in
+the `lifeboat_log` table.
+
+### What it does
+
+1. **Checks.** It connects, and refuses the database Kanboard is using now (`target_is_source`), a target that
+   already has tables (`target_not_empty`) and one it cannot reach or log in to (`target_unreachable`, without
+   the server's message). When the move starts, the identity is checked again, along with free disk space: a
+   SQLite source is copied to `data/lifeboat/tmp/` first, and a SQLite target fills a file in `data/`, each
+   needing the size of the current database (`disk_space`).
+2. **The lease and the drain.** By default the move takes the same maintenance lease as a restore: every other
+   request gets the maintenance page (503) and other `./cli` commands exit 75. It then waits up to 30 seconds
+   for requests that were already running; if one is still running, the move stops before copying anything
+   (`requests_running`). The admin's progress page keeps polling through the lease. Without the lease
+   (`--no-lease`, or unticked in the wizard) the site stays up, and whatever is written after the snapshot does
+   not reach the new database.
+3. **The schema.** Kanboard's own migrations build the target's tables, for Kanboard and for every installed
+   plugin that has tables. A plugin with tables here but no schema for the target engine stops the move before
+   anything is written (`table_unowned`).
+4. **The copy.** Rows come from a consistent snapshot, are checked against the target's columns first (values
+   that would not fit, NUL bytes for Postgres, invalid UTF-8, letter-case collisions for MySQL), and are verified
+   by row counts and hashes before the copy commits. Nothing is ever shortened or stripped. Lifeboat's own tables
+   come along (archive list, log, settings), but not the maintenance lease. Sessions and "remember me" logins are
+   not copied, so everyone logs in again after the switch.
+5. **The config lines.** The lease is released and Lifeboat prints the settings to use.
+
+**Single precision.** A MySQL `FLOAT` or Postgres `real` column holds a 4-byte float, about 7 significant
+digits. Where either side has one, values are compared at that precision, and the report lists those columns. A
+value with more digits than that is rounded by the target database, not by Lifeboat. Kanboard's own float
+columns (hours spent and estimated, currency rates) rarely need more.
+
+### Switching
+
+Lifeboat prints `define('DB_…', …);` lines for `config.php` and the same names as environment variables:
+
+```php
+define('DB_DRIVER', 'postgres');
+define('DB_HOSTNAME', 'db.internal');
+define('DB_PORT', 5432);
+define('DB_USERNAME', 'kanboard');
+define('DB_PASSWORD', '<password>');
+define('DB_NAME', 'kanboard_new');
+```
+
+For SQLite they are `DB_DRIVER` and `DB_FILENAME` (the file's full path); for MySQL with SSL files, the
+`DB_SSL_*` lines too. The password is always printed as `<password>`: put the real one in yourself. Kanboard
+1.2.47 does not read `DATABASE_URL`, so no such line is printed. Replace your current `DB_*` settings with these
+(in `config.php`, or in the container's environment), then restart Kanboard (PHP-FPM, or the container) and log
+in again.
+
+**Rolling back.** The current database was never changed (apart from the lease and one log row), so put your
+previous `DB_*` settings back in `config.php` (or the environment) and restart. Anything written on the new
+database since the switch stays there and is not carried back.
+
+### When a move fails
+
+- **Before the build** the target is untouched, or, for SQLite, the new file was created and is still empty,
+  which the next attempt can use.
+- **After the build** (for example a refused value in the pre-flight, or a failed verification) the target
+  database is left as it is, with its tables built: Lifeboat never drops anything there. Before the next attempt,
+  empty it or use a new one. For MySQL, `DROP DATABASE kanboard_new; CREATE DATABASE kanboard_new;` (then grant
+  the user again); for Postgres, `DROP DATABASE kanboard_new;` and `CREATE DATABASE kanboard_new OWNER kanboard;`;
+  for SQLite, delete the file from `data/` or choose a new name. The error names the phase (`phase: preflight`) and
+  the target's state (`target: left_as_is`).
+- **The lease.** It is released whatever happened. If it cannot be released, the page and the command say that
+  Kanboard is still in maintenance: clear it with the unlock code on the maintenance page, or
+  `./cli lifeboat:unlock`.
+- **The log.** A move's log row holds the two engines, how long it took, the error code and phase on a failure,
+  and a short hash of the target's identity: never its host, port, database name, user or password.
 
 ## The log
 
@@ -180,14 +250,16 @@ deletes, key display and re-authentication also reach Kanboard's own log as one 
 
 ## The maintenance lease and the unlock code
 
-- While a restore runs, Kanboard answers every other request with a maintenance page (HTTP 503), the JSON-RPC API
-  included. Other `./cli` commands exit 75.
-- When the lease is taken, Lifeboat shows a one-time unlock code: on the progress page for a web restore, and on
-  stderr for `lifeboat:restore`. It is never stored or logged. Write it down.
-- If the restore stops part-way (the host kills the request, a database error), the lease stays held. To clear it:
+- While a restore (or a move with the lease) runs, Kanboard answers every other request with a maintenance page
+  (HTTP 503), the JSON-RPC API included. Other `./cli` commands exit 75. The admin's progress page still gets its
+  status.
+- When the lease is taken, Lifeboat shows a one-time unlock code: on the progress page for a web restore or move,
+  and on stderr for `lifeboat:restore` and `lifeboat:migrate`. It is never stored or logged. Write it down.
+- If the restore or move stops part-way (the host kills the request, a database error), the lease stays held. To
+  clear it:
   - enter the unlock code on the maintenance page, or
   - run `./cli lifeboat:unlock` as the web server's user.
-- Both refuse while a restore is still running. Unlock attempts are logged and limited to 5 per 15 minutes per
+- Both refuse while a backup, restore or move is still running. Unlock attempts are logged and limited to 5 per 15 minutes per
   client.
 
 ## Unencrypted archives
@@ -269,6 +341,9 @@ From the plugin harness:
 - `./testing/run-plugin-tests.sh Lifeboat` runs the unit tests.
 - `bash testing/lifeboat/engine-tests.sh all` runs the engine tests on SQLite, MariaDB and Postgres.
 - `bash testing/lifeboat/e2e.sh phase1` runs backup and restore end to end on each engine.
+- `bash testing/lifeboat/e2e.sh phase2` moves each of the three dev Kanboards to the other two engines (all six
+  directions), switches it over, logs in and compares every table's hash; `phase2-nul` checks that a NUL byte
+  stops a SQLite → Postgres move in the pre-flight.
 
 ## License
 

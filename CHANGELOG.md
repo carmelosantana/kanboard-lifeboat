@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.0 — Unreleased
+
+Moves between database engines, and restores across them.
+
+- Move a live Kanboard to another engine (SQLite, MySQL/MariaDB, Postgres, in any direction) from Settings →
+  Lifeboat → Move database or with `./cli lifeboat:migrate`. Lifeboat builds the target's tables with Kanboard's
+  own migrations (and each installed plugin's), copies every row from a consistent snapshot, verifies row counts
+  and hashes, and prints the `DB_*` lines to switch to it. The current database is never changed, so a rollback
+  is not switching.
+- The target is checked first: its identity is shown to confirm, and Lifeboat refuses the database Kanboard is
+  using now (`target_is_source`), one that already has tables (`target_not_empty`) and one it cannot reach
+  (`target_unreachable`, without the server's message). A SQLite target is a new file name in `data/`, never a
+  path. The target's settings and password are kept nowhere; the log holds a short hash of its identity.
+- The move takes the maintenance lease by default and waits for running requests (`--no-lease` skips both). The
+  web move shows the unlock code, the steps, how long it took and the config lines, and like the web restore needs
+  PHP-FPM or LiteSpeed and honours `LIFEBOAT_WEB_RESTORE`. MySQL targets with SSL files are command-line only.
+- Restore an archive made on another engine. The pre-flight checks every value against the target's columns and
+  names the table, column and row id of each problem: values longer than the column (`length_exceeded`, also for
+  trailing spaces a MySQL CHAR would drop and floats a 4-byte column cannot hold), NUL bytes for Postgres
+  (`nul_in_text`), invalid UTF-8 (`invalid_utf8`) and values MySQL would treat as duplicates by letter case
+  (`duplicate_casefold`). Nothing is ever shortened or stripped. Sequences are reset after the copy.
+- Floats in a 4-byte column (MySQL FLOAT, Postgres real) are compared at single precision, and the report lists
+  those columns.
+- A failed move whose lease cannot be released says so on the page and in the CLI, with how to unlock.
+- Fixed: backups of a MySQL/MariaDB Kanboard read FLOAT columns at 6 significant digits, so 0.1.0 archives from
+  MySQL may hold those values rounded (Kanboard's own values, such as hours, rarely have more digits). Postgres
+  connections now read `real` and `double precision` at full precision too.
+- New error code `target_unreachable`.
+
 ## 0.1.0 — 2026-11-25
 
 First release: encrypted backup and same-engine restore on SQLite, MySQL/MariaDB and Postgres.

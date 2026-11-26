@@ -56,6 +56,21 @@ class EnvironmentTest extends LifeboatTestCase
         ], $this->env()->plugins());
     }
 
+    public function testArchivesThisTreeMakesNeverOpenTheCharPaddingException(): void
+    {
+        // Ruling R48: the exception is for Postgres archives from Lifeboat before 0.2.0, whose Normaliser kept
+        // CHAR(n) padding. This tree trims it, so the manifest it writes must not open the exception.
+        $this->container['pluginLoader'] = new class (['Lifeboat' => new Plugin($this->container)]) {
+            public function __construct(private array $p) {}
+            public function getPlugins(): array { return $this->p; }
+        };
+        $plugins = $this->env()->plugins();
+        $manifest = new \Kanboard\Plugin\Lifeboat\Core\Archive\Manifest(str_repeat('a', 32), 1, '1.2.47', 'postgres', $plugins, [], [], false);
+
+        $this->assertSame('Lifeboat', $plugins[0]['name']);
+        $this->assertFalse(\Kanboard\Plugin\Lifeboat\Core\Copy\ValueChecks::mayHoldCharPadding($manifest), 'Lifeboat '.$plugins[0]['version']);
+    }
+
     public function testNoPluginLoaderMeansNoPlugins(): void
     {
         unset($this->container['pluginLoader']);
