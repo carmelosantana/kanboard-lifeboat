@@ -29,7 +29,7 @@ final class Connection
         $dsn = match ($driver) {
             'sqlite' => 'sqlite:'.self::filename($settings),
             'mysql' => 'mysql:'.self::dsn($settings).';charset=utf8mb4',
-            'postgres' => 'pgsql:'.self::dsn($settings),
+            'postgres' => 'pgsql:'.self::dsn($settings, true),
         };
         $options = self::options($driver);
         if (!empty($settings['timeout'])) {
@@ -106,13 +106,16 @@ final class Connection
      * So: the hostname is a name or an IP address (letters, digits, `.`, `-`, `:` and `[]`; no unix socket
      * path), the port is digits, and the database and username hold no whitespace, `'`, `\`, `=` or `;`. The
      * username is checked although pdo_pgsql quotes it; the password, which both drivers pass apart from the
-     * DSN, is not.
+     * DSN, is not. libpq takes an IPv6 address without brackets, so for Postgres `[::1]` becomes `::1`.
      */
-    private static function dsn(array $settings): string
+    private static function dsn(array $settings, bool $bareHost = false): string
     {
         $host = self::part($settings, 'hostname', true);
         if (!preg_match('/^[A-Za-z0-9.\-:\[\]]+$/D', $host)) {
             throw new InvalidArgumentException('The database hostname is not a host name or IP address');
+        }
+        if ($bareHost) {
+            $host = self::bareHost($host);
         }
         $dsn = 'host='.$host.';dbname='.self::part($settings, 'database', true);
         self::part($settings, 'username', false);
@@ -125,6 +128,12 @@ final class Connection
         }
 
         return $dsn;
+    }
+
+    /** A bracketed IPv6 address (`[::1]`) without its brackets, as libpq takes it; any other host as given. */
+    public static function bareHost(string $host): string
+    {
+        return preg_match('/^\[([0-9A-Fa-f:.]+)\]$/D', $host, $m) === 1 ? $m[1] : $host;
     }
 
     /** A SQLite path is the whole DSN, so only a NUL (which would end it) is refused; spaces are fine. */

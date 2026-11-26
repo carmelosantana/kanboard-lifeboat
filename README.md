@@ -3,8 +3,10 @@
 Encrypted backup and restore of a Kanboard database and its attachments, in PHP with PDO only (no `mysqldump`,
 `pg_dump` or `sqlite3` binary). Works on SQLite, MySQL/MariaDB and Postgres.
 
-Version 0.1.0 backs up and restores on the same database engine. Moves between engines and offsite copies
-(S3, FTPS) are planned for later versions; an archive from another engine is refused (`version_mismatch`).
+Version 0.1.0 backs up and restores on the same database engine. Version 0.2.0 (in progress) restores an
+archive from another engine and moves a live install to another engine (see
+[Moving to another database engine](#moving-to-another-database-engine)). Offsite copies (S3, FTPS) are planned
+for a later version.
 
 ## Requirements
 
@@ -69,6 +71,12 @@ Exit codes: 0 done, 1 failed, 2 refused before anything changed, 75 a maintenanc
 is active. Errors go to stderr as `error: <code>`, followed by `table: <name>` when the error is about one table,
 or by a worded line when `data/lifeboat/` cannot be created or written.
 
+The error codes are fixed, so scripts can match them: `archive_invalid`, `decrypt_failed`, `key_missing`,
+`version_mismatch`, `plugin_version_mismatch`, `table_unowned`, `length_exceeded`, `nul_in_text`, `invalid_utf8`,
+`duplicate_casefold`, `fk_cycle`, `verify_failed`, `lease_held`, `reauth_required`, `web_restore_disabled`,
+`target_is_source`, `target_not_empty`, `disk_space`, `destination_refused`, `protocol_unavailable`,
+`unencrypted_untrusted`, `requests_running` and `target_unreachable`.
+
 ### Passphrases and keys on stdin
 
 Secrets are never accepted as arguments, where `ps` and shell history would see them. `--passphrase-stdin` and
@@ -83,6 +91,39 @@ read -rs P; printf '%s\n' "$P" | ./cli lifeboat:restore 12 --passphrase-stdin --
 # an archive made by another Kanboard, with that Kanboard's instance key (64 hex)
 ./cli lifeboat:restore lifeboat-20261125T120000Z-00112233445566ff.zip.lbx --key-stdin --yes < keyfile
 ```
+
+## Moving to another database engine
+
+Version 0.2.0 adds a move between SQLite, MySQL/MariaDB and Postgres, in any direction. The wizard and
+`./cli lifeboat:migrate` come with the move's screens; this section describes what the move does.
+
+- **The target.** For MySQL or Postgres, an empty database you created, with its host, port, name, user and
+  password. For SQLite, a file name such as `kanboard-new.sqlite` (lowercase letters, digits, `.`, `_` and `-`,
+  ending in `.sqlite`), created in Kanboard's `data/` directory; it must not exist yet, or be an empty file. A
+  path is never accepted, and a link is refused.
+- **Checks first.** Lifeboat connects, shows the target's identity (the server's and database's own name for
+  it) for you to confirm, and refuses when it is the database Kanboard is using now (`target_is_source`) or when
+  it already has tables (`target_not_empty`). A failed connection or login is `target_unreachable`, without the
+  server's message. The identity is checked again when the move starts.
+- **The schema.** Kanboard's own migrations build the target's tables, for Kanboard and for every installed
+  plugin that has tables. A plugin with tables here but no schema for the target engine stops the move before
+  anything is written (`table_unowned`).
+- **The copy.** Rows are copied from a consistent snapshot, checked first against the target's columns (values
+  that would not fit, NUL bytes for Postgres, letter-case collisions for MySQL), and verified by row counts and
+  hashes before the copy commits. Lifeboat's own tables come along (archive list, log, settings), but not the
+  maintenance lease. Sessions and "remember me" logins are not copied, so everyone logs in again after the switch.
+- **The lease.** By default the move takes the same maintenance lease as a restore, waits for running requests,
+  and keeps every other request out until it ends, so nothing written during the copy is lost. Without it the
+  site stays up, and whatever is written after the snapshot does not reach the new database.
+- **The switch is yours.** The current database is never changed (apart from the lease and one log row).
+  Lifeboat prints the settings to use: `define('DB_…', …);` lines for `config.php`, and the same names as
+  environment variables. The password is printed as `<password>`; put the real one in yourself. Kanboard does not
+  read `DATABASE_URL`, so no such line is printed. Change the settings and restart; to roll back, change them back.
+- **When a move fails** after the target's schema was built, the target database is left as it is: Lifeboat
+  never drops anything there. Empty it, or create a new database (or choose a new SQLite file name), before the
+  next attempt.
+- **The log.** A move's log row holds the two engines, how long it took, the error code on a failure, and a short
+  hash of the target's identity: never its host, port, database name, user or password.
 
 ## The log
 

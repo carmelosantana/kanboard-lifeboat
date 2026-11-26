@@ -42,6 +42,16 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertStringNotContainsString('engine', $text);
     }
 
+    public function testMoveTargetWordingFollowsTheReason(): void
+    {
+        $this->assertStringContainsString('not the one you confirmed', ErrorText::code('target_is_source', ['reason' => 'identity_changed']));
+        $this->assertStringContainsString('using now', ErrorText::code('target_is_source'));
+        $this->assertStringContainsString('file', ErrorText::code('target_not_empty', ['reason' => 'file']));
+        $this->assertStringContainsString('empty database', ErrorText::code('target_not_empty'));
+        // Ruling R43: no driver message, whatever the exception carried.
+        $this->assertStringContainsString('could not connect', ErrorText::code('target_unreachable', ['engine' => 'postgres']));
+    }
+
     public function testDiskSpaceSaysWhere(): void
     {
         $this->assertStringContainsString('tmp', ErrorText::code('disk_space', ['where' => 'tmp']));

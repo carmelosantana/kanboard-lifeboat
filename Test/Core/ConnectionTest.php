@@ -38,6 +38,16 @@ class ConnectionTest extends TestCase
         }
     }
 
+    public function testBracketedIpv6IsBareForPostgresOnly(): void
+    {
+        // Task 3 minor: libpq takes an IPv6 address without brackets; the check still allows them in.
+        $this->assertSame('::1', Connection::bareHost('[::1]'));
+        $this->assertSame('fe80::1', Connection::bareHost('[fe80::1]'));
+        foreach (['db.example.test', '::1', '10.0.0.1', '[db]x', '[::1'] as $host) {
+            $this->assertSame($host, Connection::bareHost($host));
+        }
+    }
+
     public function testUnknownDriverIsRefused(): void
     {
         $this->expectException(InvalidArgumentException::class);

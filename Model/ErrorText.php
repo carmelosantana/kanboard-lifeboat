@@ -51,8 +51,13 @@ final class ErrorText
                 ? e('Your identity could not be confirmed. Too many attempts: try again in 15 minutes.')
                 : e('Your identity could not be confirmed.'),
             'web_restore_disabled' => e('Restore from the web is turned off on this instance. Use the command line: ./cli lifeboat:restore'),
-            'target_is_source' => e('The target database is the database Kanboard is using now.'),
-            'target_not_empty' => e('The target database already has tables.'),
+            'target_is_source' => ($context['reason'] ?? null) === 'identity_changed'
+                ? e('The target database is not the one you confirmed. Check the connection and confirm the target again.')
+                : e('The target database is the database Kanboard is using now.'),
+            'target_not_empty' => ($context['reason'] ?? null) === 'file'
+                ? e('The target file already exists and is not empty (or is a link or a folder). Choose a new file name.')
+                : e('The target database already has tables. Point the move at an empty database.'),
+            'target_unreachable' => e('Lifeboat could not connect to the target database. Check the host, port, database name, user and password. Nothing else about the error is shown here.'),
             'disk_space' => match ($context['where'] ?? null) {
                 'tmp' => e('There is not enough free disk space for Lifeboat\'s temporary files (data/lifeboat/tmp).'),
                 'out', 'archives' => e('There is not enough free disk space for the archive (data/lifeboat/archives).'),

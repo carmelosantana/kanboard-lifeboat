@@ -33,6 +33,24 @@ class LifeboatTestEnvironment extends Environment
     public ?string $root = null;
     /** @var ?list<array{name: string, version: string, has_tables: bool}> */
     public ?array $pluginList = null;
+    public ?string $data = null;
+    public ?string $dbFile = null;
+    public ?string $pluginsPath = null;
+
+    public function dataDir(): string
+    {
+        return $this->data ?? parent::dataDir();
+    }
+
+    public function dbFilename(): string
+    {
+        return $this->dbFile ?? parent::dbFilename();
+    }
+
+    public function pluginsDir(): string
+    {
+        return $this->pluginsPath ?? parent::pluginsDir();
+    }
 
     public function filesDir(): string
     {

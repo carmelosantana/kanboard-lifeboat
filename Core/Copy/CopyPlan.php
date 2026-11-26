@@ -55,6 +55,22 @@ final readonly class CopyPlan
      */
     public static function forTarget(Introspector $target, Manifest $m, array $skipTables): self
     {
+        return self::build($target, $m, $skipTables, false);
+    }
+
+    /**
+     * The move plan (spec: Flows → Move, step 3): every manifest table except Policy::NEVER_COPIED and the lease,
+     * Lifeboat's own tables included, so the trail, archive list and settings carry over.
+     *
+     * @throws LifeboatException as forTarget()
+     */
+    public static function forMove(Introspector $target, Manifest $m): self
+    {
+        return self::build($target, $m, [], true);
+    }
+
+    private static function build(Introspector $target, Manifest $m, array $skipTables, bool $ownTables): self
+    {
         $targetTables = array_flip($target->tables());
         foreach ($skipTables as $t) {
             if (isset($targetTables[$t])) {
@@ -69,7 +85,7 @@ final readonly class CopyPlan
         $padded = [];
         foreach ($m->tables as $t) {
             $name = $t['name'];
-            if (in_array($name, Policy::NEVER_COPIED, true) || Policy::isOwnTable($name) || isset($skip[$name])) {
+            if (in_array($name, Policy::NEVER_COPIED, true) || $name === Policy::LEASE_TABLE || (!$ownTables && Policy::isOwnTable($name)) || isset($skip[$name])) {
                 continue;
             }
             if (!isset($targetTables[$name])) {

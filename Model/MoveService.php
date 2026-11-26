@@ -1,0 +1,547 @@
+<?php
+namespace Kanboard\Plugin\Lifeboat\Model;
+
+use Kanboard\Core\Base;
+use Kanboard\Plugin\Lifeboat\Core\Archive\Manifest;
+use Kanboard\Plugin\Lifeboat\Core\Archive\TempFiles;
+use Kanboard\Plugin\Lifeboat\Core\ConfigLines;
+use Kanboard\Plugin\Lifeboat\Core\Copy\CopyPlan;
+use Kanboard\Plugin\Lifeboat\Core\Copy\RowCopier;
+use Kanboard\Plugin\Lifeboat\Core\Copy\Verifier;
+use Kanboard\Plugin\Lifeboat\Core\Data\Normaliser;
+use Kanboard\Plugin\Lifeboat\Core\Data\RowReader;
+use Kanboard\Plugin\Lifeboat\Core\Data\TableHasher;
+use Kanboard\Plugin\Lifeboat\Core\Db\Connection;
+use Kanboard\Plugin\Lifeboat\Core\Db\Identity;
+use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
+use Kanboard\Plugin\Lifeboat\Core\Db\TableInfo;
+use Kanboard\Plugin\Lifeboat\Core\Export\Snapshot;
+use Kanboard\Plugin\Lifeboat\Core\Fs\InFlight;
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
+use Kanboard\Plugin\Lifeboat\Core\Policy;
+use Kanboard\Plugin\Lifeboat\Core\Schema\TargetSchemaBuilder;
+use PDO;
+use Pimple\Container;
+
+/**
+ * Container key `lifeboatMove`: move the live database to another engine (spec: Flows → Move, steps 1–5;
+ * Decisions 3, 5, 13, 14; rulings R40–R45). The source is never written, apart from the lease and the log row.
+ *
+ * The target is Connection::open() settings. A SQLite target (ruling R42) is a bare file name matching
+ * SQLITE_NAME, created in DATA_DIR (never a path: UI and CLI alike); it must not exist or be an empty regular
+ * file, and a symlink is refused. Settings a connection string cannot carry (Connection's own checks, a SQLite name
+ * that is not one) are InvalidArgumentException before anything is tried. Any connect or authentication failure
+ * is target_unreachable {engine} (ruling R43): the driver's message is never shown, logged or chained.
+ *
+ * check() answers the target's identity (Core\Db\Identity) for the admin to confirm. It refuses target_is_source
+ * when that is the running Kanboard's database (SQLite: the realpath of DB_FILENAME) and target_not_empty when the
+ * target has any table. It writes nothing and takes no lock.
+ *
+ * run() holds run.lock from start to end (rulings R21, R25, R44), then:
+ *  1. the plugins whose schemas the target gets (ruling R40): Lifeboat always, and every installed plugin that
+ *     ships Schema/<TargetEngine>.php. A plugin with tables here but no schema for the target engine is
+ *     table_unowned {plugin, engine}, before anything is written;
+ *  2. the target again: the identity must equal $confirmedIdentity (else target_is_source {reason:
+ *     identity_changed}: the settings now reach another database than the one confirmed), must not be the
+ *     source's, and the target must have no table;
+ *  3. with $lease: the maintenance lease (its one-time unlock code to $onLeaseCode), then the drain (ruling R38:
+ *     DRAIN_SECONDS for requests already running, else requests_running). Without it, neither: writes made
+ *     during the copy are not carried over;
+ *  4. the snapshot (Core\Export\Snapshot) of the source, read once to count and hash every table but
+ *     Policy::NEVER_COPIED and lifeboat_lease;
+ *  5. the target schema, built in this process by Kanboard's own migrations (TargetSchemaBuilder, cache in
+ *     DATA_DIR/lifeboat/schema-cache). The target's migrations write its own version rows;
+ *  6. the pre-flight against the built target, before any row is written: MySQL case folding and the value scan
+ *     (ValueChecks: length_exceeded, nul_in_text, invalid_utf8, float_range);
+ *  7. the copy (RowCopier, the restore's copier) from the snapshot, Lifeboat's own tables included, verified
+ *     before commit (Verifier: counts, hashes, orphans);
+ *  8. the snapshot ends, the lease is released, `migrate ok` is logged, and the report carries the config lines.
+ *
+ * A failure releases the lease (the source was never changed) and is logged `migrate fail`. The target is left
+ * as it is, never dropped: after step 5 it holds the built schema (and, before a rollback, nothing else), so the
+ * next attempt needs an empty database again. $onFailure hears {code, phase, target_state: untouched|left_as_is}.
+ *
+ * Log rows (ruling R45) hold the two engines, the elapsed seconds and the first 12 hex of sha256(identity), plus
+ * the error code and phase on a failure: never the identity, host, port, database name, user or password.
+ */
+class MoveService extends Base
+{
+    /** Ruling R42: a SQLite target's file name, created in DATA_DIR. */
+    public const SQLITE_NAME = '/^[a-z0-9][a-z0-9._-]{0,62}\.sqlite$/D';
+
+    /** Ruling R38/R44: how long a move with the lease waits for requests already running. */
+    public const DRAIN_SECONDS = 30.0;
+
+    /** Seconds a target connection may take before it counts as unreachable. */
+    public const CONNECT_TIMEOUT = 10;
+
+    private const ENGINES = ['sqlite', 'mysql', 'postgres'];
+    private const DIALECTS = ['sqlite' => 'Sqlite', 'mysql' => 'Mysql', 'postgres' => 'Postgres'];
+
+    /** @var array<string, TempFiles> runs in flight: their tmp/ (the SQLite snapshot copy) is emptied at shutdown */
+    private static array $inFlight = [];
+    private static bool $shutdownRegistered = false;
+
+    private float $drainSeconds;
+
+    public function __construct(Container $container, ?float $drainSeconds = null)
+    {
+        parent::__construct($container);
+        $this->drainSeconds = $drainSeconds ?? self::DRAIN_SECONDS;
+    }
+
+    /**
+     * @return array{identity: string, engine: string} the target's identity, shown to the admin to confirm
+     * @throws LifeboatException target_is_source, target_not_empty, target_unreachable
+     */
+    public function check(array $targetSettings): array
+    {
+        $engine = self::engine($targetSettings);
+        if ($engine === 'sqlite') {
+            $path = $this->sqlitePath($targetSettings);
+            $identity = 'sqlite:'.$path;
+            $this->notSource($identity);
+            self::assertFreshFile($path);
+
+            return ['identity' => $identity, 'engine' => $engine];
+        }
+        $pdo = $this->connect($engine, $targetSettings);
+        $identity = $this->probe($engine, fn () => Identity::of($pdo));
+        $this->notSource($identity);
+        $this->assertEmpty($engine, $pdo);
+
+        return ['identity' => $identity, 'engine' => $engine];
+    }
+
+    /**
+     * @param string $confirmedIdentity check()'s identity, as the admin confirmed it
+     * @param bool $lease take the maintenance lease and drain (on by default in the wizard; `--no-lease` skips it)
+     * @param ?callable(string): void $onLeaseCode receives the one-time unlock code right after the lease is taken
+     * @param ?callable(string): void $onPhase told each phase as it starts (target, lease, drain, snapshot, build,
+     *     preflight, copy), once run.lock is held; whatever it throws is ignored
+     * @param ?callable(array): void $onFailure receives {code, phase, target_state} right before the throw; whatever
+     *     it throws is ignored
+     */
+    public function run(array $targetSettings, string $confirmedIdentity, bool $lease, ?int $userId, ?callable $onLeaseCode = null, ?callable $onPhase = null, ?callable $onFailure = null): MoveReport
+    {
+        $started = hrtime(true);
+        $phase = 'target';
+        $enter = static function (string $next) use (&$phase, $onPhase): void {
+            $phase = $next;
+            if ($onPhase !== null) {
+                try {
+                    $onPhase($next);
+                } catch (\Throwable) {
+                }
+            }
+        };
+        self::longRunning();
+        $engine = self::engine($targetSettings);
+        $sourceEngine = $this->env()->driver();
+        $base = ['from' => $sourceEngine, 'to' => $engine, 'target' => substr(hash('sha256', $confirmedIdentity), 0, 12)];
+        $lock = null;
+        $leased = false;
+        $drain = null;
+        $snapshot = null;
+        $tmp = null;
+        $run = null;
+        $built = false;
+        try {
+            $lock = RunLock::acquire($this->paths()->runLock(), 'move');
+            $enter('target');
+            $plugins = $this->env()->plugins();
+            $schemas = $this->schemaPlugins($engine, $plugins);
+            [$target, $settings] = $this->openTarget($engine, $targetSettings, $confirmedIdentity);
+
+            if ($lease) {
+                $enter('lease');
+                $code = $this->lease()->acquire('move', $userId);
+                $leased = true;
+                Lease::own();
+                if ($onLeaseCode !== null) {
+                    $onLeaseCode($code);
+                }
+                unset($code);
+                $enter('drain');
+                $drain = InFlight::drain($this->paths()->inFlight(), $this->drainSeconds);
+            }
+
+            $enter('snapshot');
+            $tmp = $this->tempFiles();
+            $tmp->sweep();
+            $run = self::track($tmp);
+            $snapshot = new Snapshot();
+            $read = $snapshot->begin($this->env()->pdo(), $tmp);
+            [$manifest, $sourceInfo] = $this->describe($read, $sourceEngine, $plugins);
+            $rowsFor = fn (string $table) => self::rows($read, $sourceInfo[$table]);
+
+            $enter('build');
+            $built = true;
+            (new TargetSchemaBuilder($this->env()->rootDir(), $this->paths()->schemaCache()))->build($target, $engine, $schemas);
+
+            $enter('preflight');
+            $plan = CopyPlan::forMove(new Introspector($target), $manifest);
+            $preflight = (new Preflight($rowsFor))->forMove($manifest, $plan, $engine);
+            $blocking = $preflight->firstBlocking();
+            if ($blocking !== null) {
+                throw new LifeboatException($blocking['id'], $blocking['detail']);
+            }
+
+            $enter('copy');
+            $warnings = (new RowCopier($target))->replace($plan, $rowsFor, fn () => (new Verifier())->verify($target, $plan, $manifest, $rowsFor));
+
+            // The read transaction ends before anything writes to the source (lease, log).
+            unset($read, $rowsFor);
+            $snapshot->end();
+            if ($leased) {
+                try {
+                    $this->lease()->release();
+                    $leased = false;
+                } catch (\Throwable) {
+                    $warnings[] = 'lease_not_released';
+                }
+            }
+            $seconds = self::seconds($started);
+            $report = new MoveReport($sourceEngine, $engine, $plan->tables, $seconds, ConfigLines::for($settings), $warnings, $lease, $preflight);
+            $this->log()->addSafely('migrate', 'ok', $base + ['seconds' => $seconds], $userId);
+
+            return $report;
+        } catch (\Throwable $e) {
+            unset($read, $rowsFor);
+            $snapshot?->end();
+            if ($leased) {
+                // The source was never changed: nothing for the lease to protect.
+                try {
+                    $this->lease()->release();
+                    $leased = false;
+                } catch (\Throwable) {
+                }
+            }
+            $code = LogModel::errorCode($e);
+            $this->log()->addSafely('migrate', 'fail', $base + ['seconds' => self::seconds($started), 'code' => $code, 'phase' => $phase], $userId);
+            if ($onFailure !== null) {
+                try {
+                    $onFailure(['code' => $code, 'phase' => $phase, 'target_state' => $built ? 'left_as_is' : 'untouched']);
+                } catch (\Throwable) {
+                }
+            }
+            throw $e;
+        } finally {
+            $snapshot?->end();
+            Lease::disown();
+            if ($drain !== null) {
+                InFlight::end($drain);
+            }
+            $tmp?->sweep();
+            if ($run !== null) {
+                unset(self::$inFlight[$run]);
+            }
+            if ($lock !== null) {
+                RunLock::release($lock);
+            }
+        }
+    }
+
+    /**
+     * Ruling R40: Lifeboat always, and every installed plugin shipping Schema/<Engine>.php for $engine, by name.
+     *
+     * @param list<array{name: string, version: string, has_tables: bool}> $plugins
+     * @return list<array{name: string, dir: string}>
+     * @throws LifeboatException table_unowned {plugin, engine}: a plugin with tables and no schema for $engine
+     */
+    private function schemaPlugins(string $engine, array $plugins): array
+    {
+        $dialect = self::DIALECTS[$engine];
+        $dir = rtrim($this->env()->pluginsDir(), '/');
+        $out = ['Lifeboat' => ['name' => 'Lifeboat', 'dir' => dirname(__DIR__)]];
+        foreach ($plugins as $p) {
+            $name = (string) $p['name'];
+            if (strtolower($name) === 'lifeboat') {
+                continue;
+            }
+            if (is_file($dir.'/'.$name.'/Schema/'.$dialect.'.php')) {
+                $out[$name] = ['name' => $name, 'dir' => $dir.'/'.$name];
+            } elseif ($p['has_tables']) {
+                throw new LifeboatException('table_unowned', ['plugin' => $name, 'engine' => $engine]);
+            }
+        }
+        ksort($out, SORT_STRING);
+
+        return array_values($out);
+    }
+
+    /**
+     * The target for run(): its identity checked against the confirmed one and the source's, and empty. A SQLite
+     * file is created (0600) only once its name and identity check out.
+     *
+     * @return array{0: PDO, 1: array} the connection, and the settings for the config lines
+     */
+    private function openTarget(string $engine, array $settings, string $confirmed): array
+    {
+        if ($engine === 'sqlite') {
+            $path = $this->sqlitePath($settings);
+            $this->sameIdentity($confirmed, 'sqlite:'.$path);
+            $this->notSource($confirmed);
+            $this->createSqlite($path);
+            $settings = ['driver' => 'sqlite', 'filename' => $path];
+            $pdo = $this->connect($engine, $settings);
+            // The file opened is the file checked (no link swapped in between).
+            $this->sameIdentity($confirmed, $this->probe($engine, fn () => Identity::of($pdo)));
+        } else {
+            $pdo = $this->connect($engine, $settings);
+            $this->sameIdentity($confirmed, $this->probe($engine, fn () => Identity::of($pdo)));
+        }
+        $this->notSource($confirmed);
+        $this->assertEmpty($engine, $pdo);
+
+        return [$pdo, $settings];
+    }
+
+    private function sameIdentity(string $confirmed, string $identity): void
+    {
+        if (!hash_equals($confirmed, $identity)) {
+            throw new LifeboatException('target_is_source', ['reason' => 'identity_changed']);
+        }
+    }
+
+    /** @throws LifeboatException target_is_source */
+    private function notSource(string $identity): void
+    {
+        if (hash_equals($this->sourceIdentity(), $identity)) {
+            throw new LifeboatException('target_is_source');
+        }
+    }
+
+    /** The running Kanboard's database: SQLite by the realpath of DB_FILENAME (through the glue), else Identity. */
+    private function sourceIdentity(): string
+    {
+        $env = $this->env();
+        if ($env->driver() === 'sqlite') {
+            try {
+                return Identity::ofSqliteFile($env->dbFilename());
+            } catch (\InvalidArgumentException) {
+                // No file (`:memory:`): nothing a target file can be.
+                return 'sqlite:'.$env->dbFilename();
+            }
+        }
+
+        return Identity::of($env->pdo());
+    }
+
+    /** @throws LifeboatException target_not_empty when the target has any table */
+    private function assertEmpty(string $engine, PDO $pdo): void
+    {
+        if (!$this->probe($engine, fn () => (new Introspector($pdo))->isEmpty())) {
+            throw new LifeboatException('target_not_empty');
+        }
+    }
+
+    /**
+     * Ruling R42: realpath(DATA_DIR)/<name>, for a name matching SQLITE_NAME (else InvalidArgumentException).
+     * Whether a file is already there is assertFreshFile()'s, after the source check: the source's own file would
+     * otherwise read as merely not empty.
+     */
+    private function sqlitePath(array $settings): string
+    {
+        $name = (string) ($settings['filename'] ?? '');
+        if (preg_match(self::SQLITE_NAME, $name) !== 1) {
+            throw new \InvalidArgumentException('A SQLite target is a file name such as kanboard.sqlite, created in the data directory');
+        }
+        $dir = realpath($this->env()->dataDir());
+        if ($dir === false || !is_dir($dir)) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'io', 'where' => 'lifeboat']);
+        }
+        return $dir.'/'.$name;
+    }
+
+    /** An existing target file must be an empty regular file: a link, a directory or content is target_not_empty {reason: file}. */
+    private static function assertFreshFile(string $path): void
+    {
+        clearstatcache(true, $path);
+        if (is_link($path) || (file_exists($path) && (!is_file($path) || filesize($path) !== 0))) {
+            throw new LifeboatException('target_not_empty', ['reason' => 'file']);
+        }
+    }
+
+    /** Creates the SQLite target file (0600) unless it is already there; it must then be an empty regular file. */
+    private function createSqlite(string $path): void
+    {
+        if (!file_exists($path) && !is_link($path)) {
+            $old = umask(0077);
+            try {
+                $fh = @fopen($path, 'x');
+            } finally {
+                umask($old);
+            }
+            if ($fh !== false) {
+                fclose($fh);
+            }
+        }
+        self::assertFreshFile($path);
+        if (!is_file($path)) {
+            throw new LifeboatException('target_unreachable', ['engine' => 'sqlite']);
+        }
+    }
+
+    /**
+     * Ruling R43: a connection to the target, or target_unreachable {engine} with nothing of the driver's error
+     * (its message can carry a server banner or the host). Malformed settings stay InvalidArgumentException.
+     */
+    private function connect(string $engine, array $settings): PDO
+    {
+        $settings['driver'] = $engine;
+        $settings['timeout'] ??= self::CONNECT_TIMEOUT;
+        try {
+            return Connection::open($settings);
+        } catch (\InvalidArgumentException $e) {
+            throw $e;
+        } catch (\Throwable) {
+            throw new LifeboatException('target_unreachable', ['engine' => $engine]);
+        }
+    }
+
+    /**
+     * Runs a query on the target: a database error there (a role that may not read the catalogue, a dropped
+     * connection) is target_unreachable {engine} too, never the driver's message.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    private function probe(string $engine, callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (LifeboatException|\InvalidArgumentException $e) {
+            throw $e;
+        } catch (\Throwable) {
+            throw new LifeboatException('target_unreachable', ['engine' => $engine]);
+        }
+    }
+
+    /**
+     * The source as an archive manifest would describe it, read from the snapshot: every table but
+     * Policy::NEVER_COPIED and the lease, with its row count, hash, columns and float precision (as ArchiveWriter
+     * records them), and each table's TableInfo for reading it again.
+     *
+     * @param list<array{name: string, version: string, has_tables: bool}> $plugins
+     * @return array{0: Manifest, 1: array<string, TableInfo>}
+     */
+    private function describe(PDO $read, string $sourceEngine, array $plugins): array
+    {
+        $introspector = new Introspector($read);
+        $tables = [];
+        $info = [];
+        foreach ($introspector->tables() as $name) {
+            if (in_array($name, Policy::NEVER_COPIED, true) || $name === Policy::LEASE_TABLE) {
+                continue;
+            }
+            $t = $introspector->table($name);
+            $columns = array_keys($t->columns);
+            $precision = array_filter(array_map(fn (array $c) => $c['float'], $t->columns), fn ($p) => $p !== null);
+            $hasher = new TableHasher($columns, $precision);
+            foreach (self::rows($read, $t) as $row) {
+                try {
+                    $hasher->add($row);
+                } catch (\JsonException) {
+                    throw new LifeboatException('invalid_utf8', ['table' => $name, 'row' => $hasher->rows() + 1]);
+                }
+            }
+            $tables[] = ['name' => $name, 'rows' => $hasher->rows(), 'sha256' => $hasher->digest(), 'columns' => $columns, 'float_precision' => $precision];
+            $info[$name] = $t;
+        }
+        $manifest = new Manifest(bin2hex(random_bytes(16)), time(), $this->env()->kanboardVersion(), $sourceEngine, $plugins, $tables, [], false);
+
+        return [$manifest, $info];
+    }
+
+    /** @return \Generator<int, array<string, int|string|null>> */
+    private static function rows(PDO $pdo, TableInfo $info): \Generator
+    {
+        foreach ((new RowReader($pdo, $info))->rows() as $row) {
+            yield Normaliser::row($row, $info);
+        }
+    }
+
+    /** @throws \InvalidArgumentException for an engine Lifeboat does not move to */
+    private static function engine(array $settings): string
+    {
+        $engine = (string) ($settings['driver'] ?? '');
+        if (!in_array($engine, self::ENGINES, true)) {
+            throw new \InvalidArgumentException('Unsupported database driver');
+        }
+
+        return $engine;
+    }
+
+    private static function seconds(int $started): float
+    {
+        return round((hrtime(true) - $started) / 1e9, 3);
+    }
+
+    /** No time limit, and a closed browser tab does not stop the run. */
+    private static function longRunning(): void
+    {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+        ignore_user_abort(true);
+    }
+
+    /** TempFiles on DATA_DIR/lifeboat/tmp, which must resolve inside the Lifeboat root. */
+    private function tempFiles(): TempFiles
+    {
+        $tmp = new TempFiles($this->paths()->tmp());
+        $root = realpath($this->paths()->root());
+        if ($root === false || !str_starts_with($tmp->dir(), $root.'/')) {
+            throw new \LogicException('The temp directory is outside the Lifeboat directory');
+        }
+
+        return $tmp;
+    }
+
+    /** Registers this run's tmp/ for the shutdown function (a fatal skips every finally). */
+    private static function track(TempFiles $tmp): string
+    {
+        $run = bin2hex(random_bytes(8));
+        self::$inFlight[$run] = $tmp;
+        if (!self::$shutdownRegistered) {
+            register_shutdown_function([self::class, 'onShutdown']);
+            self::$shutdownRegistered = true;
+        }
+
+        return $run;
+    }
+
+    /** Empties tmp/ of every move still in flight (the SQLite snapshot copy; this process holds their run lock). */
+    public static function onShutdown(): void
+    {
+        foreach (self::$inFlight as $run => $tmp) {
+            unset(self::$inFlight[$run]);
+            try {
+                $tmp->sweep();
+            } catch (\Throwable) {
+            }
+        }
+    }
+
+    private function paths(): Paths
+    {
+        return $this->container['lifeboatPaths'];
+    }
+
+    private function env(): Environment
+    {
+        return $this->container['lifeboatEnv'];
+    }
+
+    private function lease(): Lease
+    {
+        return $this->container['lifeboatLease'];
+    }
+
+    private function log(): LogModel
+    {
+        return $this->container['lifeboatLog'];
+    }
+}

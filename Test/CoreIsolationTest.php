@@ -17,6 +17,8 @@ class CoreIsolationTest extends TestCase
     // other mention of the name in Core, that file included, still fails.
     private const CORE_ALLOWED_LINES = [
         'Core/Schema/TargetSchemaBuilder.php' => ["        defined(\$name.'\\\\DB_DRIVER') || define(\$name.'\\\\DB_DRIVER', \$engine);"],
+        // ConfigLines prints the name for the admin's config.php (ruling R41); it never reads the constant.
+        'Core/ConfigLines.php' => ["    private const DRIVER_NAME = 'DB_DRIVER';"],
     ];
 
     // Global functions the plugin never calls (spec Security rules; the plan's Global Constraints).

@@ -31,6 +31,18 @@ class Environment extends Base
         return DATA_DIR;
     }
 
+    /** DB_FILENAME: the running Kanboard's SQLite file (a move's source identity on SQLite, ruling R42). */
+    public function dbFilename(): string
+    {
+        return DB_FILENAME;
+    }
+
+    /** PLUGINS_DIR: where each installed plugin's directory (and its Schema/) lives. */
+    public function pluginsDir(): string
+    {
+        return PLUGINS_DIR;
+    }
+
     /** Kanboard's install directory (the web root's parent on a stock install). */
     public function rootDir(): string
     {

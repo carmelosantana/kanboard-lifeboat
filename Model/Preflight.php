@@ -113,6 +113,43 @@ final class Preflight
                 : ['id' => 'files_in_webroot', 'ok' => !$exposed, 'detail' => ['level' => 'warning']];
         }
 
+        return new PreflightReport($checks, $unowned, $admins, $tokenUsers, $credentials, $noUsableAdmin, $plan->droppedColumns, [
+            'archive_id' => $m->archiveId,
+            'created_at' => $m->createdAt,
+            'kanboard_version' => $m->kanboardVersion,
+            'source_engine' => $m->sourceEngine,
+            'includes_files' => $m->includesFiles,
+            'files' => count($m->files),
+        ], self::singleColumns($plan));
+    }
+
+    /**
+     * The move's pre-flight (spec: Flows → Move, step 3: "the same pre-flight"), against the built target before any
+     * row is written: MySQL case folding and the value scan, whatever the engines. The version gates and the
+     * archive's admins are a restore's: a move copies the running Kanboard's own data. Rows from a live source
+     * never carry Postgres CHAR padding (the Normaliser trims it), so the trailing_space exception is off.
+     */
+    public function forMove(Manifest $m, CopyPlan $plan, string $targetEngine): PreflightReport
+    {
+        $checks = $this->diskCheck === null ? [] : [$this->diskCheck];
+        if ($targetEngine === 'mysql') {
+            $checks[] = $this->caseFold($plan);
+        }
+        array_push($checks, ...$this->values($plan, $targetEngine, false));
+
+        return new PreflightReport($checks, [], [], [], [], false, $plan->droppedColumns, [
+            'archive_id' => $m->archiveId,
+            'created_at' => $m->createdAt,
+            'kanboard_version' => $m->kanboardVersion,
+            'source_engine' => $m->sourceEngine,
+            'includes_files' => false,
+            'files' => 0,
+        ], self::singleColumns($plan));
+    }
+
+    /** @return array<string, list<string>> table => planned columns compared at single precision */
+    private static function singleColumns(CopyPlan $plan): array
+    {
         $single = [];
         foreach ($plan->floatPrecision as $table => $columns) {
             $names = array_keys(array_filter($columns, fn (string $p) => $p === 'single'));
@@ -121,14 +158,7 @@ final class Preflight
             }
         }
 
-        return new PreflightReport($checks, $unowned, $admins, $tokenUsers, $credentials, $noUsableAdmin, $plan->droppedColumns, [
-            'archive_id' => $m->archiveId,
-            'created_at' => $m->createdAt,
-            'kanboard_version' => $m->kanboardVersion,
-            'source_engine' => $m->sourceEngine,
-            'includes_files' => $m->includesFiles,
-            'files' => count($m->files),
-        ], $single);
+        return $single;
     }
 
     /** @return list<string> the archive plugins with tables that were checked against the target */
