@@ -7,7 +7,6 @@
  *    the run is gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
  *    A move's config lines (.lifeboat-on-done), how long it took, its single-precision columns and the columns it
  *    did not copy are shown once it is done; .lifeboat-on-gone once the poll stops answering.
- *  - form[data-lifeboat-confirm]: asks before submitting.
  */
 (function () {
     'use strict';
@@ -130,11 +129,6 @@
     document.addEventListener('submit', function (e) {
         var form = e.target;
         if (!(form instanceof HTMLFormElement)) {
-            return;
-        }
-        var question = form.getAttribute('data-lifeboat-confirm');
-        if (question && !window.confirm(question)) {
-            e.preventDefault();
             return;
         }
         if (!form.classList.contains('lifeboat-action') || !window.fetch) {

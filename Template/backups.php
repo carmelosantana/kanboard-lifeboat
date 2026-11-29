@@ -90,12 +90,7 @@
         <td>
             <a class="btn" href="<?= $this->url->href('LifeboatController', 'download', ['plugin' => 'Lifeboat', 'id' => $id, 'csrf_token' => $this->app->getToken()->getReusableCSRFToken()]) ?>"
                title="<?= $this->text->e(t('Contains password hashes, 2FA secrets and API tokens')) ?>"><?= $this->text->e(t('Download')) ?></a>
-            <form method="post" class="lifeboat-inline" action="<?= $this->url->href('LifeboatController', 'delete', ['plugin' => 'Lifeboat']) ?>"
-                  data-lifeboat-confirm="<?= $this->text->e(t('Delete this backup? This cannot be undone.')) ?>">
-                <?= $this->form->csrf() ?>
-                <input type="hidden" name="id" value="<?= $id ?>">
-                <button type="submit" class="btn btn-red"><?= $this->text->e(t('Delete')) ?></button>
-            </form>
+            <?= $this->modal->confirm('trash-o', t('Delete'), 'LifeboatController', 'confirmDelete', ['plugin' => 'Lifeboat', 'id' => $id]) ?>
         </td>
     </tr>
     <?php endforeach ?>

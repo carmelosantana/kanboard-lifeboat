@@ -119,12 +119,56 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertStringContainsString('.htaccess', $out);
     }
 
+    public function testDeleteRefusesWithoutConfirmation(): void
+    {
+        $id = $this->backup();
+        $path = $this->container['lifeboatArchives']->pathOf($id);
+
+        [$status] = $this->ui('delete', ['id' => $id, 'confirmed' => '1']);
+        $this->assertSame(405, $status);
+        [$status] = $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => (string) $id]);
+        $this->assertSame(400, $status);
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertFileExists($path);
+    }
+
+    public function testDeleteOpensAnArchiveConfirmationForm(): void
+    {
+        $id = $this->backup();
+        [, , $backups] = $this->ui('backups');
+        $this->assertMatchesRegularExpression('/<a href="[^"]*action=confirmDelete[^"]*id='.$id.'" class="js-modal-confirm"/', $backups);
+
+        [$status, , $out] = $this->ui('confirmDelete', ['id' => $id]);
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString($this->archiveRows()[0]['filename'], $out);
+        $this->assertStringContainsString('action=delete&amp;plugin=Lifeboat', $out);
+        $this->assertStringContainsString('method="post"', $out);
+        $this->assertStringContainsString('name="csrf_token"', $out);
+        $this->assertStringContainsString('name="id" value="'.$id.'"', $out);
+        $this->assertStringContainsString('name="confirmed" value="1"', $out);
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertSame(404, $this->ui('confirmDelete', ['id' => 999])[0]);
+        $this->loginAs($this->userId);
+        $this->assertSame(403, $this->ui('confirmDelete', ['id' => $id])[0]);
+    }
+
+    public function testNoClientSideConfirm(): void
+    {
+        $templates = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(__DIR__.'/../Template'));
+        foreach ($templates as $template) {
+            if ($template->getExtension() === 'php') {
+                $this->assertStringNotContainsString('data-lifeboat-confirm', file_get_contents($template->getPathname()));
+            }
+        }
+        $this->assertStringNotContainsString('window.confirm', file_get_contents(__DIR__.'/../Assets/js/lifeboat.js'));
+    }
+
     public function testDeleteRemovesTheArchive(): void
     {
         $id = $this->backup();
         $path = $this->container['lifeboatArchives']->pathOf($id);
 
-        [, $response] = $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => (string) $id]);
+        [, $response] = $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => (string) $id, 'confirmed' => '1']);
 
         $this->assertSame([], $this->archiveRows());
         $this->assertFileDoesNotExist($path);
@@ -133,7 +177,7 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertSame(['delete', 'ok'], [end($rows)['action'], end($rows)['outcome']]);
 
         // An unknown id deletes nothing and says so.
-        $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => '999']);
+        $this->ui('delete', [], ['csrf_token' => $this->csrf(), 'id' => '999', 'confirmed' => '1']);
         $this->assertNotEmpty($this->flash()['failure'] ?? null);
     }
 

@@ -146,6 +146,20 @@ class LifeboatController extends BaseController
         readfile($path);
     }
 
+    public function confirmDelete(): void
+    {
+        $this->requireAdmin();
+        $id = $this->request->getIntegerParam('id');
+        $archive = $id > 0 ? $this->archives()->get($id) : null;
+        if ($archive === null) {
+            $this->response->text(t('That backup does not exist.'), 404);
+
+            return;
+        }
+
+        $this->response->html($this->template->render('Lifeboat:delete_confirm', ['archive' => $archive]));
+    }
+
     public function delete(): void
     {
         $this->requireAdmin();
@@ -153,6 +167,12 @@ class LifeboatController extends BaseController
             return;
         }
         $this->checkCSRFForm();
+        if ($this->rawString('confirmed') !== '1') {
+            $this->response->text(t('Confirm that you want to delete this backup.'), 400);
+
+            return;
+        }
+
         $id = $this->postId('id');
         if ($id === null || $this->archives()->get($id) === null) {
             $this->flash->failure(t('That backup does not exist.'));

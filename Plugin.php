@@ -64,6 +64,7 @@ class Plugin extends Base
         $this->route->addRoute('lifeboat/backups', 'LifeboatController', 'backups', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/create', 'LifeboatController', 'create', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/download', 'LifeboatController', 'download', 'Lifeboat');
+        $this->route->addRoute('lifeboat/backups/confirm-delete', 'LifeboatController', 'confirmDelete', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/delete', 'LifeboatController', 'delete', 'Lifeboat');
         $this->route->addRoute('lifeboat/backups/exposure', 'LifeboatController', 'exposure', 'Lifeboat');
         $this->route->addRoute('lifeboat/restore', 'LifeboatController', 'restore', 'Lifeboat');
