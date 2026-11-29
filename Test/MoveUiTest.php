@@ -55,7 +55,7 @@ class MoveUiTest extends LifeboatControllerCase
             $this->assertStringContainsString('name="'.$field.'"', $out, $field);
         }
         $this->assertStringNotContainsString('ssl_', $out, 'no file path is taken from the web');
-        $this->assertStringContainsString('<li class="active">', $out);
+        $this->assertStringNotContainsString('lifeboat-tabs', $out);
     }
 
     public function testCheckShowsTheIdentityToConfirm(): void

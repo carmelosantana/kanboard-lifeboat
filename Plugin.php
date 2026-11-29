@@ -76,6 +76,9 @@ class Plugin extends Base
         $this->route->addRoute('lifeboat/move/run', 'LifeboatController', 'moveRun', 'Lifeboat');
         $this->route->addRoute('lifeboat/key', 'LifeboatController', 'key', 'Lifeboat');
         $this->applicationAccessMap->add('LifeboatController', '*', Role::APP_ADMIN);
+        $this->hook->on('kit:modules', static fn (string $controller, ?string $plugin): array =>
+            $controller === 'LifeboatController' && $plugin === 'Lifeboat' ? ['settings'] : []
+        );
         $this->hook->on('template:config:sidebar', ['template' => 'Lifeboat:config/sidebar']);
 
         $this->container['cli']->add(new BackupCommand($this->container));

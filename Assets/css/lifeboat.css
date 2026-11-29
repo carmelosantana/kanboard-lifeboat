@@ -1,27 +1,24 @@
 /* Settings → Lifeboat */
-.lifeboat-tabs { list-style: none; margin: .5em 0 0; padding: 0; display: flex; gap: 1em; }
-.lifeboat-tabs li.active a { font-weight: bold; text-decoration: none; }
 .lifeboat-exposed { font-weight: bold; }
-.lifeboat-sensitive, .lifeboat-control { border-left: 4px solid #b94a48; padding: .4em .8em; margin: 1em 0; }
+.lifeboat-sensitive, .lifeboat-control { border-left: 4px solid var(--destructive, #b94a48); padding: .4em .8em; margin: 1em 0; }
 .lifeboat-archives code { font-size: .85em; word-break: break-all; }
-.lifeboat-skipped { margin-top: .4em; color: #8a6d3b; font-size: .9em; }
+.lifeboat-skipped { margin-top: .4em; color: var(--warning, #8a6d3b); font-size: .9em; }
 .lifeboat-skipped ul { margin: .2em 0 0 1.2em; }
-.lifeboat-inline { display: inline; }
 .lifeboat-source { display: block; margin: .3em 0; }
 .lifeboat-checklist { list-style: none; padding: 0; }
 .lifeboat-checklist li::before { display: inline-block; width: 1.4em; }
-.lifeboat-ok::before { content: "\2713"; color: #3c763d; }
-.lifeboat-warn::before { content: "!"; color: #8a6d3b; font-weight: bold; }
-.lifeboat-fail::before { content: "\2717"; color: #b94a48; }
+.lifeboat-ok::before { content: "\2713"; color: var(--success, #3c763d); }
+.lifeboat-warn::before { content: "!"; color: var(--warning, #8a6d3b); font-weight: bold; }
+.lifeboat-fail::before { content: "\2717"; color: var(--destructive, #b94a48); }
 .lifeboat-steps { margin: 1em 0; }
-.lifeboat-steps li { color: #777; }
-.lifeboat-steps li.lifeboat-done { color: #3c763d; }
+.lifeboat-steps li { color: var(--muted-foreground, #777); }
+.lifeboat-steps li.lifeboat-done { color: var(--success, #3c763d); }
 .lifeboat-steps li.lifeboat-done::after { content: " \2713"; }
 .lifeboat-steps li.lifeboat-current { color: inherit; font-weight: bold; }
 .lifeboat-steps li.lifeboat-current::after { content: " \2026"; }
-.lifeboat-steps li.lifeboat-failed { color: #b94a48; font-weight: bold; }
+.lifeboat-steps li.lifeboat-failed { color: var(--destructive, #b94a48); font-weight: bold; }
 .lifeboat-steps li.lifeboat-failed::after { content: " \2717"; }
-.lifeboat-unlock { border: 2px solid #b94a48; padding: .8em 1em; margin: 1em 0; max-width: 40em; }
+.lifeboat-unlock { border: 2px solid var(--destructive, #b94a48); padding: .8em 1em; margin: 1em 0; max-width: 40em; }
 .lifeboat-code, .lifeboat-key { font-size: 1.3em; letter-spacing: .08em; word-break: break-all; user-select: all; }
 .lifeboat-identity { word-break: break-all; }
 .lifeboat-config-lines pre { white-space: pre-wrap; word-break: break-all; user-select: all; }

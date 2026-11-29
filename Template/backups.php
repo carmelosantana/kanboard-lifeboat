@@ -7,92 +7,113 @@
 ?>
 <?= $this->render('Lifeboat:tabs', ['tab' => 'backups']) ?>
 
-<?php $exposureState = $exposure['state'] ?? 'none' ?>
-<?php if ($exposureState === 'served'): ?>
-<p class="alert alert-error lifeboat-exposed">
-    <?= $this->text->e(t('Your web server serves Lifeboat\'s archive directory: anyone can download your backups. Block the data/ directory in the web server now (Kanboard\'s own nginx and .htaccess rules do).')) ?>
-</p>
-<?php elseif ($exposureState === 'unknown'): ?>
-<p class="alert lifeboat-exposure-unknown">
-    <?= $this->text->e($curl
-        ? t('Lifeboat could not check whether the web server serves its archives (the application URL did not answer).')
-        : t('Lifeboat cannot check whether the web server serves its archives: this PHP has no curl extension.')) ?>
-</p>
-<?php elseif (!$application_url_set): ?>
-<p class="alert lifeboat-note">
-    <?= $this->text->e(t('Set the application URL in the application settings so Lifeboat can check that the web server does not serve its archives.')) ?>
-</p>
-<?php endif ?>
-<?php if ($exposureState !== 'none'): ?>
-<form method="post" class="lifeboat-inline lifeboat-exposure-check" action="<?= $this->url->href('LifeboatController', 'exposure', ['plugin' => 'Lifeboat']) ?>">
-    <?= $this->form->csrf() ?>
-    <span class="form-help"><?= $this->text->e(t('Archive exposure checked %s.', $this->dt->datetime((int) $exposure['checked_at']))) ?></span>
-    <button type="submit" class="btn"><?= $this->text->e(t('Check now')) ?></button>
-</form>
-<?php endif ?>
-
-<form method="post" class="lifeboat-action" data-op="backup"
-      action="<?= $this->url->href('LifeboatController', 'create', ['plugin' => 'Lifeboat']) ?>"
-      data-status-url="<?= $this->url->href('LifeboatStatusController', 'status', ['plugin' => 'Lifeboat']) ?>">
-    <?= $this->form->csrf() ?>
-    <fieldset>
-        <legend><?= $this->text->e(t('New backup')) ?></legend>
-        <?= $this->form->checkbox('include_files', t('Include attachments'), 1, true) ?>
-        <?= $this->form->label(t('Passphrase (optional, for a copy that opens on another Kanboard)'), 'passphrase') ?>
-        <?= $this->form->password('passphrase', [], [], ['autocomplete="new-password"']) ?>
-        <p class="form-help"><?= $this->text->e(t('Without a passphrase the archive is encrypted with this instance\'s key. A long backup that the host stops part-way is discarded; use ./cli lifeboat:backup or the scheduled backup instead.')) ?></p>
-        <div class="form-actions">
-            <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Create backup')) ?></button>
+<div data-slot="settings-page" data-layout="split">
+    <section data-slot="settings-section" data-own-actions>
+        <header><h3><?= t('Exposure check') ?></h3></header>
+        <div data-part="body">
+            <?php $exposureState = $exposure['state'] ?? 'none' ?>
+            <?php if ($exposureState === 'served'): ?>
+            <p class="alert alert-error lifeboat-exposed">
+                <?= $this->text->e(t('Your web server serves Lifeboat\'s archive directory: anyone can download your backups. Block the data/ directory in the web server now (Kanboard\'s own nginx and .htaccess rules do).')) ?>
+            </p>
+            <?php elseif ($exposureState === 'unknown'): ?>
+            <p class="alert lifeboat-exposure-unknown">
+                <?= $this->text->e($curl
+                    ? t('Lifeboat could not check whether the web server serves its archives (the application URL did not answer).')
+                    : t('Lifeboat cannot check whether the web server serves its archives: this PHP has no curl extension.')) ?>
+            </p>
+            <?php elseif (!$application_url_set): ?>
+            <p class="alert lifeboat-note">
+                <?= $this->text->e(t('Set the application URL in the application settings so Lifeboat can check that the web server does not serve its archives.')) ?>
+            </p>
+            <?php endif ?>
+            <?php if ($exposureState !== 'none'): ?>
+            <form method="post" class="lifeboat-exposure-check" action="<?= $this->url->href('LifeboatController', 'exposure', ['plugin' => 'Lifeboat']) ?>">
+                <?= $this->form->csrf() ?>
+                <div data-slot="setting" data-kind="action" data-width="sm">
+                    <label for="lifeboat-check-now"><?= t('Check archive exposure') ?></label>
+                    <p class="form-help" data-part="desc" id="lifeboat-exposure-desc"><?= $this->text->e(t('Archive exposure checked %s.', $this->dt->datetime((int) $exposure['checked_at']))) ?></p>
+                    <div data-part="control">
+                        <button id="lifeboat-check-now" type="submit" class="btn" aria-describedby="lifeboat-exposure-desc"><?= t('Check now') ?></button>
+                    </div>
+                </div>
+            </form>
+            <?php endif ?>
         </div>
-        <ol class="lifeboat-steps" hidden>
-            <li data-step="backup"><?= $this->text->e(t('Export, encrypt and store the archive')) ?></li>
-        </ol>
-        <p class="lifeboat-progress-message" hidden></p>
-    </fieldset>
-</form>
+    </section>
 
-<h3><?= $this->text->e(t('Archives')) ?></h3>
-<?php if (empty($archives)): ?>
-<p class="alert"><?= $this->text->e(t('No backups yet.')) ?></p>
-<?php else: ?>
-<p class="lifeboat-sensitive"><?= $this->text->e(t('A backup contains password hashes, 2FA secrets and API tokens. Keep a downloaded copy as safe as the database itself.')) ?></p>
-<table class="table-striped lifeboat-archives">
-    <tr>
-        <th><?= $this->text->e(t('Created')) ?></th>
-        <th><?= $this->text->e(t('Kind')) ?></th>
-        <th><?= $this->text->e(t('Key')) ?></th>
-        <th><?= $this->text->e(t('Attachments')) ?></th>
-        <th><?= $this->text->e(t('Size')) ?></th>
-        <th><?= $this->text->e(t('Archive')) ?></th>
-        <th><?= $this->text->e(t('Actions')) ?></th>
-    </tr>
-    <?php foreach ($archives as $archive): ?>
-    <?php $id = (int) $archive['id'] ?>
-    <tr>
-        <td><?= $this->dt->datetime((int) $archive['created_at']) ?></td>
-        <td><?= $this->text->e($archive['kind']) ?></td>
-        <td><?= $this->text->e($archive['key_kind'] === 'passphrase' ? t('Passphrase') : t('Instance key')) ?></td>
-        <td><?= $archive['includes_files'] ? $this->text->e(t('Yes')) : $this->text->e(t('No')) ?></td>
-        <td><?= $this->text->bytes((int) $archive['size']) ?></td>
-        <td>
-            <code><?= $this->text->e($archive['filename']) ?></code>
-            <?php if (isset($skipped[$id])): ?>
-            <div class="lifeboat-skipped">
-                <?= $this->text->e(t('%d file(s) were left out because a restore would refuse their names (executable files such as .htaccess or .php):', $skipped[$id]['count'])) ?>
-                <ul>
-                    <?php foreach ($skipped[$id]['skipped'] as $file): ?>
-                    <li><code><?= $this->text->e(rawurldecode((string) ($file['path'] ?? ''))) ?></code></li>
-                    <?php endforeach ?>
-                </ul>
+    <section data-slot="settings-section" data-own-actions>
+        <header><h3><?= t('Create a backup') ?></h3></header>
+        <form method="post" data-part="body" class="lifeboat-action" data-op="backup"
+              action="<?= $this->url->href('LifeboatController', 'create', ['plugin' => 'Lifeboat']) ?>"
+              data-status-url="<?= $this->url->href('LifeboatStatusController', 'status', ['plugin' => 'Lifeboat']) ?>">
+            <?= $this->form->csrf() ?>
+            <div data-slot="setting" data-kind="toggle" data-width="sm">
+                <label for="form-include_files"><?= t('Include attachments') ?></label>
+                <p class="form-help" data-part="desc" id="lifeboat-attachments-desc"><?= t('Copy task and project attachments into the encrypted archive.') ?></p>
+                <div data-part="control">
+                    <input type="checkbox" id="form-include_files" name="include_files" value="1" checked aria-describedby="lifeboat-attachments-desc">
+                </div>
+            </div>
+            <div data-slot="setting" data-kind="secret" data-width="lg">
+                <?= $this->form->label(t('Passphrase (optional)'), 'passphrase') ?>
+                <p class="form-help" data-part="desc" id="lifeboat-backup-passphrase-desc"><?= t('Set a passphrase for a copy that opens on another Kanboard. Without a passphrase the archive is encrypted with this instance\'s key. A long backup that the host stops part-way is discarded; use ./cli lifeboat:backup or the scheduled backup instead.') ?></p>
+                <div data-part="control">
+                    <div data-slot="secret">
+                        <div data-part="entry">
+                            <?= $this->form->password('passphrase', [], [], ['autocomplete="new-password"', 'aria-describedby="lifeboat-backup-passphrase-desc"']) ?>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Create backup')) ?></button>
+            </div>
+            <ol class="lifeboat-steps" hidden>
+                <li data-step="backup"><?= $this->text->e(t('Export, encrypt and store the archive')) ?></li>
+            </ol>
+            <p class="lifeboat-progress-message" hidden></p>
+        </form>
+    </section>
+
+    <section data-slot="settings-section" data-own-actions data-tone="danger">
+        <header><h3><?= t('Archives') ?></h3></header>
+        <div data-part="body">
+            <?php if (empty($archives)): ?>
+            <p class="alert"><?= $this->text->e(t('No backups yet.')) ?></p>
+            <?php else: ?>
+            <p class="lifeboat-sensitive"><?= $this->text->e(t('A backup contains password hashes, 2FA secrets and API tokens. Keep a downloaded copy as safe as the database itself.')) ?></p>
+            <div data-slot="record-list" class="lifeboat-archives">
+                <?php foreach ($archives as $archive): ?>
+                <?php $id = (int) $archive['id'] ?>
+                <div data-part="record">
+                    <div data-part="title"><code><?= $this->text->e($archive['filename']) ?></code></div>
+                    <div data-part="meta">
+                        <?= $this->dt->datetime((int) $archive['created_at']) ?> ·
+                        <?= $this->text->e($archive['kind']) ?> ·
+                        <?= $archive['key_kind'] === 'passphrase' ? t('Passphrase') : t('Instance key') ?> ·
+                        <?= $archive['includes_files'] ? t('With attachments') : t('Without attachments') ?> ·
+                        <?= $this->text->bytes((int) $archive['size']) ?>
+                        <?php if (isset($skipped[$id])): ?>
+                        <div class="lifeboat-skipped">
+                            <?= $this->text->e(t('%d file(s) were left out because a restore would refuse their names (executable files such as .htaccess or .php):', $skipped[$id]['count'])) ?>
+                            <ul>
+                                <?php foreach ($skipped[$id]['skipped'] as $file): ?>
+                                <li><code><?= $this->text->e(rawurldecode((string) ($file['path'] ?? ''))) ?></code></li>
+                                <?php endforeach ?>
+                            </ul>
+                        </div>
+                        <?php endif ?>
+                    </div>
+                    <div data-part="actions">
+                        <a class="btn" href="<?= $this->url->href('LifeboatController', 'download', ['plugin' => 'Lifeboat', 'id' => $id, 'csrf_token' => $this->app->getToken()->getReusableCSRFToken()]) ?>"
+                           title="<?= $this->text->e(t('Contains password hashes, 2FA secrets and API tokens')) ?>"><?= $this->text->e(t('Download')) ?></a>
+                        <?= $this->modal->confirm('trash-o', t('Delete'), 'LifeboatController', 'confirmDelete', ['plugin' => 'Lifeboat', 'id' => $id]) ?>
+                    </div>
+                </div>
+                <?php endforeach ?>
             </div>
             <?php endif ?>
-        </td>
-        <td>
-            <a class="btn" href="<?= $this->url->href('LifeboatController', 'download', ['plugin' => 'Lifeboat', 'id' => $id, 'csrf_token' => $this->app->getToken()->getReusableCSRFToken()]) ?>"
-               title="<?= $this->text->e(t('Contains password hashes, 2FA secrets and API tokens')) ?>"><?= $this->text->e(t('Download')) ?></a>
-            <?= $this->modal->confirm('trash-o', t('Delete'), 'LifeboatController', 'confirmDelete', ['plugin' => 'Lifeboat', 'id' => $id]) ?>
-        </td>
-    </tr>
-    <?php endforeach ?>
-</table>
-<?php endif ?>
+        </div>
+    </section>
+</div>

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Backups, Restore, Move database and Key now use Harbor settings sections and have their own links in the Settings sidebar.
+- Deleting a backup opens a confirmation that names the archive.
+
 ## 0.2.0 — 2026-11-26
 
 Moves between database engines, and restores across them.

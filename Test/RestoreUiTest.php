@@ -192,6 +192,7 @@ class RestoreUiTest extends LifeboatControllerCase
         $this->assertSame(200, $status);
         $this->assertStringContainsString('lb-admin', $out, 'the archive admins are listed');
         $this->assertStringContainsString('full control', $out);
+        $this->assertMatchesRegularExpression('/<input[^>]*name="confirm"[^>]*data-slot="typed-confirm"/', $out);
         $this->assertStringContainsString('name="confirm"', $out);
         $this->assertStringContainsString('name="secret"', $out);
         $this->assertStringContainsString('RESTORE', $out);

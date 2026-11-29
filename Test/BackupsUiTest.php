@@ -15,7 +15,9 @@ class BackupsUiTest extends LifeboatControllerCase
         $html = $this->container['template']->render('Lifeboat:config/sidebar', []);
         $this->assertStringContainsString('Lifeboat', $html);
         $this->assertStringContainsString('controller=LifeboatController', $html);
-        $this->assertStringContainsString('action=backups', $html);
+        foreach (['backups', 'restore', 'move', 'key'] as $action) {
+            $this->assertStringContainsString('action='.$action.'&amp;plugin=Lifeboat', $html);
+        }
         $this->assertSame([['template' => 'Lifeboat:config/sidebar']], $this->container['hook']->getListeners('template:config:sidebar'));
     }
 

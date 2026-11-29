@@ -23,7 +23,13 @@ class PluginVersionTest extends Base
         $this->assertSame('https://github.com/carmelosantana/kanboard-lifeboat', $json['homepage']);
         $this->assertSame($json['homepage'], $plugin->getPluginHomepage());
         $this->assertSame([], $json['requires']);
-        $this->assertSame([], $json['recommends']);
+        $this->assertSame([
+            [
+                'plugin' => 'Harbor',
+                'min_version' => '2.3.0',
+                'reason' => 'Styles the Lifeboat admin tools with the settings kit and theme tokens.',
+            ],
+        ], $json['recommends']);
     }
 
     // Kills: a release with no changelog entry for its version, or a release workflow that skips the harness's
