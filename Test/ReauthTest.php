@@ -1,11 +1,9 @@
 <?php
 require_once __DIR__.'/support/LifeboatTestCase.php';
 
-use Base32\Base32;
+use Kanboard\Core\Security\Totp;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
-use Otp\GoogleAuthenticator;
-use Otp\Otp;
 
 /**
  * Re-auth before the high-impact actions (spec Decisions 2 and 15): the local password, else a current 2FA code
@@ -35,7 +33,14 @@ class ReauthTest extends LifeboatTestCase
 
     private static function totpCode(string $secret, int $offset = 0): string
     {
-        return (new Otp())->totp(Base32::decode($secret), (int) floor(time() / 30) + $offset);
+        $totp = new Totp();
+
+        return $totp->hotp($totp->base32Decode($secret), intdiv(time(), Totp::PERIOD) + $offset);
+    }
+
+    private static function totpSecret(): string
+    {
+        return (new Totp())->generateSecret();
     }
 
     private static function assertReauthRequired(callable $fn, string $message = ''): void
@@ -77,7 +82,7 @@ class ReauthTest extends LifeboatTestCase
         $this->assertContains(['info', 'Lifeboat: reauth ok'], $this->log->lines);
 
         // A user with a local password re-auths with it, even with 2FA on; a TOTP code is not a password.
-        $secret = GoogleAuthenticator::generateRandom();
+        $secret = self::totpSecret();
         $both = $this->user('both-admin', ['twofactor_activated' => 1, 'twofactor_secret' => $secret]);
         $this->assertSame('password', $this->reauth()->mode($both));
         self::assertReauthRequired(fn () => $this->reauth()->verify($both, self::totpCode($secret)));
@@ -94,7 +99,7 @@ class ReauthTest extends LifeboatTestCase
 
     public function testTotpFallbackForLdapAdmin(): void
     {
-        $secret = GoogleAuthenticator::generateRandom();
+        $secret = self::totpSecret();
         $id = $this->user('ldap-admin', ['is_ldap_user' => 1, 'password' => '', 'twofactor_activated' => 1, 'twofactor_secret' => $secret]);
         $this->assertSame('totp', $this->reauth()->mode($id));
 
@@ -172,7 +177,7 @@ class ReauthTest extends LifeboatTestCase
     public function testDisabledLoginFormIsNotAPasswordUser(): void
     {
         // Core's DatabaseAuth refuses disable_login_form = 1; a stale local hash must not unlock restore here.
-        $secret = GoogleAuthenticator::generateRandom();
+        $secret = self::totpSecret();
         $sso2fa = $this->user('sso-2fa-admin', ['disable_login_form' => 1, 'twofactor_activated' => 1, 'twofactor_secret' => $secret]);
         $this->assertSame('totp', $this->reauth()->mode($sso2fa));
         self::assertReauthRequired(fn () => $this->reauth()->verify($sso2fa, self::PASSWORD), 'stale password, 2FA on');
@@ -185,7 +190,7 @@ class ReauthTest extends LifeboatTestCase
 
     public function testFailRowIsWrittenBeforeTheSecretIsChecked(): void
     {
-        $secret = GoogleAuthenticator::generateRandom();
+        $secret = self::totpSecret();
         $id = $this->user('burst-admin', ['is_ldap_user' => 1, 'password' => '', 'twofactor_activated' => 1, 'twofactor_secret' => $secret]);
         for ($i = 0; $i < Reauth::THROTTLE_MAX - 1; $i++) {
             $this->container['db']->table('lifeboat_log')->insert(['created_at' => time(), 'user_id' => $id, 'action' => 'reauth', 'outcome' => 'fail', 'detail' => '{}']);
