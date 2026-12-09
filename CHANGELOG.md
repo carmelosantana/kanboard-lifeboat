@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 — 2026-12-09
+
+- A backup no longer runs out of PHP's memory on a database with wide rows (long comments, large pages). Rows are
+  read in pages of about 8 MB instead of 1000 rows at a time; a production backup died at the 128 MB limit.
+- A backup made from the web no longer fails silently on a host that cuts long requests (nginx after 60 s,
+  Cloudflare after 100 s). On PHP-FPM or LiteSpeed the page gets its answer as soon as the backup starts, and the
+  backup carries on. The page follows its progress and reloads when it is done. If it fails, the page shows why;
+  if the host stops it part-way, the page says so.
+- A web backup that outlasts the page no longer writes a stale session at the end, which could make the next form
+  fail its CSRF check.
+
 ## 0.3.1 — 2026-12-09
 
 - A backup is refused when the web server is found to serve `data/lifeboat/`, where the archives and the key that
