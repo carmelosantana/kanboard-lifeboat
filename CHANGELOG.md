@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-09
+
+- A backup is refused when the web server is found to serve `data/lifeboat/`, where the archives and the key that
+  opens them are kept. Before, this was only a warning. Each manual or scheduled backup checks again first. A restore's safety
+  backup still runs, and "could not check" never refuses.
+- Re-authentication attempts made at the same moment can no longer get past the five-attempts-in-15-minutes limit.
+
 ## 0.3.0 — 2026-11-30
 
 - Backups, Restore, Move database and Key now use Harbor settings sections and have their own links in the Settings sidebar.

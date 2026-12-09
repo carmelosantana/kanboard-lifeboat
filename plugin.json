@@ -1,7 +1,7 @@
 {
     "name": "Lifeboat",
     "description": "Encrypted backup and restore of the Kanboard database and attachments, and moves between SQLite, MySQL/MariaDB and Postgres.",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "author": "Carmelo Santana",
     "homepage": "https://github.com/carmelosantana/kanboard-lifeboat",
     "license": "MIT",
