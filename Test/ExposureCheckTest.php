@@ -228,8 +228,11 @@ class ExposureCheckTest extends LifeboatControllerCase
         $this->ui('backups');
         $this->assertCount(1, $this->exposure->probes);
         $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
-        $this->ui('backups');
+        // The backup itself asks again first, about the archive that was newest then (codex gate 2026-12-09).
         $this->assertCount(2, $this->exposure->probes);
+        $this->assertSame($this->archiveRows()[0]['filename'], $this->exposure->probes[1][1]);
+        $this->ui('backups');
+        $this->assertCount(3, $this->exposure->probes);
         $this->assertSame($this->archiveRows()[1]['filename'], end($this->exposure->probes)[1]);
     }
 

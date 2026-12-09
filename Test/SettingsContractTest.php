@@ -18,8 +18,9 @@ class SettingsContractTest extends LifeboatControllerCase
 
     public function testBackupsRendersTheSettingsContract(): void
     {
-        $id = $this->backup();
+        // The URL first: a backup now asks the exposure check, and the config read is cached for the request.
         $this->container['configModel']->save(['application_url' => 'https://kanboard.example.test']);
+        $id = $this->backup();
         [, , $html] = $this->ui('backups');
 
         $this->assertToolPage($html);

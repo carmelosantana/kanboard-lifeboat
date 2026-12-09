@@ -112,6 +112,12 @@ class BackupService extends Base
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
         }
+        // Codex gate 2026-12-09: the instance key sits in data/lifeboat/ next to the archives, so a web server that
+        // hands out data/lifeboat/ (a confirmed LBX1 answer, never "could not check") gets no new archive. A
+        // restore's safety backup still runs; the restore pre-flight warns about the same answer (ruling R4).
+        if ($kind !== 'safety' && $this->container['lifeboatExposure']->status(true)['state'] === ExposureCheck::SERVED) {
+            throw new LifeboatException('destination_refused', ['reason' => 'served']);
+        }
         if (function_exists('set_time_limit')) {
             @set_time_limit(0);
         }

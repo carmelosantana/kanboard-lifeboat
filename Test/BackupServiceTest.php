@@ -9,6 +9,8 @@ use Kanboard\Plugin\Lifeboat\Core\Export\ExportRequest;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
+use Kanboard\Plugin\Lifeboat\Model\ErrorText;
+use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\RetentionIncomplete;
 
@@ -382,6 +384,63 @@ class BackupServiceTest extends LifeboatTestCase
             $this->service()->create(false, null, 'manual', 1);
         }
         $this->assertCount(2, $this->container['lifeboatArchives']->all());
+    }
+
+    /** Replaces the exposure check with one that answers $state and counts forced checks. */
+    private function exposure(string $state): ExposureCheck
+    {
+        $stub = new class ($this->container) extends ExposureCheck {
+            public string $answer = ExposureCheck::NOT_SERVED;
+            public int $forced = 0;
+
+            public function status(bool $force = false): array
+            {
+                $this->forced += $force ? 1 : 0;
+
+                return ['state' => $this->answer, 'checked_at' => time()];
+            }
+        };
+        $stub->answer = $state;
+        unset($this->container['lifeboatExposure']);
+        $this->container['lifeboatExposure'] = $stub;
+
+        return $stub;
+    }
+
+    public function testServedDataDirRefusesManualAndScheduledBackups(): void
+    {
+        // Codex gate 2026-12-09 (finding 1): when the web server hands out data/lifeboat/, the key sits next to the
+        // archives it opens. A confirmed "served" answer stops new manual and scheduled backups; it was a warning.
+        $check = $this->exposure(ExposureCheck::SERVED);
+        foreach (['manual', 'scheduled'] as $kind) {
+            try {
+                $this->service()->create(false, null, $kind, 1);
+                $this->fail("a $kind backup was made while data/ is served");
+            } catch (LifeboatException $e) {
+                $this->assertSame('destination_refused', $e->code(), $kind);
+                $this->assertSame(['reason' => 'served'], $e->context(), $kind);
+            }
+        }
+        $this->assertSame(2, $check->forced, 'each backup asks the web server again, not the hour-old cache');
+        $this->assertSame([], $this->archiveRows());
+        $this->assertSame([], glob($this->root.'/archives/*') ?: []);
+        $this->assertStringContainsString('web server', ErrorText::of(new LifeboatException('destination_refused', ['reason' => 'served'])));
+
+        // Nothing was locked: the next backup, once data/ is no longer served, goes through.
+        $check->answer = ExposureCheck::NOT_SERVED;
+        $this->assertGreaterThan(0, $this->service()->create(false, null, 'manual', 1));
+    }
+
+    public function testSafetyBackupAndUncheckedStatesAreNotRefused(): void
+    {
+        // A restore's safety backup still runs (the restore pre-flight already warns, ruling R4), and only a
+        // confirmed answer refuses: "could not check" and "nothing to check" do not stop a backup.
+        $this->exposure(ExposureCheck::SERVED);
+        $this->assertGreaterThan(0, $this->service()->create(false, null, 'safety', 1));
+        foreach ([ExposureCheck::UNKNOWN, ExposureCheck::NONE, ExposureCheck::NOT_SERVED] as $state) {
+            $this->exposure($state);
+            $this->assertGreaterThan(0, $this->service()->create(false, null, 'manual', 1), $state);
+        }
     }
 
     public function testImportKindIsRefused(): void

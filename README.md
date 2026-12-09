@@ -321,7 +321,9 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 - **Exposure check.** The Backups tab checks that the web server does not serve `data/lifeboat/` and shows one of
   three states:
   - **served:** the newest archive came back (HTTP 200 starting with the archive's `LBX1` header). A red warning,
-    and a warning in the restore pre-flight; it does not stop a restore;
+    and a warning in the restore pre-flight. Lifeboat then makes no new manual or scheduled backup until the web
+    server stops serving `data/` (each backup checks again first, so the first backup is the one to look at). A
+    restore, and the safety backup it makes, still go ahead;
   - **not served:** any other answer, including a page that answers every URL with a login page;
   - **could not check:** no application URL, no answer, or no curl extension.
 

@@ -143,7 +143,9 @@ final class ErrorText
                 'data' => e('There is not enough free disk space in data/ for the new SQLite database file.'),
                 default => e('There is not enough free disk space.'),
             },
-            'destination_refused' => e('That destination address is not allowed.'),
+            'destination_refused' => ($context['reason'] ?? null) === 'served'
+                ? e('No backup was made: the web server hands out files from data/lifeboat/, where the archives and their key are kept. Block web access to the data directory, then try again.')
+                : e('That destination address is not allowed.'),
             'protocol_unavailable' => e('This server\'s curl cannot use that protocol.'),
             'unencrypted_untrusted' => e('That file is not an encrypted Lifeboat archive (.lbx). An unencrypted archive can only be restored from the command line.'),
             default => self::fallback($code),
