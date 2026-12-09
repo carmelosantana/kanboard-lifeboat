@@ -157,8 +157,14 @@ class RestoreServiceEngineTest extends TestCase
         $c['lifeboatLog'] = fn ($c) => new LogModel($c);
         $c['lifeboatSettings'] = fn ($c) => new SettingsModel($c);
         $c['lifeboatBackup'] = fn ($c) => new BackupService($c);
-        // BackupService asks the exposure check before a manual backup; no application_url here, so it answers none.
-        $c['lifeboatExposure'] = fn ($c) => new ExposureCheck($c);
+        // BackupService asks the exposure check before a manual backup. This container has no config model, so the
+        // check answers "nothing to check", as it does with no application_url.
+        $c['lifeboatExposure'] = fn ($c) => new class ($c) extends ExposureCheck {
+            public function status(bool $force = false): array
+            {
+                return ['state' => ExposureCheck::NONE, 'checked_at' => null];
+            }
+        };
         $c['lifeboatLease'] = fn ($c) => new Lease($c);
 
         return $c;
