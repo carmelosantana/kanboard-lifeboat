@@ -11,6 +11,7 @@ use Kanboard\Plugin\Lifeboat\Core\Data\TableHasher;
 use Kanboard\Plugin\Lifeboat\Core\Db\Introspector;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
+use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\Environment;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
@@ -156,6 +157,8 @@ class RestoreServiceEngineTest extends TestCase
         $c['lifeboatLog'] = fn ($c) => new LogModel($c);
         $c['lifeboatSettings'] = fn ($c) => new SettingsModel($c);
         $c['lifeboatBackup'] = fn ($c) => new BackupService($c);
+        // BackupService asks the exposure check before a manual backup; no application_url here, so it answers none.
+        $c['lifeboatExposure'] = fn ($c) => new ExposureCheck($c);
         $c['lifeboatLease'] = fn ($c) => new Lease($c);
 
         return $c;
