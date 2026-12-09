@@ -10,6 +10,7 @@ use Kanboard\Plugin\Lifeboat\Model\RunLock;
 /** Settings → Lifeboat → Backups and Key (spec: UI; Encryption layer → instance key). */
 class BackupsUiTest extends LifeboatControllerCase
 {
+    private const AJAX = ['HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest'];
     public function testSidebarLinksToLifeboat(): void
     {
         $html = $this->container['template']->render('Lifeboat:config/sidebar', []);
@@ -35,6 +36,9 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertMatchesRegularExpression('/action=download&amp;plugin=Lifeboat&amp;id='.$id.'&amp;csrf_token=[0-9a-f]+/', $out);
         $this->assertStringNotContainsString($this->root, $out, 'no filesystem path on the page');
         $this->assertStringContainsString('plugins/Lifeboat/Assets/js/lifeboat.js', $out);
+        foreach (['waiting', 'stopped', 'gone'] as $key) {
+            $this->assertStringContainsString('data-msg-'.$key.'="', $out, 'the page words every way a backup can end');
+        }
         $this->assertStringNotContainsString('<script>', $out, 'no inline script (CSP)');
         $this->assertDoesNotMatchRegularExpression('/\son[a-z]+="/i', $out, 'no inline handlers (CSP)');
         // Form helpers pair labels with controls.
@@ -46,6 +50,8 @@ class BackupsUiTest extends LifeboatControllerCase
 
     public function testCreateMakesABackupAndRedirects(): void
     {
+        // A server that cannot finish a response early (mod_php) runs the backup inside the request, as before.
+        LifeboatTestController::$canFinishEarly = false;
         [$status, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
 
         $this->assertSame(1, count($this->archiveRows()));
@@ -56,6 +62,77 @@ class BackupsUiTest extends LifeboatControllerCase
         $progress = $this->container['lifeboatProgress']->read('backup');
         $this->assertSame('done', $progress['state']);
         $this->assertSame(['backup'], $progress['steps']);
+    }
+
+    /**
+     * 0.3.2: a host cuts a long request (nginx 60 s, Cloudflare 100 s) and the page used to reload with no word. The
+     * web backup now answers once it holds the run lock, with the session already closed (a stale session written
+     * at the end would drop the newer page's CSRF tokens), and carries on; the page follows the progress.
+     */
+    public function testCreateAnswersEarlyAndCarriesOn(): void
+    {
+        LifeboatTestController::$onFinish = fn () => [
+            'state' => $this->container['lifeboatProgress']->read('backup')['state'] ?? null,
+            'rows' => count($this->archiveRows()),
+            'closed' => LifeboatTestController::$closedSessions,
+        ];
+        [$status, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0'], [], self::AJAX);
+
+        $this->assertSame([['state' => 'running', 'rows' => 0, 'closed' => 1]], LifeboatTestController::$finished);
+        $this->assertSame(202, $status);
+        $this->assertSame('1', $response->headers()['X-Lifeboat-Running'] ?? null);
+        $this->assertSame(1, $response->sends, 'nothing is sent after the early response');
+        $this->assertCount(1, $this->archiveRows());
+        $this->assertSame('done', $this->container['lifeboatProgress']->read('backup')['state']);
+        $this->assertSame([], $this->flash(), 'no flash once the session is closed');
+    }
+
+    /** After the early answer a failure has only the progress file to go to: the page shows its worded message. */
+    public function testFailureAfterTheEarlyAnswerIsInTheProgress(): void
+    {
+        unset($this->container['lifeboatBackup']);
+        $this->container['lifeboatBackup'] = new BackupService(
+            $this->container,
+            static fn () => static fn () => throw new \RuntimeException('write failed'),
+            static fn () => 0,
+        );
+        [$status] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0'], [], self::AJAX);
+
+        $this->assertSame(202, $status);
+        $this->assertCount(1, LifeboatTestController::$finished);
+        $progress = $this->container['lifeboatProgress']->read('backup');
+        $this->assertSame('failed', $progress['state']);
+        $this->assertNotSame('', (string) ($progress['message'] ?? ''));
+        $this->assertSame([], $this->archiveRows());
+        $this->assertSame([], $this->flash());
+    }
+
+    /** A form posted without the script: a redirect to the Backups tab saying the backup runs on. */
+    public function testCreateWithoutScriptRedirectsWhileTheBackupRuns(): void
+    {
+        LifeboatTestController::$onFinish = fn () => $this->flash();
+        [, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0']);
+
+        $this->assertStringContainsString('action=backups', $response->headers()['Location']);
+        $this->assertStringContainsString('Refresh this page', (string) (LifeboatTestController::$finished[0]['success'] ?? ''));
+        $this->assertSame(1, $response->sends);
+        $this->assertCount(1, $this->archiveRows());
+    }
+
+    /** A refusal before the run lock (another run holds it) still answers at once with its flash. */
+    public function testRefusalBeforeTheLockIsNotAnsweredEarly(): void
+    {
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'test');
+        try {
+            [$status, $response] = $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '0'], [], self::AJAX);
+        } finally {
+            RunLock::release($lock);
+        }
+        $this->assertSame([], LifeboatTestController::$finished);
+        $this->assertSame(0, LifeboatTestController::$closedSessions);
+        $this->assertNotEmpty($this->flash()['failure'] ?? null);
+        $this->assertNotEmpty($response->headers()['X-Ajax-Redirect'] ?? null);
+        $this->assertNull($response->headers()['X-Lifeboat-Running'] ?? null);
     }
 
     public function testCreateWithoutAFilesDirectoryBacksUpTheDatabase(): void

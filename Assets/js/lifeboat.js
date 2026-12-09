@@ -1,7 +1,9 @@
 /*
  * Lifeboat (Settings → Lifeboat). No inline script anywhere (Kanboard's CSP); everything binds here.
  *  - form.lifeboat-action: posted with fetch; the step list polls the status endpoint every 2 s meanwhile, and
- *    the page follows Kanboard's X-Ajax-Redirect when the post answers.
+ *    the page follows Kanboard's X-Ajax-Redirect when the post answers. A post answered early (X-Lifeboat-Running:
+ *    a backup on FPM) or not at all (a proxy's 504, a lost connection) keeps following the progress until the run
+ *    is done (reload), failed (its message), stopped (data-msg-stopped) or out of reach (data-msg-gone).
  *  - ol.lifeboat-steps[data-op=restore|move] (the restore's or the move's progress page): polls status until the
  *    run is done or failed, the session ends (a restore ends every session, so status stops answering JSON), or
  *    the run is gone (progress still says running but no run holds run.lock): then it shows the unlock-code text.
@@ -149,13 +151,58 @@
         fetch(form.action, {method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: {'X-Requested-With': 'XMLHttpRequest'}})
             .then(function (r) {
                 stop();
-                window.location.href = r.headers.get('X-Ajax-Redirect') || window.location.href;
+                // X-Lifeboat-Running: the server answered early and the run carries on (a backup on FPM).
+                var running = r.ok && r.headers.get('X-Lifeboat-Running') === '1';
+                if (r.ok && !running) {
+                    window.location.href = r.headers.get('X-Ajax-Redirect') || window.location.href;
+                    return;
+                }
+                // Not ok: a proxy or the web server stopped waiting (504, 524) while PHP may still be at work.
+                follow(form, list, button, running ? null : 'waiting');
             })
             .catch(function () {
                 stop();
-                window.location.reload();
+                follow(form, list, button, 'waiting');
             });
     });
+
+    // Shows a worded note under the steps; error notes in the alert colours.
+    function say(list, text, error) {
+        var message = list.parentNode.querySelector('.lifeboat-progress-message');
+        if (!message || !text) {
+            return;
+        }
+        message.textContent = text;
+        message.hidden = false;
+        message.classList.add('alert');
+        message.classList.toggle('alert-error', !!error);
+    }
+
+    // After the post answered (early, or not at all): follows the run's progress until it ends, so the outcome is
+    // always shown, never a silent reload. Done reloads the page (the new archive is in the list).
+    function follow(form, list, button, note) {
+        if (!list) {
+            window.location.reload();
+            return;
+        }
+        say(list, note && list.getAttribute('data-msg-' + note), false);
+        poll(list, form.getAttribute('data-op'), function (state) {
+            if (state === 'done') {
+                window.location.href = window.location.href;
+                return;
+            }
+            if (state === 'stopped' || state === 'gone') {
+                say(list, list.getAttribute('data-msg-' + state), true);
+                Array.prototype.forEach.call(list.querySelectorAll('li.lifeboat-current'), function (li) {
+                    li.classList.remove('lifeboat-current');
+                    li.classList.add('lifeboat-failed');
+                });
+            }
+            if (button) {
+                button.disabled = false;
+            }
+        });
+    }
 
     function progressPage() {
         var list = document.querySelector('ol.lifeboat-steps[data-op="restore"], ol.lifeboat-steps[data-op="move"]');

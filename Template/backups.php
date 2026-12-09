@@ -57,7 +57,7 @@
             </div>
             <div data-slot="setting" data-kind="secret" data-width="lg">
                 <?= $this->form->label(t('Passphrase (optional)'), 'passphrase') ?>
-                <p class="form-help" data-part="desc" id="lifeboat-backup-passphrase-desc"><?= t('Set a passphrase for a copy that opens on another Kanboard. Without a passphrase the archive is encrypted with this instance\'s key. A long backup that the host stops part-way is discarded; use ./cli lifeboat:backup or the scheduled backup instead.') ?></p>
+                <p class="form-help" data-part="desc" id="lifeboat-backup-passphrase-desc"><?= t('Set a passphrase for a copy that opens on another Kanboard. Without a passphrase the archive is encrypted with this instance\'s key. A backup carries on after this page has its answer; if the host stops it part-way it is discarded and this page says so. ./cli lifeboat:backup and the scheduled backup have no web time limit.') ?></p>
                 <div data-part="control">
                     <div data-slot="secret">
                         <div data-part="entry">
@@ -69,7 +69,10 @@
             <div class="form-actions">
                 <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Create backup')) ?></button>
             </div>
-            <ol class="lifeboat-steps" hidden>
+            <ol class="lifeboat-steps" hidden
+                data-msg-waiting="<?= $this->text->e(t('The server stopped waiting for an answer. Lifeboat is checking whether the backup is still running.')) ?>"
+                data-msg-stopped="<?= $this->text->e(t('The backup stopped before it finished, most likely ended by the host (a time limit or memory). Nothing was kept. Run ./cli lifeboat:backup on the server instead.')) ?>"
+                data-msg-gone="<?= $this->text->e(t('This page lost contact with Kanboard. Refresh it in a few minutes to see whether the backup finished.')) ?>">
                 <li data-step="backup"><?= $this->text->e(t('Export, encrypt and store the archive')) ?></li>
             </ol>
             <p class="lifeboat-progress-message" hidden></p>

@@ -119,7 +119,9 @@ not list one made there.
   file path. Kanboard connects to Postgres without them, so Lifeboat refuses them for a Postgres target.
 - **Large instances.** The pre-flight reads every value of the current database (or, for a cross-engine restore,
   of the whole archive) to check it against the target's columns, so it takes a while on a large Kanboard. A web
-  move or restore is subject to the server's time limit: for a large Kanboard, use the command line.
+  move or restore is subject to the server's time limit: for a large Kanboard, use the command line. A web backup
+  on PHP-FPM or LiteSpeed answers the page as soon as it starts and carries on past a proxy's request timeout; the
+  page follows it and says how it ended.
 
 ### From the command line
 

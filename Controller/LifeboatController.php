@@ -80,6 +80,14 @@ class LifeboatController extends BaseController
         $this->response->redirect($this->helper->url->to('LifeboatController', 'backups', ['plugin' => 'Lifeboat']));
     }
 
+    /**
+     * A web backup. Where the response can finish early (FPM, LiteSpeed) it answers once the run lock is held and
+     * the run carries on: hosts cut a long request (nginx 60 s, Cloudflare 100 s) and the page then reloaded with
+     * no word while the run went on or died unseen. The session is closed first, so the run never writes a stale
+     * session over the newer page's (its CSRF tokens). lifeboat.js sees X-Lifeboat-Running and follows the progress
+     * file, which carries the outcome; a form posted without the script gets a redirect and a flash saying so.
+     * Elsewhere (mod_php) the backup runs inside the request as before.
+     */
     public function create(): void
     {
         $this->requireAdmin();
@@ -88,8 +96,11 @@ class LifeboatController extends BaseController
         }
         $this->checkCSRFForm();
         $passphrase = $this->rawString('passphrase');
+        $backups = $this->helper->url->to('LifeboatController', 'backups', ['plugin' => 'Lifeboat']);
+        $early = $this->canFinishEarly();
         // Progress only once this run holds the run lock: a run that loses it never touches the other's (R29).
         $started = false;
+        $sent = false;
         try {
             $this->container['lifeboatBackup']->create(
                 // As the restore's safety backup does: no files directory yet means no attachments to include.
@@ -97,22 +108,49 @@ class LifeboatController extends BaseController
                 $passphrase === '' ? null : $passphrase,
                 'manual',
                 $this->userId(),
-                function () use (&$started): void {
+                function () use (&$started, &$sent, $early, $backups): void {
                     $started = true;
                     $this->track(fn (Progress $p) => $p->start('backup', ['backup']));
+                    if ($early) {
+                        $this->answerBackupStarted($backups);
+                        $sent = true;
+                    }
                 },
             );
             unset($passphrase);
             $this->track(fn (Progress $p) => $p->finish('backup', 'done'));
-            $this->flash->success(t('Backup created.'));
+            if (!$sent) {
+                $this->flash->success(t('Backup created.'));
+            }
         } catch (\Throwable $e) {
             $message = ErrorText::of($e);
             if ($started) {
                 $this->track(fn (Progress $p) => $p->finish('backup', 'failed', $message));
             }
-            $this->flash->failure($message);
+            if (!$sent) {
+                $this->flash->failure($message);
+            }
         }
-        $this->response->redirect($this->helper->url->to('LifeboatController', 'backups', ['plugin' => 'Lifeboat']));
+        if (!$sent) {
+            $this->response->redirect($backups);
+        }
+    }
+
+    /** The early answer of a web backup (create()): sent, then the session closed and the response finished. */
+    private function answerBackupStarted(string $backups): void
+    {
+        ignore_user_abort(true);
+        $this->response->withHeader('Cache-Control', 'no-store')->withHeader('X-Lifeboat-Running', '1');
+        if ($this->request->isAjax()) {
+            $this->closeSession();
+            $this->response->withHeader('Content-Length', '0')->withHeader('Connection', 'close');
+            $this->response->status(202);
+        } else {
+            $this->flash->success(t('The backup is running. Refresh this page in a few minutes to see it in the list.'));
+            $this->closeSession();
+            $this->response->redirect($backups);
+        }
+        $this->finishResponse();
     }
 
     public function download(): void
@@ -600,6 +638,14 @@ class LifeboatController extends BaseController
             fastcgi_finish_request();
         } elseif (function_exists('litespeed_finish_request')) {
             litespeed_finish_request();
+        }
+    }
+
+    /** Writes the PHP session now and ends it: a run that carries on after the response never writes it again. */
+    protected function closeSession(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
         }
     }
 

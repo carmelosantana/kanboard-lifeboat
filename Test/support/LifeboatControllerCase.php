@@ -95,6 +95,7 @@ class LifeboatTestController extends LifeboatController
     /** @var array<string, true> */
     public static array $uploaded = [];
     public static bool $canFinishEarly = true;
+    public static int $closedSessions = 0;
 
     protected function canFinishEarly(): bool
     {
@@ -104,6 +105,11 @@ class LifeboatTestController extends LifeboatController
     protected function finishResponse(): void
     {
         self::$finished[] = self::$onFinish !== null ? (self::$onFinish)() : true;
+    }
+
+    protected function closeSession(): void
+    {
+        self::$closedSessions++;
     }
 
     protected function isUploadedFile(string $path): bool
@@ -133,6 +139,7 @@ abstract class LifeboatControllerCase extends LifeboatTestCase
         LifeboatTestController::$onFinish = null;
         LifeboatTestController::$uploaded = [];
         LifeboatTestController::$canFinishEarly = true;
+        LifeboatTestController::$closedSessions = 0;
         $this->loginAs($this->adminId);
     }
 
