@@ -11,7 +11,8 @@ use PDO;
  * A table's raw rows in canonical order, the same on every engine.
  *
  * With an integer primary key (TableInfo::$intPrimaryKey) it pages by key: ORDER BY the key, then WHERE key > the
- * last one seen, $batch rows at a time, so a large table never sits in memory. Otherwise (a composite or text key,
+ * last one seen, so a large table never sits in memory. A page is at most $batch rows and about PAGE_BYTES of row
+ * data (0.3.2: 1000 wide rows a page ran a production backup out of PHP's 128 MB); the first page is 16 rows. Otherwise (a composite or text key,
  * or none) it loads the table and sorts in PHP by strcmp of the JSON-encoded normalised key tuple, or of the whole
  * normalised row when there is no key: byte order, so no engine's collation or case folding decides it.
  *
@@ -22,6 +23,10 @@ use PDO;
  */
 final class RowReader
 {
+    /** About this much row data per keyset page; wide rows (long comments, pages) make the pages shorter. */
+    public const PAGE_BYTES = 8 * 1024 * 1024;
+    /** The first page, before any row's size is known. */
+    private const FIRST_PAGE = 16;
     private readonly string $driver;
 
     public function __construct(private readonly PDO $pdo, private readonly TableInfo $t, private readonly int $batch = 1000)
@@ -44,23 +49,46 @@ final class RowReader
         $key = $this->t->primaryKey[0];
         $pk = $this->quote($key);
         $select = $this->select();
-        $first = $this->pdo->prepare("SELECT $select FROM $table ORDER BY $pk LIMIT $this->batch");
-        $next = $this->pdo->prepare("SELECT $select FROM $table WHERE $pk > ? ORDER BY $pk LIMIT $this->batch");
-
-        $stmt = $first;
-        $stmt->execute();
+        $limit = min(self::FIRST_PAGE, $this->batch);
+        $after = null;
         while (true) {
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            foreach ($rows as $row) {
+            if ($after === null) {
+                $stmt = $this->pdo->prepare("SELECT $select FROM $table ORDER BY $pk LIMIT $limit");
+            } else {
+                $stmt = $this->pdo->prepare("SELECT $select FROM $table WHERE $pk > ? ORDER BY $pk LIMIT $limit");
+                $stmt->bindValue(1, $after, PDO::PARAM_INT);
+            }
+            $stmt->execute();
+            $rows = 0;
+            $bytes = 0;
+            $last = null;
+            // One row at a time: only this page is held (MySQL and Postgres buffer it), never two.
+            while (($row = $stmt->fetch(PDO::FETCH_ASSOC)) !== false) {
+                $rows++;
+                $bytes += self::size($row);
+                $last = $row[$key];
                 yield $row;
             }
-            if (count($rows) < $this->batch) {
+            $stmt->closeCursor();
+            unset($stmt, $row);
+            if ($rows < $limit) {
                 return;
             }
-            $stmt = $next;
-            $stmt->bindValue(1, self::pageKey(end($rows)[$key]), PDO::PARAM_INT);
-            $stmt->execute();
+            $after = self::pageKey($last);
+            // The next page holds about PAGE_BYTES of row data: at most $batch rows, growing at most 4x a page.
+            $limit = max(1, min($this->batch, $limit * 4, intdiv(self::PAGE_BYTES, max(1, intdiv($bytes, $rows)))));
         }
+    }
+
+    /** Roughly the bytes a fetched row takes: its strings' lengths, 16 for anything else. */
+    private static function size(array $row): int
+    {
+        $bytes = 0;
+        foreach ($row as $value) {
+            $bytes += is_string($value) ? strlen($value) + 16 : 16;
+        }
+
+        return $bytes;
     }
 
     /**

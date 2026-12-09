@@ -71,6 +71,31 @@ class RowReaderTest extends TestCase
         $this->assertSame([['a', 1], ['a', 1], ['a', 2], ['b', 1]], array_map(fn (array $r) => [$r['x'], $r['y']], self::read($pdo, 'n')));
     }
 
+    /**
+     * 0.3.2: a production backup died at PHP's 128 MB limit here. A page of 1000 wide rows (comments, artifacts) was
+     * held whole, with the previous page still referenced while the next was fetched. Pages now shrink to about
+     * RowReader::PAGE_BYTES of row data, so 200 rows of 1 MB each stream in far less than one page's worth.
+     */
+    public function testWideRowsStreamInBoundedMemory(): void
+    {
+        $pdo = self::memory(
+            'CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)',
+            'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t (id, body) SELECT i, hex(randomblob(512 * 1024)) FROM n',
+        );
+        memory_reset_peak_usage();
+        $base = memory_get_usage();
+        $count = 0;
+        $last = 0;
+        foreach ((new RowReader($pdo, (new Introspector($pdo))->table('t')))->rows() as $row) {
+            $this->assertSame(1024 * 1024, strlen($row['body']));
+            $this->assertSame($last + 1, (int) $row['id']);
+            $last = (int) $row['id'];
+            $count++;
+        }
+        $this->assertSame(200, $count);
+        $this->assertLessThan(48 * 1024 * 1024, memory_get_peak_usage() - $base, 'about PAGE_BYTES of rows at a time, not 200 MB');
+    }
+
     public function testEmptyTable(): void
     {
         $pdo = self::memory('CREATE TABLE t (id INTEGER PRIMARY KEY)', 'CREATE TABLE j (a INTEGER, b INTEGER, PRIMARY KEY (a, b))');
