@@ -77,6 +77,14 @@ final class Paths
         return $this->root.'/run.lock';
     }
 
+    /** The flock that makes Reauth's failure count and its pending row one step (codex gate 2026-12-09). */
+    public function reauthLock(): string
+    {
+        self::directory($this->root, true);
+
+        return $this->root.'/reauth.lock';
+    }
+
     private function dir(string $name): string
     {
         self::directory($this->root, true);

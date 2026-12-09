@@ -244,6 +244,57 @@ class ReauthTest extends LifeboatTestCase
             'a success is never announced as a failure');
     }
 
+    public function testCountAndPendingRowShareOneLock(): void
+    {
+        // Codex gate 2026-12-09 (finding 4): parallel attempts each counted the failures before any had written its
+        // pending row, so more than THROTTLE_MAX secrets were checked in one window. The count and the pending row
+        // are one critical section under DATA_DIR/lifeboat/reauth.lock.
+        $lockPath = $this->container['lifeboatPaths']->reauthLock();
+        $probe = new class ($this->container, $lockPath) extends \Kanboard\Plugin\Lifeboat\Model\LogModel {
+            public ?bool $lockFree = null;
+
+            public function __construct($c, private string $lockPath)
+            {
+                parent::__construct($c);
+            }
+
+            public function pending(string $action, string $outcome, array $detail, ?int $userId): int
+            {
+                $fh = fopen($this->lockPath, 'c');
+                $this->lockFree = flock($fh, LOCK_EX | LOCK_NB);
+                fclose($fh);
+
+                return parent::pending($action, $outcome, $detail, $userId);
+            }
+        };
+        unset($this->container['lifeboatLog']);
+        $this->container['lifeboatLog'] = $probe;
+        $id = $this->user('locked-admin');
+
+        self::assertReauthRequired(fn () => $this->reauth()->verify($id, 'wrong'));
+        $this->assertFalse($probe->lockFree, 'the pending row was written while the reauth lock was free');
+
+        // The lock is let go before the secret is checked: the next attempt is not held up by it.
+        $this->reauth()->verify($id, self::PASSWORD);
+        $this->assertCount(1, $this->reauthRows($id, 'ok'));
+    }
+
+    public function testBusyReauthLockFailsClosedBeforeTheSecret(): void
+    {
+        $id = $this->user('busy-admin');
+        $fh = fopen($this->container['lifeboatPaths']->reauthLock(), 'c');
+        $this->assertTrue(flock($fh, LOCK_EX));
+        try {
+            self::assertReauthRequired(fn () => $this->reauth()->verify($id, self::PASSWORD), 'right secret, lock held');
+        } finally {
+            flock($fh, LOCK_UN);
+            fclose($fh);
+        }
+        $this->assertSame([], $this->reauthRows($id, 'ok'));
+        $this->assertSame([], $this->reauthRows($id, 'fail'), 'a busy lock is not a failed attempt');
+        $this->reauth()->verify($id, self::PASSWORD);
+    }
+
     public function testFailsClosedWhenTheLogCannotBeWritten(): void
     {
         $id = $this->user('audit-admin');

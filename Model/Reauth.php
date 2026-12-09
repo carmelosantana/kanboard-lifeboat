@@ -14,7 +14,8 @@ use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
  * - `none`: otherwise; verify() always refuses, so the high-impact actions are CLI-only for that user.
  *
  * A disabled or unknown user is refused. Throttle: THROTTLE_MAX `reauth fail` rows in THROTTLE_WINDOW seconds
- * per user, checked before the secret, so a throttled user's correct secret still fails (logged once as
+ * per user, counted and recorded under DATA_DIR/lifeboat/reauth.lock before the secret, so parallel attempts
+ * cannot share one count and a throttled user's correct secret still fails (logged once as
  * `reauth throttled`, which does not count). Every failure is a `reauth fail` row, every success `reauth ok`;
  * neither ever holds the secret. When the failures cannot be counted or either row cannot be written, the
  * answer is reauth_required (fail closed).
@@ -23,6 +24,8 @@ class Reauth extends Base
 {
     public const THROTTLE_MAX = 5;
     public const THROTTLE_WINDOW = 900;
+    /** How long an attempt waits for another's count-and-record step (milliseconds) before failing closed. */
+    public const LOCK_WAIT_MS = 2000;
 
     public function mode(int $userId): string
     {
@@ -47,6 +50,62 @@ class Reauth extends Base
 
     /** Returns when $secret proves $userId's identity; otherwise throws reauth_required. */
     public function verify(int $userId, #[\SensitiveParameter] string $secret): void
+    {
+        // Counting the failures and writing this attempt's pending fail row are one step under reauth.lock, so
+        // parallel attempts cannot all count the same total before any of them is recorded. The lock is let go
+        // before the secret is checked.
+        $lock = $this->lock();
+        try {
+            [$user, $mode, $rowId, $detail] = $this->record($userId);
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+        $valid = $mode === 'password'
+            ? password_verify($secret, (string) $user['password'])
+            : $this->totpValid((string) $user['twofactor_secret'], $secret);
+
+        if (!$valid) {
+            try {
+                $this->log()->settle($rowId, 'fail', $detail);
+            } catch (\Throwable) {
+                // The row already says fail; only the system-log line is lost.
+            }
+            throw new LifeboatException('reauth_required', ['reason' => 'wrong']);
+        }
+        $this->failClosed(fn () => $this->log()->settle($rowId, 'ok', ['mode' => $mode]));
+    }
+
+    /** @return resource the held reauth.lock; reauth_required (fail closed) when it cannot be had in time */
+    private function lock()
+    {
+        try {
+            $fh = @fopen($this->container['lifeboatPaths']->reauthLock(), 'c');
+        } catch (\Throwable $e) {
+            throw new LifeboatException('reauth_required', ['reason' => 'busy'], $e);
+        }
+        if ($fh === false) {
+            throw new LifeboatException('reauth_required', ['reason' => 'busy']);
+        }
+        $deadline = hrtime(true) + self::LOCK_WAIT_MS * 1_000_000;
+        while (!flock($fh, LOCK_EX | LOCK_NB)) {
+            if (hrtime(true) >= $deadline) {
+                fclose($fh);
+                throw new LifeboatException('reauth_required', ['reason' => 'busy']);
+            }
+            usleep(20_000);
+        }
+
+        return $fh;
+    }
+
+    /**
+     * Under reauth.lock: refuses a throttled, unknown, inactive or method-less user, else writes the pending fail
+     * row (a success turns it into the ok row).
+     *
+     * @return array{0: array, 1: string, 2: int, 3: array}
+     */
+    private function record(int $userId): array
     {
         $since = time() - self::THROTTLE_WINDOW;
         try {
@@ -77,23 +136,11 @@ class Reauth extends Base
             throw new LifeboatException('reauth_required', ['reason' => $refused]);
         }
 
-        // The fail row is written before the secret is looked at, so a concurrent attempt already counts it;
-        // a success turns this same row into the ok row.
+        // The fail row is written before the secret is looked at, so a concurrent attempt already counts it.
         $detail = ['mode' => $mode, 'reason' => 'wrong'];
         $rowId = $this->failClosed(fn () => $this->log()->pending('reauth', 'fail', $detail, $userId));
-        $valid = $mode === 'password'
-            ? password_verify($secret, (string) $user['password'])
-            : $this->totpValid((string) $user['twofactor_secret'], $secret);
 
-        if (!$valid) {
-            try {
-                $this->log()->settle($rowId, 'fail', $detail);
-            } catch (\Throwable) {
-                // The row already says fail; only the system-log line is lost.
-            }
-            throw new LifeboatException('reauth_required', ['reason' => 'wrong']);
-        }
-        $this->failClosed(fn () => $this->log()->settle($rowId, 'ok', ['mode' => $mode]));
+        return [$user, $mode, $rowId, $detail];
     }
 
     public function webRestoreAllowed(): bool
