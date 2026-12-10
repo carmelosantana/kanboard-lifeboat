@@ -229,6 +229,84 @@ class RowCopierTest extends TestCase
         $this->assertSame('c599-1203', $this->b->query('SELECT c599 FROM wide_probe WHERE id = 1203')->fetchColumn());
     }
 
+    public function testLargeRowsAreSentInSmallerStatements(): void
+    {
+        // 40 rows of 1 MiB: one statement of 500 rows would carry 40 MiB, past MySQL's default max_allowed_packet
+        // (16 MiB) and most of PHP's 128 MB. Sent by size, no statement carries more than BATCH_BYTES plus a row.
+        foreach ([$this->a, $this->b] as $pdo) {
+            $pdo->exec('CREATE TABLE big_probe (id INTEGER PRIMARY KEY, body TEXT)');
+        }
+        $insert = $this->a->prepare('INSERT INTO big_probe (id, body) VALUES (?, ?)');
+        for ($id = 1; $id <= 40; $id++) {
+            $insert->execute([$id, str_repeat(chr(64 + $id), 1024 * 1024)]);
+        }
+        $sizes = [];
+        $copier = new RowCopier(new class($this->b, $sizes) extends PDO {
+            /** @param list<int> $sizes */
+            public function __construct(private readonly PDO $inner, private array &$sizes)
+            {
+            }
+
+            public function prepare(string $query, array $options = []): PDOStatement|false
+            {
+                if (str_contains($query, 'big_probe') && str_starts_with($query, 'INSERT')) {
+                    $this->sizes[] = substr_count($query, '(?, ?)');
+                }
+
+                return $this->inner->prepare($query, $options);
+            }
+
+            public function __call(string $name, array $args): mixed
+            {
+                return $this->inner->$name(...$args);
+            }
+
+            public function getAttribute(int $attribute): mixed
+            {
+                return $this->inner->getAttribute($attribute);
+            }
+
+            public function beginTransaction(): bool
+            {
+                return $this->inner->beginTransaction();
+            }
+
+            public function commit(): bool
+            {
+                return $this->inner->commit();
+            }
+
+            public function rollBack(): bool
+            {
+                return $this->inner->rollBack();
+            }
+
+            public function inTransaction(): bool
+            {
+                return $this->inner->inTransaction();
+            }
+
+            public function exec(string $statement): int|false
+            {
+                return $this->inner->exec($statement);
+            }
+
+            public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+            {
+                return $this->inner->query($query);
+            }
+        });
+        $reader = $this->archive();
+        $plan = $this->plan($reader->manifest());
+        $copier->replace($plan, fn (string $t) => $reader->rows($t), function (): void {
+        });
+
+        $this->assertSame(40, array_sum($sizes));
+        $this->assertSame(4, max($sizes));
+        $this->assertSame(40, (int) $this->b->query('SELECT COUNT(*) FROM big_probe')->fetchColumn());
+        $this->assertSame(str_repeat(chr(64 + 40), 1024 * 1024), $this->b->query('SELECT body FROM big_probe WHERE id = 40')->fetchColumn());
+    }
+
     public function testVerifyNamesTheFirstChangedRow(): void
     {
         $this->assertVerifyFailed(['table' => 'tasks', 'id' => 2, 'row' => 2, 'check' => 'hash'],
