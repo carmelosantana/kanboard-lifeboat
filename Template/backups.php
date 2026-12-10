@@ -45,8 +45,7 @@
     <section data-slot="settings-section" data-own-actions>
         <header><h3><?= t('Create a backup') ?></h3></header>
         <form method="post" data-part="body" class="lifeboat-action" data-op="backup"
-              action="<?= $this->url->href('LifeboatController', 'create', ['plugin' => 'Lifeboat']) ?>"
-              data-status-url="<?= $this->url->href('LifeboatStatusController', 'status', ['plugin' => 'Lifeboat']) ?>">
+              action="<?= $this->url->href('LifeboatController', 'create', ['plugin' => 'Lifeboat']) ?>">
             <?= $this->form->csrf() ?>
             <div data-slot="setting" data-kind="toggle" data-width="sm">
                 <label for="form-include_files"><?= t('Include attachments') ?></label>
@@ -69,10 +68,12 @@
             <div class="form-actions">
                 <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Create backup')) ?></button>
             </div>
+            <?php // lifeboat.js reads the status URL from the step list, as on the restore's and the move's progress page. ?>
             <ol class="lifeboat-steps" hidden
+                data-status-url="<?= $this->url->href('LifeboatStatusController', 'status', ['plugin' => 'Lifeboat']) ?>"
                 data-msg-waiting="<?= $this->text->e(t('The server stopped waiting for an answer. Lifeboat is checking whether the backup is still running.')) ?>"
                 data-msg-stopped="<?= $this->text->e(t('The backup stopped before it finished, most likely ended by the host (a time limit or memory). Nothing was kept. Run ./cli lifeboat:backup on the server instead.')) ?>"
-                data-msg-gone="<?= $this->text->e(t('This page lost contact with Kanboard. Refresh it in a few minutes to see whether the backup finished.')) ?>">
+                data-msg-gone="<?= $this->text->e(t('This page lost contact with Kanboard and is still trying. The backup may still be running: refresh the page in a few minutes to see whether it finished.')) ?>">
                 <li data-step="backup"><?= $this->text->e(t('Export, encrypt and store the archive')) ?></li>
             </ol>
             <p class="lifeboat-progress-message" hidden></p>
