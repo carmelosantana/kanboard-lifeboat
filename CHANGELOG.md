@@ -6,6 +6,11 @@
   "This page lost contact with Kanboard" a few seconds in, although the backup carried on and finished: the page
   looked for the status address on the step list, and the Backups page had it on the form, so it asked a wrong
   address and never got an answer it could read.
+- A failed status check no longer ends the following at once. A check that fails (a proxy's 502 or 504, a dropped
+  connection, no answer in 20 seconds) is tried again, each wait longer than the last. After three in a row the
+  Backups page says it lost contact, with the HTTP code when there is one, and keeps trying: it carries on when
+  Kanboard answers again and reloads when the backup is done. The restore and move progress pages try again too,
+  and still stop at once when the answer says the session has ended.
 
 ## 0.3.2 — 2026-12-09
 
