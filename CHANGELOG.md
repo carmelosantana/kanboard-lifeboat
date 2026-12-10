@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The Backups page follows a web backup to its end again. Since 0.3.2 every backup made from the page ended with
+  "This page lost contact with Kanboard" a few seconds in, although the backup carried on and finished: the page
+  looked for the status address on the step list, and the Backups page had it on the form, so it asked a wrong
+  address and never got an answer it could read.
+
 ## 0.3.2 — 2026-12-09
 
 - A backup no longer runs out of PHP's memory on a database with wide rows (long comments, large pages). Rows are

@@ -39,6 +39,9 @@ class BackupsUiTest extends LifeboatControllerCase
         foreach (['waiting', 'stopped', 'gone'] as $key) {
             $this->assertStringContainsString('data-msg-'.$key.'="', $out, 'the page words every way a backup can end');
         }
+        // lifeboat.js polls the URL on the step list itself. On the form it polled "null" and every backup ended with
+        // "lost contact".
+        $this->assertMatchesRegularExpression('/<ol class="lifeboat-steps"[^>]*\sdata-status-url="[^"]*(lifeboat\/status|LifeboatStatusController[^"]*action=status)[^"]*"/', $out);
         $this->assertStringNotContainsString('<script>', $out, 'no inline script (CSP)');
         $this->assertDoesNotMatchRegularExpression('/\son[a-z]+="/i', $out, 'no inline handlers (CSP)');
         // Form helpers pair labels with controls.
