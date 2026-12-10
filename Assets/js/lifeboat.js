@@ -110,7 +110,8 @@
                         onStop(progress.state);
                         return;
                     }
-                    idle = progress && body.run_active === false ? idle + 1 : 0;
+                    // No progress at all (its file could not be written) counts too, or the page would poll forever.
+                    idle = body.run_active === false ? idle + 1 : 0;
                     if (idle >= 2) {
                         // The run died (FPM timeout, fatal error, out of memory) and left its progress at running.
                         stopped = true;
