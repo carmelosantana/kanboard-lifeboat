@@ -12,7 +12,9 @@ use PDOStatement;
  *
  * Deletes the planned tables in reverse insert order, then inserts in insert order with explicit ids through
  * prepared multi-row INSERTs: 500 rows per statement, fewer for a wide table, so rows × columns stays within
- * MAX_PLACEHOLDERS (999 on SQLite before 3.32.0, whose SQLITE_MAX_VARIABLE_NUMBER default was that). Foreign
+ * MAX_PLACEHOLDERS (999 on SQLite before 3.32.0, whose SQLITE_MAX_VARIABLE_NUMBER default was that), and fewer
+ * again for large rows, so a statement carries about BATCH_BYTES of values: 500 rows of long text ran PHP out of
+ * memory at 128 MB and went past MySQL's max_allowed_packet (16 MB by default). Foreign
  * keys while the copy runs: SQLite defers them to COMMIT (PRAGMA defer_foreign_keys, inside the transaction);
  * MySQL turns them off (FOREIGN_KEY_CHECKS = 0) and adds NO_AUTO_VALUE_ON_ZERO so an id of 0 stays 0, both put back
  * in a finally (SQLite ends the pragma itself at COMMIT or ROLLBACK). Postgres has no switch for ordinary (non-deferrable) keys and relies on the insert order.
@@ -31,6 +33,8 @@ use PDOStatement;
 final class RowCopier
 {
     public const BATCH = 500;
+    /** A statement is sent once its rows hold about this much: well under MySQL's default max_allowed_packet. */
+    public const BATCH_BYTES = 4 * 1024 * 1024;
     /** Placeholders per statement: under SQLite's 32766 (3.32.0+) and the 65535 of MySQL and Postgres. */
     public const MAX_PLACEHOLDERS = 30000;
     private const OLD_SQLITE_PLACEHOLDERS = 999;
@@ -127,12 +131,15 @@ final class RowCopier
         $perBatch = max(1, min(self::BATCH, intdiv($this->maxPlaceholders(), count($columns))));
         $head = 'INSERT INTO '.$this->quote($table).' ('.implode(', ', array_map(fn (string $c) => $this->quote($c), $columns)).') VALUES ';
         $tuple = '('.implode(', ', array_fill(0, count($columns), '?')).')';
-        /** @var array<int, PDOStatement> $statements rows per statement => statement */
-        $statements = [];
+        /** @var ?PDOStatement $full the statement for a full batch, prepared once; a shorter one is prepared as needed */
+        $full = null;
         $batch = [];
-        $flush = function () use (&$batch, &$statements, $head, $tuple, $columns): void {
+        $bytes = 0;
+        $flush = function () use (&$batch, &$bytes, &$full, $perBatch, $head, $tuple, $columns): void {
             $n = count($batch);
-            $stmt = $statements[$n] ??= $this->target->prepare($head.implode(', ', array_fill(0, $n, $tuple)));
+            $stmt = $n === $perBatch
+                ? $full ??= $this->target->prepare($head.implode(', ', array_fill(0, $n, $tuple)))
+                : $this->target->prepare($head.implode(', ', array_fill(0, $n, $tuple)));
             $i = 1;
             foreach ($batch as $row) {
                 foreach ($columns as $column) {
@@ -149,10 +156,14 @@ final class RowCopier
             }
             $stmt->execute();
             $batch = [];
+            $bytes = 0;
         };
         foreach ($rows as $row) {
             $batch[] = $row;
-            if (count($batch) === $perBatch) {
+            foreach ($row as $value) {
+                $bytes += is_string($value) ? strlen($value) : 8;
+            }
+            if (count($batch) === $perBatch || $bytes >= self::BATCH_BYTES) {
                 $flush();
             }
         }

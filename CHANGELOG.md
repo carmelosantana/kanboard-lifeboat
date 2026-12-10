@@ -6,6 +6,9 @@
   "This page lost contact with Kanboard" a few seconds in, although the backup carried on and finished: the page
   looked for the status address on the step list, and the Backups page had it on the form, so it asked a wrong
   address and never got an answer it could read.
+- A restore no longer runs out of PHP's memory, or past MySQL's `max_allowed_packet`, on tables with large rows
+  (long comments, activity, pages). Rows are inserted about 4 MB at a time instead of 500 rows at a time; a
+  restore of a production archive died at the 128 MB limit and then at the 16 MB packet limit.
 - A failed status check no longer ends the following at once. A check that fails (a proxy's 502 or 504, a dropped
   connection, no answer in 20 seconds) is tried again, each wait longer than the last. After three in a row the
   Backups page says it lost contact, with the HTTP code when there is one, and keeps trying: it carries on when
