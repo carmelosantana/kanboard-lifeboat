@@ -12,7 +12,7 @@ class PluginVersionTest extends Base
         $json = json_decode(file_get_contents(__DIR__.'/../plugin.json'), true);
         $plugin = new Plugin($this->container);
 
-        $this->assertSame('0.3.2', $json['version']);
+        $this->assertSame('0.3.3', $json['version']);
         $this->assertSame($json['version'], $plugin->getPluginVersion());
         $this->assertSame('Lifeboat', $json['name']);
         $this->assertSame($json['name'], $plugin->getPluginName());

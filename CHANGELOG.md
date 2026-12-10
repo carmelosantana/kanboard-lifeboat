@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 — 2026-12-10
 
 - The Backups page follows a web backup to its end again. Since 0.3.2 every backup made from the page ended with
   "This page lost contact with Kanboard" a few seconds in, although the backup carried on and finished: the page
