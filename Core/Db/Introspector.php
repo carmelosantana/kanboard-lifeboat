@@ -26,15 +26,59 @@ final class Introspector
         $this->driver = Connection::driver($pdo);
     }
 
-    /** @return string[] base tables, sorted, without SQLite's internal sqlite_% tables */
+    /**
+     * @return string[] base tables, sorted, without SQLite's internal sqlite_% tables, its virtual tables and the
+     *                  shadow tables those keep
+     */
     public function tables(): array
     {
+        if ($this->driver === 'sqlite') {
+            $tables = $this->sqliteBaseTables();
+            sort($tables, SORT_STRING);
+
+            return $tables;
+        }
         $tables = $this->column(match ($this->driver) {
-            'sqlite' => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
             'mysql' => "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
             'postgres' => "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
         });
         sort($tables, SORT_STRING);
+
+        return $tables;
+    }
+
+    /**
+     * sqlite_master lists a virtual table (a full-text index, say) and the shadow tables its module keeps as
+     * type 'table'. Neither is a base table, as MySQL's and Postgres's catalogs mean it: the virtual table has no
+     * rows of its own, and a shadow table holds the module's binary pages, which are not text and which the
+     * owning plugin's triggers write again from the real rows.
+     *
+     * @return string[]
+     */
+    private function sqliteBaseTables(): array
+    {
+        $rows = $this->rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'");
+        $virtual = [];
+        foreach ($rows as $row) {
+            if (preg_match('/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i', (string) $row['sql']) === 1) {
+                $virtual[(string) $row['name']] = true;
+            }
+        }
+        if ($virtual === []) {
+            return array_map('strval', array_column($rows, 'name'));
+        }
+
+        // The names the built-in modules give their shadow tables: FTS5, FTS3/4 and R*Tree.
+        $suffixes = ['data', 'idx', 'content', 'docsize', 'config', 'segments', 'segdir', 'stat', 'node', 'rowid', 'parent'];
+        $tables = [];
+        foreach ($rows as $row) {
+            $name = (string) $row['name'];
+            $cut = strrpos($name, '_');
+            $shadow = $cut !== false && isset($virtual[substr($name, 0, $cut)]) && in_array(substr($name, $cut + 1), $suffixes, true);
+            if (!isset($virtual[$name]) && !$shadow) {
+                $tables[] = $name;
+            }
+        }
 
         return $tables;
     }

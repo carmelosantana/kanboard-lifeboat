@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 — 2026-12-11
+
+- Backups failed when a plugin had a SQLite full-text index (Primer, AgentChat): the index's shadow tables are no longer treated as data.
+- A failed backup names the table and row instead of pointing at a restore archive.
+- Settings entries read **Lifeboat · Backups**, **Lifeboat · Restore** and so on.
+- Removed a PHP 8.5 deprecation (`curl_close`).
+
 ## 0.3.3 — 2026-12-10
 
 - The Backups page follows a web backup to its end again. Since 0.3.2 every backup made from the page ended with

@@ -82,7 +82,7 @@ class ExposureCheck extends Base
         ]);
         $ok = curl_exec($ch) !== false || curl_errno($ch) === CURLE_WRITE_ERROR;
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
+        unset($ch); // curl_close() is deprecated in PHP 8.5; dropping the handle frees it.
         if (!$ok || $status === 0) {
             return self::UNKNOWN;
         }

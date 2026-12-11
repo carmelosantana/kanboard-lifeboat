@@ -101,6 +101,24 @@ class IntrospectorTest extends TestCase
         $this->assertTrue((new Introspector(self::memory()))->isEmpty());
     }
 
+    public function testVirtualTablesAndTheirShadowTablesAreNotBaseTables(): void
+    {
+        // A full-text index: sqlite_master lists primer_fts and its five shadow tables as type 'table'. The shadow
+        // tables hold binary pages, which no archive can carry as text; the real rows live in docs.
+        $pdo = self::memory(
+            'CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)',
+            'CREATE VIRTUAL TABLE docs_fts USING fts5(body)',
+            'CREATE TABLE docs_fts_notes (id INTEGER PRIMARY KEY)',
+            'CREATE TABLE plain_data (id INTEGER PRIMARY KEY)',
+            "INSERT INTO docs_fts (rowid, body) VALUES (1, 'release checklist')"
+        );
+        $listed = $pdo->query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")->fetchAll(PDO::FETCH_COLUMN);
+        $this->assertContains('docs_fts_data', $listed);
+
+        // A table that only shares the prefix, and one that only shares a shadow suffix, are still base tables.
+        $this->assertSame(['docs', 'docs_fts_notes', 'plain_data'], (new Introspector($pdo))->tables());
+    }
+
     public function testTableInfoOnSqlite(): void
     {
         $introspector = new Introspector(self::memory(

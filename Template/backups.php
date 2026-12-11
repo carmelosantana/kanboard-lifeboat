@@ -26,6 +26,11 @@
             <p class="alert lifeboat-note">
                 <?= $this->text->e(t('Set the application URL in the application settings so Lifeboat can check that the web server does not serve its archives.')) ?>
             </p>
+            <?php elseif ($exposureState === 'none'): ?>
+            <?php // Application URL set, nothing to probe yet: say so instead of leaving the section empty. ?>
+            <p class="lifeboat-note"><?= $this->text->e(t('Once there is a backup, Lifeboat checks that the web server does not serve the archive directory.')) ?></p>
+            <?php elseif ($exposureState === 'not_served'): ?>
+            <p class="lifeboat-note"><?= $this->text->e(t('The web server does not serve the archive directory.')) ?></p>
             <?php endif ?>
             <?php if ($exposureState !== 'none'): ?>
             <form method="post" class="lifeboat-exposure-check" action="<?= $this->url->href('LifeboatController', 'exposure', ['plugin' => 'Lifeboat']) ?>">
@@ -80,11 +85,12 @@
         </form>
     </section>
 
-    <section data-slot="settings-section" data-own-actions data-tone="danger">
+    <?php // The danger tone marks the sensitive files and their delete action, so an empty list stays plain. ?>
+    <section data-slot="settings-section" data-own-actions<?= empty($archives) ? '' : ' data-tone="danger"' ?>>
         <header><h3><?= t('Archives') ?></h3></header>
         <div data-part="body">
             <?php if (empty($archives)): ?>
-            <p class="alert"><?= $this->text->e(t('No backups yet.')) ?></p>
+            <p class="lifeboat-note"><?= $this->text->e(t('No backups yet.')) ?></p>
             <?php else: ?>
             <p class="lifeboat-sensitive"><?= $this->text->e(t('A backup contains password hashes, 2FA secrets and API tokens. Keep a downloaded copy as safe as the database itself.')) ?></p>
             <div data-slot="record-list" class="lifeboat-archives">

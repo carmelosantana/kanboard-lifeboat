@@ -191,4 +191,20 @@ class ErrorTextTest extends LifeboatTestCase
         $this->assertSame(['Agents'], ErrorText::details(new LifeboatException('archive_invalid', ['reason' => 'plugin require', 'plugin' => 'Agents'])));
         $this->assertSame([], ErrorText::details(new LifeboatException('archive_invalid', ['reason' => 'unexpected statement', 'plugin' => '../x'])));
     }
+
+    public function testABackupThatMeetsInvalidUtf8NamesTheRowInsteadOfAnArchiveAndAPreflight(): void
+    {
+        $text = ErrorText::of(new LifeboatException('invalid_utf8', ['table' => 'tasks', 'row' => 2]), 'backup');
+        $this->assertStringContainsString('current database', $text);
+        $this->assertStringContainsString('table tasks, row 2', $text);
+        $this->assertStringNotContainsString('pre-flight', $text);
+        $this->assertStringNotContainsString('archive', $text);
+
+        $unnamed = ErrorText::of(new LifeboatException('invalid_utf8', ['table' => 'bad name', 'row' => 2]), 'backup');
+        $this->assertStringNotContainsString('bad name', $unnamed);
+        $this->assertStringContainsString('No backup was made.', $unnamed);
+
+        // Every other backup refusal keeps its shared wording.
+        $this->assertSame(ErrorText::code('lease_held'), ErrorText::of(new LifeboatException('lease_held'), 'backup'));
+    }
 }
