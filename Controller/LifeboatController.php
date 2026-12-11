@@ -123,7 +123,7 @@ class LifeboatController extends BaseController
                 $this->flash->success(t('Backup created.'));
             }
         } catch (\Throwable $e) {
-            $message = ErrorText::of($e);
+            $message = ErrorText::of($e, 'backup');
             if ($started) {
                 $this->track(fn (Progress $p) => $p->finish('backup', 'failed', $message));
             }

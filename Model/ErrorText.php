@@ -106,6 +106,15 @@ final class ErrorText
         if (($context['op'] ?? null) === 'move' && ($move = self::moveCode($code, $context)) !== null) {
             return $move;
         }
+        if (($context['op'] ?? null) === 'backup' && $code === 'invalid_utf8') {
+            // A backup reads the live database: there is no archive and no pre-flight to point at, only the row.
+            $table = is_string($context['table'] ?? null) && preg_match('/^[A-Za-z][A-Za-z0-9_]{0,63}$/D', $context['table']) === 1
+                ? $context['table'] : null;
+
+            return $table !== null && is_int($context['row'] ?? null)
+                ? e('A text value in the current database is not valid UTF-8, so it cannot be backed up as it is: table %s, row %d in read order. No backup was made.', $table, $context['row'])
+                : e('A text value in the current database is not valid UTF-8, so it cannot be backed up as it is. No backup was made.');
+        }
 
         return match ($code) {
             'archive_invalid' => match (true) {
