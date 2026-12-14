@@ -2,6 +2,7 @@
 require_once __DIR__.'/support/LifeboatTestCase.php';
 
 use Base32\Base32;
+use Kanboard\Core\Security\Totp;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
 use Otp\GoogleAuthenticator;
@@ -35,11 +36,21 @@ class ReauthTest extends LifeboatTestCase
 
     private static function totpCode(string $secret, int $offset = 0): string
     {
+        if (class_exists(Totp::class)) {
+            $totp = new Totp();
+
+            return $totp->hotp($totp->base32Decode($secret), intdiv(time(), Totp::PERIOD) + $offset);
+        }
+
         return (new Otp())->totp(Base32::decode($secret), intdiv(time(), 30) + $offset);
     }
 
     private static function totpSecret(): string
     {
+        if (class_exists(Totp::class)) {
+            return (new Totp())->generateSecret();
+        }
+
         return GoogleAuthenticator::generateRandom();
     }
 
