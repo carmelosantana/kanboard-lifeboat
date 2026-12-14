@@ -1,9 +1,11 @@
 <?php
 require_once __DIR__.'/support/LifeboatTestCase.php';
 
-use Kanboard\Core\Security\Totp;
+use Base32\Base32;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
+use Otp\GoogleAuthenticator;
+use Otp\Otp;
 
 /**
  * Re-auth before the high-impact actions (spec Decisions 2 and 15): the local password, else a current 2FA code
@@ -33,14 +35,12 @@ class ReauthTest extends LifeboatTestCase
 
     private static function totpCode(string $secret, int $offset = 0): string
     {
-        $totp = new Totp();
-
-        return $totp->hotp($totp->base32Decode($secret), intdiv(time(), Totp::PERIOD) + $offset);
+        return (new Otp())->totp(Base32::decode($secret), intdiv(time(), 30) + $offset);
     }
 
     private static function totpSecret(): string
     {
-        return (new Totp())->generateSecret();
+        return GoogleAuthenticator::generateRandom();
     }
 
     private static function assertReauthRequired(callable $fn, string $message = ''): void
