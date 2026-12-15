@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.5 — 2026-12-15
+
+- Run re-authentication tests with both the legacy OTP library and Kanboard’s built-in TOTP helper.
+
 ## 0.3.4 — 2026-12-11
 
 - Backups failed when a plugin had a SQLite full-text index (Primer, AgentChat): the index's shadow tables are no longer treated as data.
