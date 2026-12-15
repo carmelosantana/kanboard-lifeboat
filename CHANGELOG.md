@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.3.5 — 2026-12-14
+## 0.3.5 — 2026-12-15
 
-- Restore the re-authentication test suite on Kanboard 1.2.58, which replaced its internal TOTP helper.
+- Run re-authentication tests with both the legacy OTP library and Kanboard’s built-in TOTP helper.
 
 ## 0.3.4 — 2026-12-11
 
