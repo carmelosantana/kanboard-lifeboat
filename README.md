@@ -391,6 +391,7 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 From the plugin harness:
 
 - `./testing/run-plugin-tests.sh Lifeboat` runs the unit tests.
+- `Test/e2e/mcp.sh <McpServer checkout>`, from this repository, runs every MCP action on a throwaway Kanboard.
 - `bash testing/lifeboat/engine-tests.sh all` runs the engine tests on SQLite, MariaDB and Postgres.
 - `bash testing/lifeboat/e2e.sh phase1` runs backup and restore end to end on each engine.
 - `bash testing/lifeboat/e2e.sh phase2` moves each of the three dev Kanboards to the other two engines (all six
