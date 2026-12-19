@@ -1,0 +1,42 @@
+{
+    "plugin": "Lifeboat",
+    "version": "0.4.0",
+    "tools": [
+        {
+            "name": "lifeboat_backups",
+            "title": "Lifeboat backups",
+            "description": "Read the Lifeboat backups of this Kanboard: stats, the list of backups, the status of a backup or restore check, and a link for restoring one. Use it to see whether a recent backup exists and how a run from lifeboat_run ended. App admins only. A person restores a backup on the linked page. It never returns backup contents, keys or file locations.",
+            "profiles": ["admin"],
+            "readTokens": true,
+            "annotations": {"readOnlyHint": true},
+            "argumentSchemas": {
+                "backup_id": {"type": "integer", "minimum": 1, "description": "The id from list."},
+                "run_id": {"type": "string", "maxLength": 16, "description": "The id lifeboat_run returned. Leave it out for the latest run of each operation."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Backups per page. Defaults to 20."},
+                "offset": {"type": "integer", "minimum": 0, "description": "The next_offset of the page before."}
+            },
+            "actions": [
+                {"name": "stats", "handler": "backupStats", "params": {"required": [], "optional": []}, "errors": []},
+                {"name": "list", "handler": "listBackups", "params": {"required": [], "optional": ["limit", "offset"]}, "errors": []},
+                {"name": "status", "handler": "runStatus", "params": {"required": [], "optional": ["run_id"]}, "errors": []},
+                {"name": "restore_link", "handler": "restoreLink", "params": {"required": ["backup_id"], "optional": []}, "errors": []}
+            ]
+        },
+        {
+            "name": "lifeboat_run",
+            "title": "Lifeboat backup and restore check",
+            "description": "Create an encrypted Lifeboat backup of the whole Kanboard, or check that a backup would restore here without changing any data. Both return a run_id at once: ask lifeboat_backups for its status about every 10 seconds. One run at a time, app admins only. The newest 3 backups made by agents are kept, apart from the backups people make. Restoring is done by a person, through restore_link.",
+            "profiles": ["admin"],
+            "annotations": {"readOnlyHint": false},
+            "argumentSchemas": {
+                "include_files": {"type": "boolean", "description": "Include attachments. Defaults to true."},
+                "backup_id": {"type": "integer", "minimum": 1, "description": "The id from lifeboat_backups list. Not for a backup made with a passphrase."}
+            },
+            "actions": [
+                {"name": "create_backup", "handler": "createBackup", "params": {"required": [], "optional": ["include_files"]}, "errors": []},
+                {"name": "check_restore", "handler": "checkRestore", "params": {"required": ["backup_id"], "optional": []}, "errors": []}
+            ]
+        }
+    ],
+    "errors": {}
+}
