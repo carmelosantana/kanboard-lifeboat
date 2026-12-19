@@ -43,6 +43,13 @@ class LifeboatTestEnvironment extends Environment
         return $this->finishesEarly;
     }
 
+    public int $finished = 0;
+
+    public function finishResponse(): void
+    {
+        $this->finished++;
+    }
+
     public function dataDir(): string
     {
         return $this->data ?? parent::dataDir();

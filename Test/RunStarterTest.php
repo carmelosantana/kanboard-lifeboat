@@ -26,8 +26,10 @@ class RunStarterTest extends LifeboatMcpCase
         $this->assertTrue($this->busy());
         $this->assertSame('running', $this->mcp('runStatus', ['run_id' => $answer['run_id']])['state']);
 
+        $this->assertSame(0, $this->container['lifeboatEnv']->finished);
         $this->finishRequest();
 
+        $this->assertSame(1, $this->container['lifeboatEnv']->finished, 'LiteSpeed clients must not wait for the run');
         $this->assertFalse($this->busy());
         $done = $this->mcp('runStatus', ['run_id' => $answer['run_id']]);
         $row = $this->archiveRows()[0];

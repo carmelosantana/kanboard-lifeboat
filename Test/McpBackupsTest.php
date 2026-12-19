@@ -81,6 +81,7 @@ class McpBackupsTest extends LifeboatMcpCase
         ], $item);
     }
 
+    // Kills: a failure hidden by a later success, a missing file or a running run not reported, or a wrong pool size.
     public function testStats(): void
     {
         $empty = $this->mcp('backupStats');
@@ -123,6 +124,7 @@ class McpBackupsTest extends LifeboatMcpCase
         $this->assertStringContainsString('./cli lifeboat:restore '.$id, $link['cli']);
     }
 
+    // Kills: a link that promises a web restore where the admin turned it off.
     public function testRestoreLinkHonoursTheWebRestoreSwitch(): void
     {
         $id = $this->backup();

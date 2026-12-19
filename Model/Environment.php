@@ -64,6 +64,16 @@ class Environment extends Base
         return function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request');
     }
 
+    /** Ends the HTTP response the client is waiting for; the PHP process carries on. A second call does nothing. */
+    public function finishResponse(): void
+    {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        }
+    }
+
     /**
      * LIFEBOAT_KEY from the environment; unset and the empty string both mean "no env key" (null), so the key
      * file is used. Any other value goes to KeyStore as is, which refuses a malformed one (key_missing).

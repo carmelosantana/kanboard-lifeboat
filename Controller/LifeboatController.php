@@ -631,11 +631,7 @@ class LifeboatController extends BaseController
     /** Ends the HTTP response the client is waiting for; the PHP process carries on. */
     protected function finishResponse(): void
     {
-        if (function_exists('fastcgi_finish_request')) {
-            fastcgi_finish_request();
-        } elseif (function_exists('litespeed_finish_request')) {
-            litespeed_finish_request();
-        }
+        $this->container['lifeboatEnv']->finishResponse();
     }
 
     /** Writes the PHP session now and ends it: a run that carries on after the response never writes it again. */

@@ -60,6 +60,8 @@ class RunStarter extends Base
     private function work(string $op, callable $work, string $run, $lock): void
     {
         try {
+            // McpServer has ended the response on PHP-FPM; on LiteSpeed it only flushed it.
+            $this->container['lifeboatEnv']->finishResponse();
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
