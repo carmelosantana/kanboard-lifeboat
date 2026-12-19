@@ -429,4 +429,24 @@ class RestoreUiTest extends LifeboatControllerCase
         [$status] = $this->ui('upload', [], [], [], ['CONTENT_LENGTH' => '10']);
         $this->assertSame(403, $status);
     }
+
+    // Kills: the link an agent returns opening the page with nothing (or something unchecked) selected, or a GET that
+    // starts anything.
+    public function testRestorePagePreselectsAnArchiveFromTheLink(): void
+    {
+        $id = $this->backup();
+        $other = $this->backup();
+        $before = count($this->logRows());
+        [$status, , $out] = $this->ui('restore', ['source' => 'a'.$id]);
+        $this->assertSame(200, $status);
+        $this->assertMatchesRegularExpression('/value="a'.$id.'" checked/', $out);
+        $this->assertDoesNotMatchRegularExpression('/value="a'.$other.'" checked/', $out);
+        foreach (['a'.($other + 1), 'a0', '"><script>', (string) $id, 'i'.str_repeat('0', 64)] as $bad) {
+            [, , $out] = $this->ui('restore', ['source' => $bad]);
+            $this->assertStringNotContainsString(' checked', $out, $bad);
+            $this->assertStringNotContainsString('<script>', $out);
+        }
+        $this->assertCount($before, $this->logRows());
+        $this->assertNull($this->container['lifeboatProgress']->read('restore'));
+    }
 }

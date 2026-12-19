@@ -36,6 +36,12 @@ class LifeboatTestEnvironment extends Environment
     public ?string $data = null;
     public ?string $dbFile = null;
     public ?string $pluginsPath = null;
+    public bool $finishesEarly = true;
+
+    public function canFinishEarly(): bool
+    {
+        return $this->finishesEarly;
+    }
 
     public function dataDir(): string
     {

@@ -284,4 +284,25 @@ class ExposureCheckTest extends LifeboatControllerCase
         [, , $out] = $this->ui('backups');
         $this->assertStringContainsString('application URL did not answer', $out);
     }
+
+    // Kills: a cached read that probes or stores when the answer is stale or missing.
+    public function testCachedNeverAsksAndNeverStores(): void
+    {
+        $this->container['configModel']->save(['application_url' => 'https://kb.example.test/']);
+        $this->container['memoryCache']->flush();
+        $this->assertSame(['state' => ExposureCheck::NONE, 'checked_at' => null], $this->exposure->cached());
+        $this->backup();
+        $this->container['db']->table('lifeboat_settings')->remove();
+        $this->exposure->probes = [];
+        $this->assertSame(['state' => ExposureCheck::UNKNOWN, 'checked_at' => null], $this->exposure->cached());
+        $this->assertSame(0, $this->container['db']->table('lifeboat_settings')->count());
+        $this->exposure->state = ExposureCheck::SERVED;
+        $this->exposure->status(true);
+        $stored = json_decode($this->container['lifeboatSettings']->get('exposure', ''), true);
+        $stored['checked_at'] = 1795000000; // long stale
+        $this->container['lifeboatSettings']->set('exposure', json_encode($stored));
+        $this->exposure->probes = [];
+        $this->assertSame(['state' => ExposureCheck::SERVED, 'checked_at' => 1795000000], $this->exposure->cached());
+        $this->assertSame([], $this->exposure->probes);
+    }
 }

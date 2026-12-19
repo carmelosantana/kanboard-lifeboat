@@ -1,6 +1,7 @@
 <?php
 namespace Kanboard\Plugin\Lifeboat\Console;
 
+use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -40,22 +41,19 @@ class BackupCommand extends BaseCommand
                 return self::EXIT_REFUSED;
             }
         }
-        $includeFiles = !$input->getOption('no-files');
-        $filesDir = $this->container['lifeboatEnv']->filesDir();
-        if ($includeFiles && !is_dir($filesDir)) {
-            try {
-                $referenced = $this->referencesFiles();
-            } catch (\Throwable $e) {
-                return self::fail($output, $e, self::EXIT_FAILED);
-            }
-            if ($referenced) {
-                // The database names attachments but their directory is gone: a backup without them would lose data.
-                self::stderr($output)->writeln(sprintf('Refused: the database references attachments, but the attachments directory (FILES_DIR: %s) does not exist. Fix FILES_DIR, or back up the database alone with --no-files. Nothing was changed.', self::text($filesDir)));
+        $wanted = !$input->getOption('no-files');
+        try {
+            $includeFiles = $this->container['lifeboatBackup']->withAttachments($wanted);
+        } catch (LifeboatException) {
+            // The database names attachments but their directory is gone: a backup without them would lose data.
+            self::stderr($output)->writeln(sprintf('Refused: the database references attachments, but the attachments directory (FILES_DIR: %s) does not exist. Fix FILES_DIR, or back up the database alone with --no-files. Nothing was changed.', self::text($this->container['lifeboatEnv']->filesDir())));
 
-                return self::EXIT_REFUSED;
-            }
+            return self::EXIT_REFUSED;
+        } catch (\Throwable $e) {
+            return self::fail($output, $e, self::EXIT_FAILED);
+        }
+        if ($wanted && !$includeFiles) {
             // Kanboard creates data/files on the first upload; until then there is nothing to include.
-            $includeFiles = false;
             self::stderr($output)->writeln('No attachments directory (data/files) yet: database only.');
         }
         try {
@@ -68,15 +66,5 @@ class BackupCommand extends BaseCommand
         $output->writeln(sprintf('archive %d %s %d', $id, $row['filename'], (int) $row['size']));
 
         return 0;
-    }
-
-    /** True when any task or project file row, or any user avatar, names a file under FILES_DIR. */
-    private function referencesFiles(): bool
-    {
-        $db = $this->container['db'];
-
-        return $db->table('task_has_files')->exists()
-            || $db->table('project_has_files')->exists()
-            || $db->table('users')->neq('avatar_path', '')->notNull('avatar_path')->exists();
     }
 }

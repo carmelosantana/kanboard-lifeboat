@@ -103,8 +103,7 @@ class LifeboatController extends BaseController
         $sent = false;
         try {
             $this->container['lifeboatBackup']->create(
-                // As the restore's safety backup does: no files directory yet means no attachments to include.
-                $this->rawString('include_files') === '1' && is_dir($this->container['lifeboatEnv']->filesDir()),
+                $this->container['lifeboatBackup']->withAttachments($this->rawString('include_files') === '1'),
                 $passphrase === '' ? null : $passphrase,
                 'manual',
                 $this->userId(),
@@ -239,7 +238,9 @@ class LifeboatController extends BaseController
     public function restore(): void
     {
         $this->requireAdmin();
-        $this->renderRestore();
+        // A link to one archive (restore_link over MCP) opens the page with it selected, nothing more.
+        $source = $this->request->getStringParam('source');
+        $this->renderRestore(preg_match(self::ARCHIVE_REF, $source) && $this->resolveSource($source) !== null ? ['source' => $source] : []);
     }
 
     /** Stores an uploaded archive in import/ under a generated name; only an encrypted (LBX1) file is kept. */
@@ -621,14 +622,10 @@ class LifeboatController extends BaseController
 
     // --- Seams (tests replace them) --------------------------------------------------------------------------
 
-    /**
-     * True when this SAPI can end the HTTP response while PHP carries on (PHP-FPM, LiteSpeed). Elsewhere
-     * (mod_php with mod_deflate, zlib.output_compression, a buffering proxy) no flush is sure to reach the browser
-     * before the restore ends, so web restore is refused (ruling R28).
-     */
+    /** Environment::canFinishEarly(): without it web restore is refused (ruling R28). */
     protected function canFinishEarly(): bool
     {
-        return function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request');
+        return $this->container['lifeboatEnv']->canFinishEarly();
     }
 
     /** Ends the HTTP response the client is waiting for; the PHP process carries on. */

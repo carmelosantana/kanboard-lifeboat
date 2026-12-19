@@ -30,29 +30,64 @@ class ExposureCheck extends Base
     /** @return array{state: string, checked_at: ?int} */
     public function status(bool $force = false): array
     {
-        $url = self::base((string) $this->configModel->get('application_url'));
-        $newest = $this->container['lifeboatArchives']->all()[0]['filename'] ?? null;
-        if ($url === null || !is_string($newest) || !preg_match(ArchiveModel::NAME_REGEX, $newest)) {
+        $subject = $this->subject();
+        if ($subject === null) {
             return ['state' => self::NONE, 'checked_at' => null];
         }
-        $key = hash('sha256', $url."\n".$newest);
-        $settings = $this->settings();
-        $cached = json_decode($settings->get(SettingsModel::EXPOSURE, '{}'), true);
-        if (!$force && is_array($cached) && ($cached['key'] ?? null) === $key
-            && in_array($cached['state'] ?? null, [self::SERVED, self::NOT_SERVED, self::UNKNOWN], true)
-            && (int) ($cached['checked_at'] ?? 0) > time() - self::TTL) {
-            return ['state' => $cached['state'], 'checked_at' => (int) $cached['checked_at']];
+        [$url, $newest, $key] = $subject;
+        $cached = $this->stored($key);
+        if (!$force && $cached !== null && $cached['checked_at'] > time() - self::TTL) {
+            return $cached;
         }
 
         $state = $this->probe($url, $newest);
         $now = time();
         try {
-            $settings->set(SettingsModel::EXPOSURE, json_encode(['key' => $key, 'state' => $state, 'checked_at' => $now]));
+            $this->settings()->set(SettingsModel::EXPOSURE, json_encode(['key' => $key, 'state' => $state, 'checked_at' => $now]));
         } catch (\Throwable) {
             // An uncached answer is still an answer.
         }
 
         return ['state' => $state, 'checked_at' => $now];
+    }
+
+    /**
+     * The last answer about the newest archive, however old (UNKNOWN when there is none): asks nothing, stores nothing.
+     *
+     * @return array{state: string, checked_at: ?int}
+     */
+    public function cached(): array
+    {
+        $subject = $this->subject();
+        if ($subject === null) {
+            return ['state' => self::NONE, 'checked_at' => null];
+        }
+
+        return $this->stored($subject[2]) ?? ['state' => self::UNKNOWN, 'checked_at' => null];
+    }
+
+    /** @return ?array{0: string, 1: string, 2: string} the application URL, the newest archive's name, the cache key */
+    private function subject(): ?array
+    {
+        $url = self::base((string) $this->configModel->get('application_url'));
+        $newest = $this->container['lifeboatArchives']->page(1)[0]['filename'] ?? null;
+        if ($url === null || !is_string($newest) || !preg_match(ArchiveModel::NAME_REGEX, $newest)) {
+            return null;
+        }
+
+        return [$url, $newest, hash('sha256', $url."\n".$newest)];
+    }
+
+    /** @return ?array{state: string, checked_at: int} the stored answer for $key */
+    private function stored(string $key): ?array
+    {
+        $cached = json_decode($this->settings()->get(SettingsModel::EXPOSURE, '{}'), true);
+        if (!is_array($cached) || ($cached['key'] ?? null) !== $key
+            || !in_array($cached['state'] ?? null, [self::SERVED, self::NOT_SERVED, self::UNKNOWN], true)) {
+            return null;
+        }
+
+        return ['state' => $cached['state'], 'checked_at' => (int) ($cached['checked_at'] ?? 0)];
     }
 
     public function probe(string $applicationUrl, string $filename): string

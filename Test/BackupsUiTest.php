@@ -343,7 +343,7 @@ class BackupsUiTest extends LifeboatControllerCase
 
     public function testProgressOpsAreFixed(): void
     {
-        $this->assertSame(['backup', 'restore', 'move'], Progress::OPS);
+        $this->assertSame(['backup', 'restore', 'move', 'check'], Progress::OPS);
         // A move's failure keeps its target state (Task 19), and nothing but the known keys and plain tokens.
         $progress = $this->container['lifeboatProgress'];
         $progress->start('move', ['target']);
@@ -400,5 +400,43 @@ class BackupsUiTest extends LifeboatControllerCase
         [, , $out] = $this->call(LifeboatStatusController::class, 'status');
         $this->assertStringNotContainsString('&#039;', $out);
         $this->assertStringNotContainsString('&amp;', $out);
+    }
+
+    // Plan refactor 8. Kills: the web quietly making a database-only backup while the database names attachments whose
+    // directory is gone.
+    public function testCreateRefusesWhenReferencedAttachmentsAreGone(): void
+    {
+        $this->container['lifeboatEnv']->files = $this->base.'/gone';
+        $this->container['projectModel']->create(['name' => 'P']);
+        $this->container['taskCreationModel']->create(['title' => 'T', 'project_id' => 1]);
+        $this->assertTrue($this->container['db']->table('task_has_files')->insert(['name' => 'a.txt', 'path' => 'tasks/1/x', 'task_id' => 1]));
+        $this->ui('create', [], ['csrf_token' => $this->csrf(), 'include_files' => '1']);
+        $this->assertSame([], $this->archiveRows());
+        $this->assertStringContainsString('attachments directory', json_encode($this->flash()));
+        $this->ui('create', [], ['csrf_token' => $this->csrf()]);
+        $this->assertCount(1, $this->archiveRows(), 'a database-only backup is still there for the asking');
+    }
+
+    // Kills: a progress read that creates or chmods directories (the MCP reads must write nothing).
+    public function testReadingProgressCreatesNothing(): void
+    {
+        $this->assertSame(array_fill_keys(Progress::OPS, null), $this->container['lifeboatProgress']->all());
+        $this->assertFileDoesNotExist($this->root);
+    }
+
+    // Kills: a result field written without its allow-list (a worded code, a path) or lost on the way to disk.
+    public function testProgressKeepsTheRunIdAndItsResult(): void
+    {
+        $progress = $this->container['lifeboatProgress'];
+        $progress->start('check', ['check'], '0123456789abcdef');
+        $this->assertSame('0123456789abcdef', $progress->read('check')['run_id']);
+        $progress->finish('check', 'failed', result: ['code' => 'disk_space', 'backup_id' => 7, 'report' => ['restorable' => false], 'path' => '/srv/secret']);
+        $data = $progress->read('check');
+        $this->assertSame(['disk_space', 7, ['restorable' => false]], [$data['code'], $data['backup_id'], $data['report']]);
+        $this->assertArrayNotHasKey('path', $data);
+        $progress->finish('check', 'failed', result: ['code' => 'No such file: /srv/x']);
+        $this->assertStringNotContainsString('/srv/x', (string) file_get_contents($this->root.'/progress/check.json'));
+        $this->expectException(\InvalidArgumentException::class);
+        $progress->start('check', ['check'], '../../etc');
     }
 }

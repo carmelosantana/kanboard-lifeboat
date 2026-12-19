@@ -46,6 +46,22 @@ final class Paths
         return $this->dir('progress');
     }
 
+    /** The archives/, progress/ and run.lock paths alone, for a reader: nothing is created and no mode is changed. */
+    public function archivesPath(): string
+    {
+        return $this->root.'/archives';
+    }
+
+    public function progressPath(): string
+    {
+        return $this->root.'/progress';
+    }
+
+    public function runLockPath(): string
+    {
+        return $this->root.'/run.lock';
+    }
+
     /** The directory holding the instance key file (`key`): the root itself. */
     public function keyDir(): string
     {
@@ -74,7 +90,7 @@ final class Paths
     {
         self::directory($this->root, true);
 
-        return $this->root.'/run.lock';
+        return $this->runLockPath();
     }
 
     /** The flock that makes Reauth's failure count and its pending row one step (codex gate 2026-12-09). */

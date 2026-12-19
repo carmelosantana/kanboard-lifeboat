@@ -145,4 +145,27 @@ class LogModelTest extends LifeboatTestCase
         $this->expectException(\InvalidArgumentException::class);
         $settings->set('not_a_setting', 'x');
     }
+
+    // Kills: "last failure" answering the newest row whatever its outcome.
+    public function testLatestFiltersByOutcome(): void
+    {
+        $log = $this->container['lifeboatLog'];
+        $log->add('backup', 'fail', ['code' => 'disk_space'], 1);
+        $log->add('backup', 'ok', ['archive' => 3], 1);
+        $this->assertSame('ok', $log->latest('backup')['outcome']);
+        $this->assertSame('disk_space', $log->latest('backup', outcome: 'fail')['detail']['code']);
+        $this->assertNull($log->latest('restore', outcome: 'fail'));
+    }
+
+    // Kills: a run looked up by anything but its exact id, or beyond the newest 200 rows.
+    public function testRunFindsItsRow(): void
+    {
+        $log = $this->container['lifeboatLog'];
+        $log->add('check', 'ok', ['run' => 'aaaaaaaaaaaaaaaa', 'archive' => 1], 1);
+        $log->add('backup', 'fail', ['run' => 'bbbbbbbbbbbbbbbb', 'code' => 'disk_space'], 1);
+        $this->assertSame('check', $log->run('aaaaaaaaaaaaaaaa')['action']);
+        $this->assertSame('disk_space', $log->run('bbbbbbbbbbbbbbbb')['detail']['code']);
+        $this->assertNull($log->run('cccccccccccccccc'));
+        $this->assertNull($log->run('%'));
+    }
 }

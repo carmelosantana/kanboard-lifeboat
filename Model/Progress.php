@@ -10,30 +10,38 @@ use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
  * It holds step ids, the current step, the state (running, done, failed), and on failure a message (already
  * worded, never a raw exception message) and the outcome keys `database` and `lease` (restore), `lease` and
  * `target` (a move's target state), and the rows a refusal names (`lines`: table, column, id). A finished move adds
- * how long it took (`seconds`), its single-precision columns (`lines`) and the columns it did not copy (`dropped`). Never a secret, a path, a host, a token or
- * the unlock code.
+ * how long it took (`seconds`), its single-precision columns (`lines`) and the columns it did not copy (`dropped`). A run an agent started (backup, or
+ * `check`, a restore pre-flight) also has its `run_id` and its result: `code`, `backup_id` and the check's bounded
+ * `report`. Never a secret, a path, a host, a token or the unlock code. Reading creates nothing.
  */
 final class Progress
 {
-    public const OPS = ['backup', 'restore', 'move'];
+    public const OPS = ['backup', 'restore', 'move', 'check'];
     public const STATES = ['running', 'done', 'failed'];
     private const DETAIL_KEYS = ['database', 'lease', 'target'];
     private const MAX_LINES = 60;
     private const STEP = '/^[a-z_]{1,32}$/D';
+    public const RUN_ID = '/^[0-9a-f]{16}$/D';
 
     public function __construct(private readonly Paths $paths)
     {
     }
 
-    /** @param list<string> $steps */
-    public function start(string $op, array $steps): void
+    /**
+     * @param list<string> $steps
+     * @param ?string $runId the id of a run an agent started
+     */
+    public function start(string $op, array $steps, ?string $runId = null): void
     {
         self::assertOp($op);
+        if ($runId !== null && !preg_match(self::RUN_ID, $runId)) {
+            throw new \InvalidArgumentException('Malformed run id');
+        }
         foreach ($steps as $step) {
             self::assertStep($step);
         }
         $now = time();
-        $this->write($op, ['op' => $op, 'steps' => array_values($steps), 'current' => $steps[0] ?? null, 'state' => 'running', 'started_at' => $now, 'updated_at' => $now]);
+        $this->write($op, ['op' => $op, 'steps' => array_values($steps), 'current' => $steps[0] ?? null, 'state' => 'running', 'started_at' => $now, 'updated_at' => $now] + ($runId === null ? [] : ['run_id' => $runId]));
     }
 
     public function step(string $op, string $step): void
@@ -54,8 +62,9 @@ final class Progress
      *     a finished move's single-precision columns, at most MAX_LINES of at most 200 characters each
      * @param ?int $seconds how long a finished run took
      * @param list<string> $dropped a finished move's columns not copied ("table: a, b"; ruling R35), as $lines
+     * @param array{code?: string, backup_id?: int, report?: array} $result what a run an agent started came to
      */
-    public function finish(string $op, string $state, ?string $message = null, array $detail = [], array $lines = [], ?int $seconds = null, array $dropped = []): void
+    public function finish(string $op, string $state, ?string $message = null, array $detail = [], array $lines = [], ?int $seconds = null, array $dropped = [], array $result = []): void
     {
         if (!in_array($state, self::STATES, true) || $state === 'running') {
             throw new \InvalidArgumentException('Unknown progress state');
@@ -82,13 +91,22 @@ final class Progress
         if ($seconds !== null) {
             $data['seconds'] = max(0, $seconds);
         }
+        if (is_string($result['code'] ?? null) && preg_match('/^[a-z_]{1,40}$/D', $result['code'])) {
+            $data['code'] = $result['code'];
+        }
+        if (is_int($result['backup_id'] ?? null)) {
+            $data['backup_id'] = $result['backup_id'];
+        }
+        if (is_array($result['report'] ?? null)) {
+            $data['report'] = $result['report'];
+        }
         $this->write($op, $data);
     }
 
     public function read(string $op): ?array
     {
         self::assertOp($op);
-        $path = $this->paths->progress().'/'.$op.'.json';
+        $path = $this->paths->progressPath().'/'.$op.'.json';
         if (is_link($path) || !is_file($path)) {
             return null;
         }

@@ -119,6 +119,7 @@ final class ErrorText
         return match ($code) {
             'archive_invalid' => match (true) {
                 in_array($context['where'] ?? null, ['lifeboat', 'tmp'], true) => e('Lifeboat cannot create or write its directory, data/lifeboat/. Check that it exists and that the web server\'s user owns it and can write to it.'),
+                ($context['reason'] ?? null) === 'files_dir' => e('The attachments directory is missing or cannot be read, and the database names files in it. Fix FILES_DIR, or back up without attachments.'),
                 ($context['reason'] ?? null) === 'io' => e('A file could not be read or written. Check the free disk space, and that the web server\'s user can write to data/lifeboat/ and to the attachments directory.'),
                 default => e('The archive is damaged, incomplete or not a Lifeboat archive.'),
             },
