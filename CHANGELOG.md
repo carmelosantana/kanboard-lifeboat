@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — Unreleased
+## 0.4.0 — 2026-12-19
 
 - Agents can work with backups through McpServer 0.7.0: read stats, list backups, create one, check that one would
   restore, and follow the run. App admins only, on `/mcp/admin`. Restoring stays with a person: the agent gets a link
