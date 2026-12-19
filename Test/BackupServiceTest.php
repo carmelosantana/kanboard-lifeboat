@@ -13,6 +13,7 @@ use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
 use Kanboard\Plugin\Lifeboat\Model\RetentionIncomplete;
+use Kanboard\Plugin\Lifeboat\Model\RunLock;
 
 /**
  * BackupService on Kanboard's in-memory test database: lock, sweep, export to archives/<name>.part, rename,
@@ -447,5 +448,64 @@ class BackupServiceTest extends LifeboatTestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         $this->service()->create(false, null, 'import', 1);
+    }
+
+    // Kills: an agent run that skips the sweep because its lock came from outside (a crashed run's plaintext would
+    // stay), a run that releases a lock its caller owns, or a log row without the run id.
+    public function testStartedBackupSweepsUnderTheCallersLock(): void
+    {
+        $this->container['lifeboatPaths']->tmp();
+        file_put_contents($this->root.'/tmp/lifeboat-crashed.zip', 'old plaintext');
+        $lock = RunLock::acquire($this->root.'/run.lock', 'backup');
+        $id = $this->service()->createStarted(false, 'agent', 1, $lock, '0123456789abcdef');
+        $this->assertTrue(is_resource($lock));
+        $this->assertTrue(RunLock::heldByARun($this->root.'/run.lock'));
+        RunLock::release($lock);
+        $this->assertSame([], self::names($this->root.'/tmp'));
+        $this->assertSame('agent', $this->container['lifeboatArchives']->get($id)['kind']);
+        $detail = json_decode($this->logRows()[0]['detail'], true);
+        $this->assertSame('0123456789abcdef', $detail['run']);
+        $this->assertSame($id, $detail['archive']);
+    }
+
+    // Kills: a failed started run that leaves its plaintext, or a failure logged without its run id.
+    public function testFailedStartedBackupIsCleanAndLoggedWithItsRun(): void
+    {
+        $exporter = fn (PDO $pdo, TempFiles $tmp): \Closure => function (ExportRequest $r) use ($tmp): never {
+            file_put_contents($tmp->create('.zip'), 'plaintext');
+            throw new LifeboatException('fk_cycle');
+        };
+        $lock = RunLock::acquire($this->container['lifeboatPaths']->runLock(), 'backup');
+        try {
+            $this->service($exporter)->createStarted(false, 'agent', 1, $lock, '0123456789abcdef');
+            $this->fail('expected fk_cycle');
+        } catch (LifeboatException $e) {
+            $this->assertSame('fk_cycle', $e->code());
+        } finally {
+            RunLock::release($lock);
+        }
+        $this->assertSame([], self::names($this->root.'/tmp'));
+        $this->assertSame(['code' => 'fk_cycle', 'run' => '0123456789abcdef'], json_decode($this->logRows()[0]['detail'], true));
+    }
+
+    // Kills: a missing attachments directory silently dropped while the database still names files in it.
+    public function testWithAttachmentsRefusesAMissingDirectoryTheDatabaseNeeds(): void
+    {
+        $env = $this->container['lifeboatEnv'];
+        $env->files = $this->base.'/files';
+        $this->assertFalse($this->service()->withAttachments(true), 'nothing uploaded yet: database only');
+        $this->container['projectModel']->create(['name' => 'P']);
+        $this->container['taskCreationModel']->create(['title' => 'T', 'project_id' => 1]);
+        $this->assertTrue($this->container['db']->table('task_has_files')->insert(['name' => 'a.txt', 'path' => 'tasks/1/x', 'task_id' => 1]));
+        $this->assertFalse($this->service()->withAttachments(false), 'not asked for');
+        try {
+            $this->service()->withAttachments(true);
+            $this->fail('expected a refusal');
+        } catch (LifeboatException $e) {
+            $this->assertSame(['archive_invalid', ['reason' => 'files_dir']], [$e->code(), $e->context()]);
+            $this->assertStringContainsString('attachments directory', ErrorText::of($e, 'backup'));
+        }
+        mkdir($env->files);
+        $this->assertTrue($this->service()->withAttachments(true));
     }
 }

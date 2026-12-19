@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — 2026-12-19
+
+- Agents can work with backups through McpServer 0.7.0: read stats, list backups, create one, check that one would
+  restore, and follow the run. App admins only, on `/mcp/admin`. Restoring stays with a person: the agent gets a link
+  to the Restore page with the backup selected.
+- Backups made by agents have their own retention: the newest 3 are kept, and they never push out a backup a person
+  made.
+- A web backup that includes attachments is refused when the database names attachments but their directory is
+  missing. It used to leave them out without saying so. The command line already refused.
+
 ## 0.3.5 — 2026-12-15
 
 - Run re-authentication tests with both the legacy OTP library and Kanboard’s built-in TOTP helper.

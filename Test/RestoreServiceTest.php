@@ -11,6 +11,7 @@ use Kanboard\Plugin\Lifeboat\Console\BaseCommand;
 use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
+use Kanboard\Plugin\Lifeboat\Model\RunLock;
 use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
 /**
@@ -696,5 +697,19 @@ class RestoreServiceTest extends LifeboatTestCase
         unlink($plain);
 
         return $name;
+    }
+
+    // Kills: a pre-flight that takes a second lock (lease_held against its own caller), lets go of the caller's, or
+    // leaves a crashed run's plaintext or its own behind.
+    public function testPreflightRunsUnderAHeldLock(): void
+    {
+        $id = $this->backup();
+        file_put_contents($this->container['lifeboatPaths']->tmp().'/lifeboat-crashed.zip', 'old plaintext');
+        $lock = RunLock::acquire($this->root.'/run.lock', 'check');
+        $report = $this->service()->preflight($id, null, heldLock: $lock);
+        $this->assertFalse($report->blocking());
+        $this->assertTrue(RunLock::heldByARun($this->root.'/run.lock'));
+        RunLock::release($lock);
+        $this->assertSame([], self::names($this->root.'/tmp'));
     }
 }

@@ -12,7 +12,7 @@ class PluginVersionTest extends Base
         $json = json_decode(file_get_contents(__DIR__.'/../plugin.json'), true);
         $plugin = new Plugin($this->container);
 
-        $this->assertSame('0.3.5', $json['version']);
+        $this->assertSame('0.4.0', $json['version']);
         $this->assertSame($json['version'], $plugin->getPluginVersion());
         $this->assertSame('Lifeboat', $json['name']);
         $this->assertSame($json['name'], $plugin->getPluginName());
@@ -28,6 +28,11 @@ class PluginVersionTest extends Base
                 'plugin' => 'Harbor',
                 'min_version' => '2.3.0',
                 'reason' => 'Styles the Lifeboat admin tools with the settings kit and theme tokens.',
+            ],
+            [
+                'plugin' => 'McpServer',
+                'min_version' => '0.7.0',
+                'reason' => 'Lets agents create and check backups. Restoring stays with a person.',
             ],
         ], $json['recommends']);
     }

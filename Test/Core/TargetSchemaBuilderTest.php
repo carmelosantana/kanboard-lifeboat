@@ -307,10 +307,10 @@ class TargetSchemaBuilderTest extends TestCase
         [, $changed] = self::copyOf(file_get_contents($agents['dir'].'/Schema/Sqlite.php'), $copies, 3);
         $real = realpath($agents['dir']);
         $this->assertSame([
-            2 => 'namespace Lifeboat\\TargetSchema\\Sqlite\\Plugin\\Agents;',
-            19 => '    require_once '.var_export($real.'/Model/ProvenanceBackfill.php', true).';',
-            25 => '    require_once '.var_export($real.'/Model/ProvenanceRelabel.php', true).';',
-        ], $changed);
+            'namespace Lifeboat\\TargetSchema\\Sqlite\\Plugin\\Agents;',
+            '    require_once '.var_export($real.'/Model/ProvenanceBackfill.php', true).';',
+            '    require_once '.var_export($real.'/Model/ProvenanceRelabel.php', true).';',
+        ], array_values($changed), 'Agents may move these lines');
         preg_match('/^const VERSION = (\d+);$/m', file_get_contents($agents['dir'].'/Schema/Sqlite.php'), $m);
         $this->assertSame((int) $m[1], (int) $target->query("SELECT version FROM plugin_schema_versions WHERE plugin = 'agents'")->fetchColumn());
         $this->assertContains('agents', self::tables($target));

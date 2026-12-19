@@ -106,11 +106,13 @@ class RestoreService extends Base
      * Pre-flight only: decrypts and checks the archive, writes nothing outside tmp/ (emptied again), takes no lease.
      * The whole archive decrypts (attachments too), so it runs without a time limit and past a closed tab, and its
      * tmp/ is registered for the shutdown function: a fatal part-way leaves no plaintext behind.
+     *
+     * @param ?resource $heldLock the run lock RunStarter took for this pre-flight (its caller releases it); null: taken here
      */
-    public function preflight(int|string $archiveRef, ?Key $key, bool $trustUnencrypted = false): PreflightReport
+    public function preflight(int|string $archiveRef, ?Key $key, bool $trustUnencrypted = false, $heldLock = null): PreflightReport
     {
         self::longRunning();
-        $lock = RunLock::acquire($this->paths()->runLock(), 'restore');
+        $lock = $heldLock ?? RunLock::acquire($this->paths()->runLock(), 'restore');
         $tmp = null;
         $open = null;
         $run = null;
@@ -130,7 +132,9 @@ class RestoreService extends Base
             if ($run !== null) {
                 unset(self::$inFlight[$run]);
             }
-            RunLock::release($lock);
+            if ($heldLock === null) {
+                RunLock::release($lock);
+            }
         }
     }
 

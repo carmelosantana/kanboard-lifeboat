@@ -258,4 +258,57 @@ class ArchiveModelTest extends LifeboatTestCase
             $this->assertDoesNotMatchRegularExpression(ArchiveModel::NAME_REGEX, $bad);
         }
     }
+
+    // Kills: agent backups sharing the manual pool (ten of them would retire every backup a person made).
+    public function testAgentBackupsHaveTheirOwnPoolOfThree(): void
+    {
+        $manual = [$this->add('manual'), $this->add('manual')];
+        $safety = $this->add('safety');
+        $agent = [];
+        for ($i = 0; $i < 10; $i++) {
+            $agent[] = $this->add('agent');
+            $this->archives()->applyRetention(5, end($agent));
+        }
+        $left = array_map(fn ($r) => (int) $r['id'], $this->archives()->all());
+        $this->assertSame([$agent[9], $agent[8], $agent[7], $safety, $manual[1], $manual[0]], $left);
+    }
+
+    // Kills: an off-by-one in the page, an unstable order between pages, or a page that reads every row.
+    public function testPageIsBoundedAndNewestFirst(): void
+    {
+        $ids = [$this->add('manual'), $this->add('agent'), $this->add('safety')];
+        $page = fn (int $limit, int $offset): array => array_map(fn ($r) => (int) $r['id'], $this->archives()->page($limit, $offset));
+        $this->assertSame([$ids[2], $ids[1]], $page(2, 0));
+        $this->assertSame([$ids[0]], $page(2, 2));
+        $this->assertSame([], $page(2, 3));
+    }
+
+    // Kills: a total that leaves a kind out, sizes counted as rows, or a missing file that is not reported.
+    public function testSummaryCountsRowsBytesAndMissingFiles(): void
+    {
+        $this->assertSame(['count' => 0, 'bytes' => 0, 'kinds' => [], 'passphrase' => 0, 'with_attachments' => 0, 'missing_files' => 0], $this->archives()->summary());
+        $this->add('manual');
+        $gone = $this->add('manual');
+        $this->add('agent');
+        $this->archives()->register($this->fake(), 'manual', 'passphrase', null);
+        unlink($this->archives()->pathOf($gone));
+        $summary = $this->archives()->summary();
+        ksort($summary['kinds']);
+        $this->assertSame(['count' => 4, 'bytes' => 36, 'kinds' => ['agent' => 1, 'manual' => 3], 'passphrase' => 1, 'with_attachments' => 0, 'missing_files' => 1], $summary);
+    }
+
+    // Kills: a presence check that follows a symlink out of archives/, or one that creates the directory.
+    public function testPresentFollowsNoLinkAndCreatesNothing(): void
+    {
+        $id = $this->add('manual');
+        $row = $this->archives()->get($id);
+        $this->assertTrue($this->archives()->present($row));
+        $path = $this->archives()->pathOf($id);
+        rename($path, $this->base.'/elsewhere');
+        symlink($this->base.'/elsewhere', $path);
+        $this->assertFalse($this->archives()->present($row));
+        self::rmTree($this->root);
+        $this->assertFalse($this->archives()->present($row));
+        $this->assertFileDoesNotExist($this->root);
+    }
 }

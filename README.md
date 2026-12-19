@@ -32,7 +32,7 @@ Every Lifeboat page needs an application administrator, except the unlock form o
 
 - **Backups:** create a backup (with or without attachments, with an optional passphrase), download or delete
   an archive. Archives are named `lifeboat-<UTC timestamp>-<16 hex>.zip.lbx`. The last 5 manual backups and the
-  last 3 safety backups are kept. In 0.2.0 these numbers are fixed; there is no setting for them.
+  last 3 safety backups are kept, and the last 3 made by agents (see [MCP tools](#mcp-tools)). In 0.2.0 these numbers are fixed; there is no setting for them.
 - **Restore:** pick an archive, upload one, or use a file placed in `data/lifeboat/import/`. A pre-flight
   checklist runs first (free disk, same Kanboard version, plugins with tables at the same versions, a table
   owner for every table, an admin with a local password). It also lists archive columns this Kanboard lacks:
@@ -238,7 +238,7 @@ database since the switch stays there and is not carried back.
 
 ## The log
 
-Every backup, restore, move (`migrate`), download, delete, unlock and re-authentication is recorded in the
+Every backup, restore, restore check an agent starts (`check`), move (`migrate`), download, delete, unlock and re-authentication is recorded in the
 `lifeboat_log` table (codes and ids only, never paths, keys or codes; for a move, see
 [When a move fails](#when-a-move-fails)). Version 0.2.0 has no log viewer: read the table with your
 database client. When a page shows "error code: …", that is the code its row has. Restores, unlocks, downloads,
@@ -271,6 +271,32 @@ deletes, key display and re-authentication also reach Kanboard's own log as one 
   Settings: the archive's are active now. `./cli lifeboat:restore` prints the report and that reminder.
 - To turn the web restore off entirely, add `define('LIFEBOAT_WEB_RESTORE', false);` to `config.php`. The Restore
   tab then points to the command line. Backups and downloads still work.
+
+## MCP tools
+
+With [McpServer](https://github.com/carmelosantana/kanboard-mcp-server) 0.7.0 or later, agents can look after backups.
+Both tools are on `/mcp/admin` and need an application administrator's token. Lifeboat works the same without McpServer.
+
+| Tool | Action | What it does |
+| --- | --- | --- |
+| `lifeboat_backups` (read-only tokens too) | `stats` | Counts, sizes, the newest backup and its age, the last failure, retention, the last exposure answer, and whether a run is busy |
+| | `list` | Backups, newest first, at most 50 a page |
+| | `status` | One run by its `run_id`, or the latest run of each operation |
+| | `restore_link` | The Restore page with a backup selected, and what the person will need |
+| `lifeboat_run` | `create_backup` | Starts a backup with this instance's key |
+| | `check_restore` | Starts a pre-flight: would this backup restore here? Nothing is changed |
+
+- **A person restores.** The unlock code has to reach a person, the restore asks for their password or 2FA code, and it
+  replaces the API tokens agents sign in with. After a restore, review the MCP tokens: ones revoked since the backup work
+  again.
+- **Runs.** `create_backup` and `check_restore` answer at once with a `run_id`. A run ends as `done`, `failed` with an
+  error code, or `stopped` when its process died. A backup that would not restore here is a finished check with
+  `restorable: false`. With `table_unowned`, a person can still restore it and skip those tables.
+- **Retention.** The newest 3 backups made by agents are kept. They never push out a backup a person made.
+- **What agents never see.** Backup contents, file names, keys, passphrases, account names and server paths. No tool
+  takes a passphrase, deletes a backup or downloads one.
+- **Server.** Starting a run needs PHP-FPM or LiteSpeed. Elsewhere the tools say so, and reads still work.
+  `LIFEBOAT_WEB_RESTORE` set to `false` turns `check_restore` off too.
 
 ## The maintenance lease and the unlock code
 
@@ -323,7 +349,7 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 - **Exposure check.** The Backups tab checks that the web server does not serve `data/lifeboat/` and shows one of
   three states:
   - **served:** the newest archive came back (HTTP 200 starting with the archive's `LBX1` header). A red warning,
-    and a warning in the restore pre-flight. Lifeboat then makes no new manual or scheduled backup until the web
+    and a warning in the restore pre-flight. Lifeboat then makes no new manual, scheduled or agent backup until the web
     server stops serving `data/` (each backup checks again first, so the first backup is the one to look at). A
     restore, and the safety backup it makes, still go ahead;
   - **not served:** any other answer, including a page that answers every URL with a login page;
@@ -365,6 +391,7 @@ archive was trusted. The web Restore tab has no such option and refuses unencryp
 From the plugin harness:
 
 - `./testing/run-plugin-tests.sh Lifeboat` runs the unit tests.
+- `Test/e2e/mcp.sh <McpServer checkout>`, from this repository, runs every MCP action on a throwaway Kanboard.
 - `bash testing/lifeboat/engine-tests.sh all` runs the engine tests on SQLite, MariaDB and Postgres.
 - `bash testing/lifeboat/e2e.sh phase1` runs backup and restore end to end on each engine.
 - `bash testing/lifeboat/e2e.sh phase2` moves each of the three dev Kanboards to the other two engines (all six

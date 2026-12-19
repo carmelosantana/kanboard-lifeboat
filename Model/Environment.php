@@ -55,6 +55,26 @@ class Environment extends Base
     }
 
     /**
+     * True when this SAPI can end the HTTP response while PHP carries on (PHP-FPM, LiteSpeed). Elsewhere
+     * (mod_php with mod_deflate, zlib.output_compression, a buffering proxy) no flush is sure to reach the client
+     * before a long run ends, so web restore (ruling R28) and runs an agent starts are refused.
+     */
+    public function canFinishEarly(): bool
+    {
+        return function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request');
+    }
+
+    /** Ends the HTTP response the client is waiting for; the PHP process carries on. A second call does nothing. */
+    public function finishResponse(): void
+    {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        }
+    }
+
+    /**
      * LIFEBOAT_KEY from the environment; unset and the empty string both mean "no env key" (null), so the key
      * file is used. Any other value goes to KeyStore as is, which refuses a malformed one (key_missing).
      */

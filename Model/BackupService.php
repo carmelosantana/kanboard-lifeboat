@@ -37,10 +37,13 @@ use Pimple\Container;
  *
  * createWithHeldLock() runs the same backup under a run lock its caller already holds (the restore's safety
  * backup, ruling R25): no second flock, no sweep of tmp/ before or after, since tmp/ holds the caller's files.
+ *
+ * createStarted() is a whole run of its own whose lock was taken, and whose exposure check was made, before the
+ * answer went out (RunStarter): tmp/ is swept as in create(), and the caller releases the lock.
  */
 class BackupService extends Base
 {
-    public const KINDS = ['manual', 'safety', 'scheduled'];
+    public const KINDS = ['manual', 'safety', 'scheduled', 'agent'];
     /** At most this many skipped files are listed in the log row; skipped_count has the total. */
     private const SKIPPED_LOGGED = 50;
     /** A part file a crashed or killed run left in archives/ (the cipher's own "<part>.<12 hex>.part" too). */
@@ -104,20 +107,65 @@ class BackupService extends Base
     }
 
     /**
+     * The backup of a run RunStarter started: assertNotServed() and the lock came first, inside the request.
+     *
+     * @param resource $lock the caller's held RunLock; the caller releases it
+     * @param string $runId recorded in this run's log row
+     */
+    public function createStarted(bool $includeFiles, string $kind, ?int $userId, $lock, string $runId): int
+    {
+        if (!is_resource($lock)) {
+            throw new \LogicException('A held run lock is required');
+        }
+
+        return $this->run($includeFiles, null, $kind, $userId, $lock, [], null, $runId);
+    }
+
+    /**
+     * Codex gate 2026-12-09: the instance key sits in data/lifeboat/ next to the archives, so a web server that
+     * hands out data/lifeboat/ (a confirmed LBX1 answer, never "could not check") gets no new archive.
+     */
+    public function assertNotServed(): void
+    {
+        if ($this->container['lifeboatExposure']->status(true)['state'] === ExposureCheck::SERVED) {
+            throw new LifeboatException('destination_refused', ['reason' => 'served']);
+        }
+    }
+
+    /**
+     * Whether a backup asked to include attachments can. Kanboard creates FILES_DIR on the first upload: until then
+     * the answer is false (database only). A missing directory the database names files in (task and project files,
+     * avatars) is archive_invalid {reason: files_dir}, never silently skipped.
+     */
+    public function withAttachments(bool $wanted): bool
+    {
+        if (!$wanted || is_dir($this->env()->filesDir())) {
+            return $wanted;
+        }
+        if ($this->db->table('task_has_files')->exists()
+            || $this->db->table('project_has_files')->exists()
+            || $this->db->table('users')->neq('avatar_path', '')->notNull('avatar_path')->exists()) {
+            throw new LifeboatException('archive_invalid', ['reason' => 'files_dir']);
+        }
+
+        return false;
+    }
+
+    /**
      * @param ?resource $heldLock null: take (and release) the run lock here
      * @param list<int> $protect archives retention keeps besides the new one
+     * @param ?string $runId set for a started run: its checks are done and, though the lock is the caller's, tmp/ is its own
      */
-    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect, ?callable $onLocked = null): int
+    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect, ?callable $onLocked = null, ?string $runId = null): int
     {
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
         }
-        // Codex gate 2026-12-09: the instance key sits in data/lifeboat/ next to the archives, so a web server that
-        // hands out data/lifeboat/ (a confirmed LBX1 answer, never "could not check") gets no new archive. A
-        // restore's safety backup still runs; the restore pre-flight warns about the same answer (ruling R4).
-        if ($kind !== 'safety' && $this->container['lifeboatExposure']->status(true)['state'] === ExposureCheck::SERVED) {
-            throw new LifeboatException('destination_refused', ['reason' => 'served']);
+        // A restore's safety backup still runs; the restore pre-flight warns about the same answer (ruling R4).
+        if ($kind !== 'safety' && $runId === null) {
+            $this->assertNotServed();
         }
+        $logged = $runId === null ? [] : ['run' => $runId];
         if (function_exists('set_time_limit')) {
             @set_time_limit(0);
         }
@@ -133,7 +181,7 @@ class BackupService extends Base
                 }
             }
             $tmp = $this->tempFiles();
-            $own = $heldLock === null;
+            $own = $heldLock === null || $runId !== null;
             if ($own) {
                 $tmp->sweep();
             }
@@ -176,13 +224,13 @@ class BackupService extends Base
                 'skipped' => array_slice($result->skipped, 0, self::SKIPPED_LOGGED),
                 'skipped_count' => count($result->skipped),
                 'retention_deleted' => $deleted,
-            ], $userId);
+            ] + $logged, $userId);
         } catch (\Throwable $e) {
             if ($run !== null && isset(self::$inFlight[$run])) {
                 self::discard(self::$inFlight[$run]);
                 unset(self::$inFlight[$run]);
             }
-            $this->safeLog('backup', 'fail', ['code' => LogModel::errorCode($e)], $userId);
+            $this->safeLog('backup', 'fail', ['code' => LogModel::errorCode($e)] + $logged, $userId);
             throw $e;
         } finally {
             if ($lock !== null && $heldLock === null) {

@@ -13,11 +13,14 @@ use Kanboard\Plugin\Lifeboat\Model\Environment;
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\Lease;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
+use Kanboard\Plugin\Lifeboat\Model\McpBackups;
 use Kanboard\Plugin\Lifeboat\Model\MoveService;
 use Kanboard\Plugin\Lifeboat\Model\Paths;
 use Kanboard\Plugin\Lifeboat\Model\Progress;
 use Kanboard\Plugin\Lifeboat\Model\Reauth;
 use Kanboard\Plugin\Lifeboat\Model\RestoreService;
+use Kanboard\Plugin\Lifeboat\Model\RunStarter;
+use Kanboard\Plugin\Lifeboat\Model\RunStatus;
 use Kanboard\Plugin\Lifeboat\Model\SettingsModel;
 use Kanboard\Plugin\Lifeboat\Subscriber\MaintenanceGate;
 
@@ -47,6 +50,8 @@ class Plugin extends Base
         );
         $this->container['lifeboatReauth'] = fn ($c) => new Reauth($c);
         $this->container['lifeboatMove'] = fn ($c) => new MoveService($c);
+        $this->container['lifeboatRuns'] = fn ($c) => new RunStarter($c);
+        $this->container['lifeboatRunStatus'] = fn ($c) => new RunStatus($c);
 
         // The 503 gate runs before every other app.bootstrap listener (other plugins' onStartup included), on
         // index.php, jsonrpc.php, ./cli and the queue worker alike. The gate is looked up per dispatch.
@@ -85,6 +90,21 @@ class Plugin extends Base
         $this->container['cli']->add(new RestoreCommand($this->container));
         $this->container['cli']->add(new UnlockCommand($this->container));
         $this->container['cli']->add(new MigrateCommand($this->container));
+    }
+
+    /** The handlers mcp-tools.json names, for McpServer. Called only when that plugin is installed. */
+    public function getMcpHandlers(): array
+    {
+        $backups = new McpBackups($this->container);
+
+        return [
+            'backupStats' => $backups->backupStats(...),
+            'listBackups' => $backups->listBackups(...),
+            'runStatus' => $backups->runStatus(...),
+            'restoreLink' => $backups->restoreLink(...),
+            'createBackup' => $backups->createBackup(...),
+            'checkRestore' => $backups->checkRestore(...),
+        ];
     }
 
     public function getPluginName(): string        { return 'Lifeboat'; }

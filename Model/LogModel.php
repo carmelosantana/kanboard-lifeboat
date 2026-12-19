@@ -78,12 +78,15 @@ class LogModel extends Base
         $this->announce((string) $row['action'], $outcome);
     }
 
-    /** The newest $action row (by $userId when given) with its detail decoded, or null. */
-    public function latest(string $action, ?int $userId = null): ?array
+    /** The newest $action row (by $userId and with $outcome when given) with its detail decoded, or null. */
+    public function latest(string $action, ?int $userId = null, ?string $outcome = null): ?array
     {
         $query = $this->db->table(self::TABLE)->eq('action', $action);
         if ($userId !== null) {
             $query->eq('user_id', $userId);
+        }
+        if ($outcome !== null) {
+            $query->eq('outcome', $outcome);
         }
         $row = $query->desc('id')->findOne();
         if (!is_array($row)) {
@@ -92,6 +95,19 @@ class LogModel extends Base
         $row['detail'] = json_decode((string) $row['detail'], true) ?: [];
 
         return $row;
+    }
+
+    /** The row of the run an agent started as $runId, its detail decoded, among the newest $limit backups and checks. */
+    public function run(string $runId, int $limit = 200): ?array
+    {
+        foreach ($this->db->table(self::TABLE)->in('action', ['backup', 'check'])->desc('id')->limit($limit)->findAll() as $row) {
+            $detail = json_decode((string) $row['detail'], true) ?: [];
+            if (($detail['run'] ?? null) === $runId) {
+                return ['detail' => $detail] + $row;
+            }
+        }
+
+        return null;
     }
 
     /**

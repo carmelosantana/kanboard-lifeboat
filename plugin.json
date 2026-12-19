@@ -1,7 +1,7 @@
 {
     "name": "Lifeboat",
     "description": "Encrypted backup and restore of the Kanboard database and attachments, and moves between SQLite, MySQL/MariaDB and Postgres.",
-    "version": "0.3.5",
+    "version": "0.4.0",
     "author": "Carmelo Santana",
     "homepage": "https://github.com/carmelosantana/kanboard-lifeboat",
     "license": "MIT",
@@ -13,6 +13,11 @@
             "plugin": "Harbor",
             "min_version": "2.3.0",
             "reason": "Styles the Lifeboat admin tools with the settings kit and theme tokens."
+        },
+        {
+            "plugin": "McpServer",
+            "min_version": "0.7.0",
+            "reason": "Lets agents create and check backups. Restoring stays with a person."
         }
     ]
 }
