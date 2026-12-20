@@ -1,9 +1,11 @@
 /*
  * Lifeboat (Settings → Lifeboat). No inline script anywhere (Kanboard's CSP); everything binds here.
  *  - form.lifeboat-action: posted with fetch; the step list polls the status endpoint every 2 s meanwhile, and
- *    the page follows Kanboard's X-Ajax-Redirect when the post answers. A post answered early (X-Lifeboat-Running:
- *    a backup on FPM) or not at all (a proxy's 504, a lost connection) keeps following the progress until the run
- *    is done (reload), failed (its message) or stopped (data-msg-stopped). While status is out of reach the page
+ *    .lifeboat-status beside the button shows a spinner and the current step's label (the list itself stays
+ *    hidden when the form has one); a failed or stopped run swaps the spinner for a cross. The page follows
+ *    Kanboard's X-Ajax-Redirect when the post answers. A post answered early (X-Lifeboat-Running: a backup on
+ *    FPM) or not at all (a proxy's 504, a lost connection) keeps following the progress until the run is done
+ *    (reload), failed (its message) or stopped (data-msg-stopped). While status is out of reach the page
  *    says so (data-msg-gone) and keeps trying; it carries on once status answers again.
  *  - ol.lifeboat-steps[data-op=restore|move] (the restore's or the move's progress page): polls status until the
  *    run is done or failed, the session ends (a restore ends every session, so status stops answering JSON), or
@@ -40,6 +42,7 @@
                 li.classList.add(progress.state === 'failed' ? 'lifeboat-failed' : 'lifeboat-current');
             }
         });
+        status(list, items[current] || items[0], progress.state);
         var message = list.parentNode.querySelector('.lifeboat-progress-message');
         var detail = progress.detail || {};
         if (message && (progress.state === 'failed' || (progress.state === 'done' && Object.keys(detail).length > 0))) {
@@ -69,6 +72,21 @@
         if (progress.state === 'done') {
             done(list.parentNode, progress);
         }
+    }
+
+    // The form's spinner and step label beside its button (.lifeboat-status), when it has one. state: running,
+    // done or failed (a stopped run shows as failed).
+    function status(list, item, state) {
+        var box = list.parentNode.querySelector('.lifeboat-status');
+        if (!box) {
+            return;
+        }
+        var text = box.querySelector('.lifeboat-status-text');
+        if (text && item) {
+            text.textContent = item.textContent;
+        }
+        box.setAttribute('data-state', state);
+        box.hidden = false;
     }
 
     // A finished move: how long it took, the columns compared at single precision (Decision 13) and the columns
@@ -204,7 +222,7 @@
         }
         var stop = function () {};
         if (list) {
-            list.hidden = false;
+            list.hidden = !!form.querySelector('.lifeboat-status');
             render(list, {current: list.querySelector('li[data-step]').getAttribute('data-step'), state: 'running'});
             stop = poll(list, form.getAttribute('data-op'), function () {});
         }
@@ -272,6 +290,7 @@
                     li.classList.remove('lifeboat-current');
                     li.classList.add('lifeboat-failed');
                 });
+                status(list, list.querySelector('li.lifeboat-failed'), 'failed');
             }
             if (button) {
                 button.disabled = false;

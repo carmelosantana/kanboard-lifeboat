@@ -106,6 +106,22 @@ class ExporterTest extends TestCase
         return array_values(array_diff(scandir($this->dir.'/tmp'), ['.', '..']));
     }
 
+    /** 0.3.4: the exporter names each phase as it starts, for the Backups page's status line. */
+    public function testReportsEachPhaseAsItStarts(): void
+    {
+        file_put_contents($this->dir.'/files/tasks/12/a', 'attachment');
+        foreach ([[$this->dir.'/files', ['database', 'files', 'encrypt']], [null, ['database', 'encrypt']]] as [$files, $expected]) {
+            $steps = [];
+            $r = $this->request($files);
+            $this->exporter()->export(new ExportRequest($r->kanboardVersion, $r->plugins, $r->filesDir, $r->outPath, $r->key,
+                onStep: function (string $step) use (&$steps): void {
+                    $steps[] = [$step, is_file($this->dir.'/out/a.lbx')];
+                }));
+            $this->assertSame(array_map(fn ($s) => [$s, false], $expected), $steps, 'every phase is named before the archive exists');
+            unlink($this->dir.'/out/a.lbx');
+        }
+    }
+
     public function testExcludesNeverCopied(): void
     {
         // Kills: NEVER_COPIED ignored; own (lifeboat_) tables filtered out (an archive must be complete).

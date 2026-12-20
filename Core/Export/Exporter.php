@@ -20,6 +20,7 @@ use PDO;
  * A backup (spec: Flows → Backup, steps 1–3): pre-flight free disk, snapshot, stream every table but
  * Policy::NEVER_COPIED (Lifeboat's own tables included) into a plaintext zip under tmp/, add the files tree,
  * write the manifest last, then encrypt the zip to ExportRequest::outPath under the manifest's archive id.
+ * ExportRequest::onStep hears each phase (database, files, encrypt) as it starts.
  *
  * The plaintext zip and the SQLite snapshot copy are released in a `finally`; on any failure nothing is left
  * at outPath (ArchiveCipher writes a part file and renames only once the last chunk is out).
@@ -54,7 +55,11 @@ final class Exporter
         try {
             $writer = ArchiveWriter::open($zipPath);
             try {
+                self::step($r, 'database');
                 $this->addTables($writer);
+                if ($r->filesDir !== null) {
+                    self::step($r, 'files');
+                }
                 foreach ($files as [$relative, $absolute]) {
                     clearstatcache(true, $absolute);
                     if (is_link($absolute) || !is_file($absolute)) {
@@ -77,6 +82,7 @@ final class Exporter
                 $writer->abort();
                 throw $e;
             }
+            self::step($r, 'encrypt');
             ArchiveCipher::encrypt($zipPath, $r->outPath, $r->key, $id);
         } finally {
             $this->tmp->release($zipPath);
@@ -90,6 +96,13 @@ final class Exporter
         }
 
         return new ExportResult(bin2hex($id), $r->outPath, $size, $sha256, $manifest, $skipped);
+    }
+
+    private static function step(ExportRequest $r, string $step): void
+    {
+        if ($r->onStep !== null) {
+            ($r->onStep)($step);
+        }
     }
 
     /** Streams every exported table from the snapshot. The snapshot ends before files are added. */

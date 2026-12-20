@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- While a backup made from the Backups page runs, a spinner and the current step now show beside the Create
+  backup button: preparing, exporting the database, adding the attachments, encrypting, storing. They replace the
+  one-item step list that appeared under the form and was gone when the backup finished. A failed or stopped
+  backup swaps the spinner for a cross on the step it stopped at and keeps its message under the form.
+
 ## 0.4.1 — 2026-12-20
 
 - Run archive and schema cleanup tests on PHP builds without GLOB_BRACE, including Alpine.

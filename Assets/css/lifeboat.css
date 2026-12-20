@@ -22,3 +22,12 @@
 .lifeboat-code, .lifeboat-key { font-size: 1.3em; letter-spacing: .08em; word-break: break-all; user-select: all; }
 .lifeboat-identity { word-break: break-all; }
 .lifeboat-config-lines pre { white-space: pre-wrap; word-break: break-all; user-select: all; }
+.lifeboat-action .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5em .8em; }
+.lifeboat-status { display: inline-flex; align-items: center; gap: .5em; color: var(--muted-foreground, #777); }
+.lifeboat-status[hidden] { display: none; }
+.lifeboat-status[data-state="done"] { color: var(--success, #3c763d); }
+.lifeboat-status[data-state="failed"] { color: var(--destructive, #b94a48); }
+.lifeboat-status:not([data-state="running"]) .fa-spinner { display: none; }
+.lifeboat-status[data-state="done"] .lifeboat-status-text::after { content: " \2713"; }
+.lifeboat-status[data-state="failed"] .lifeboat-status-text::after { content: " \2717"; }
+@media (prefers-reduced-motion: reduce) { .lifeboat-status .fa-pulse { animation: none; } }

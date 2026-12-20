@@ -51,6 +51,27 @@ class BackupsUiTest extends LifeboatControllerCase
         }
     }
 
+    /**
+     * 0.3.4: a running backup shows a spinner and its current step beside the button (a live region), not a one-item
+     * step list under the form. The list stays hidden: lifeboat.js reads its status URL, wording and step labels.
+     */
+    public function testCreateShowsTheRunBesideTheButton(): void
+    {
+        [, , $out] = $this->ui('backups');
+
+        $this->assertMatchesRegularExpression(
+            '#<div class="form-actions">\s*<button type="submit" class="btn btn-blue">[^<]*</button>\s*'
+            .'<span class="lifeboat-status" role="status" aria-live="polite" hidden>\s*'
+            .'<i class="fa fa-spinner fa-pulse" aria-hidden="true"></i>\s*<span class="lifeboat-status-text"></span>\s*</span>\s*</div>#',
+            $out,
+        );
+        $this->assertMatchesRegularExpression('/<ol class="lifeboat-steps" hidden/', $out);
+        // A label for every step a backup can report, in its order: the status line shows the current one.
+        preg_match_all('/<li data-step="([a-z_]+)">[^<]+<\/li>/', $out, $steps);
+        $this->assertSame(BackupService::steps(true), $steps[1]);
+        $this->assertStringContainsString('lifeboat-status', file_get_contents(__DIR__.'/../Assets/js/lifeboat.js'));
+    }
+
     public function testCreateMakesABackupAndRedirects(): void
     {
         // A server that cannot finish a response early (mod_php) runs the backup inside the request, as before.
@@ -64,7 +85,8 @@ class BackupsUiTest extends LifeboatControllerCase
         $this->assertNotEmpty($this->flash()['success'] ?? null);
         $progress = $this->container['lifeboatProgress']->read('backup');
         $this->assertSame('done', $progress['state']);
-        $this->assertSame(['backup'], $progress['steps']);
+        $this->assertSame(['prepare', 'database', 'encrypt', 'store'], $progress['steps'], 'no attachments: no files step');
+        $this->assertSame('store', $progress['current']);
     }
 
     /**
