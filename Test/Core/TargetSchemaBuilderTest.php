@@ -145,11 +145,10 @@ class TargetSchemaBuilderTest extends TestCase
 
         $this->assertSame(0700, fileperms($this->cache()) & 0777);
         $this->assertSame(0700, fileperms($this->cache().'/sqlite') & 0777);
-        $files = glob($this->cache().'/sqlite/{,.}*', GLOB_BRACE);
-        $files = array_values(array_filter($files, fn (string $f) => !in_array(basename($f), ['.', '..'], true)));
+        $files = new FilesystemIterator($this->cache().'/sqlite');
         $this->assertCount(3, $files, 'no temporary file is left behind');
         foreach ($files as $file) {
-            $this->assertSame(0600, fileperms($file) & 0777, basename($file));
+            $this->assertSame(0600, $file->getPerms() & 0777, $file->getFilename());
         }
     }
 

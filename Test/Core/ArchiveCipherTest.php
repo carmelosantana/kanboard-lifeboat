@@ -29,9 +29,9 @@ class ArchiveCipherTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (glob($this->dir.'/{,.}*', GLOB_BRACE) ?: [] as $f) {
-            if (is_file($f)) {
-                unlink($f);
+        foreach (new FilesystemIterator($this->dir) as $file) {
+            if ($file->isFile()) {
+                unlink($file->getPathname());
             }
         }
         rmdir($this->dir);
