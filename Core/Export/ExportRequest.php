@@ -15,6 +15,8 @@ final readonly class ExportRequest
      * @param string $outPath where the encrypted archive is written (ArchiveCipher publishes it by rename)
      * @param list<string> $excludeDirs absolute directories never walked, whole subtree, compared by realpath
      *     (the glue passes Lifeboat's own data directory, so the key and the archives never enter an archive)
+     * @param ?\Closure(string): void $onStep called as each phase starts: database, files (only with a
+     *     files directory), encrypt
      */
     public function __construct(
         public string $kanboardVersion,
@@ -23,6 +25,7 @@ final readonly class ExportRequest
         public string $outPath,
         public Key $key,
         public array $excludeDirs = [],
+        public ?\Closure $onStep = null,
     ) {
     }
 }

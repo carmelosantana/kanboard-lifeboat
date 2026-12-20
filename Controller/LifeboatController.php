@@ -9,6 +9,7 @@ use Kanboard\Plugin\Lifeboat\Core\Crypto\KeyStore;
 use Kanboard\Plugin\Lifeboat\Core\Fs\PrivateFile;
 use Kanboard\Plugin\Lifeboat\Core\LifeboatException;
 use Kanboard\Plugin\Lifeboat\Model\ArchiveModel;
+use Kanboard\Plugin\Lifeboat\Model\BackupService;
 use Kanboard\Plugin\Lifeboat\Model\ErrorText;
 use Kanboard\Plugin\Lifeboat\Model\ExposureCheck;
 use Kanboard\Plugin\Lifeboat\Model\LogModel;
@@ -102,19 +103,21 @@ class LifeboatController extends BaseController
         $started = false;
         $sent = false;
         try {
+            $includeFiles = $this->container['lifeboatBackup']->withAttachments($this->rawString('include_files') === '1');
             $this->container['lifeboatBackup']->create(
-                $this->container['lifeboatBackup']->withAttachments($this->rawString('include_files') === '1'),
+                $includeFiles,
                 $passphrase === '' ? null : $passphrase,
                 'manual',
                 $this->userId(),
-                function () use (&$started, &$sent, $early, $backups): void {
+                function () use (&$started, &$sent, $early, $backups, $includeFiles): void {
                     $started = true;
-                    $this->track(fn (Progress $p) => $p->start('backup', ['backup']));
+                    $this->track(fn (Progress $p) => $p->start('backup', BackupService::steps($includeFiles)));
                     if ($early) {
                         $this->answerBackupStarted($backups);
                         $sent = true;
                     }
                 },
+                fn (string $step) => $this->track(fn (Progress $p) => $p->step('backup', $step)),
             );
             unset($passphrase);
             $this->track(fn (Progress $p) => $p->finish('backup', 'done'));

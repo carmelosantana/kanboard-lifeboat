@@ -35,6 +35,26 @@ class BackupServiceTest extends LifeboatTestCase
         };
     }
 
+    /** 0.3.4: the steps a backup reports, in order; the list it starts with names every one of them. */
+    public function testReportsItsSteps(): void
+    {
+        $this->assertSame(['prepare', 'database', 'files', 'encrypt', 'store'], BackupService::steps(true));
+        $this->assertSame(['prepare', 'database', 'encrypt', 'store'], BackupService::steps(false));
+
+        $steps = [];
+        $this->service()->create(false, null, 'manual', 1, null, function (string $step) use (&$steps): void {
+            $steps[] = [$step, count($this->container['lifeboatArchives']->all())];
+        });
+        $this->assertSame([['database', 0], ['encrypt', 0], ['store', 0]], $steps, 'store is named before the row is registered');
+    }
+
+    /** A step callback that throws (a progress file that cannot be written) never fails the backup. */
+    public function testAFailingStepCallbackNeverFailsTheBackup(): void
+    {
+        $id = $this->service()->create(false, null, 'manual', 1, null, static fn () => throw new \RuntimeException('no progress'));
+        $this->assertNotNull($this->container['lifeboatArchives']->get($id));
+    }
+
     public function testRetentionRunsUnderTheRunLock(): void
     {
         $probe = new class ($this->container, $this->root.'/run.lock') extends ArchiveModel {

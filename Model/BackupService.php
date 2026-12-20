@@ -44,6 +44,8 @@ use Pimple\Container;
 class BackupService extends Base
 {
     public const KINDS = ['manual', 'safety', 'scheduled', 'agent'];
+    /** The steps a run reports (create()'s $onStep), in order: prepare starts with the run lock; files only with attachments. */
+    private const STEPS = ['prepare', 'database', 'files', 'encrypt', 'store'];
     /** At most this many skipped files are listed in the log row; skipped_count has the total. */
     private const SKIPPED_LOGGED = 50;
     /** A part file a crashed or killed run left in archives/ (the cipher's own "<part>.<12 hex>.part" too). */
@@ -77,16 +79,24 @@ class BackupService extends Base
         $this->freeBytes = $freeBytes ?? static fn (string $dir): float|false => @disk_free_space($dir);
     }
 
+    /** @return list<string> the steps of a run, in order, for the progress list it starts with */
+    public static function steps(bool $includeFiles): array
+    {
+        return array_values(array_filter(self::STEPS, fn (string $s) => $includeFiles || $s !== 'files'));
+    }
+
     /**
      * Runs one backup and answers the new archive's row id.
      *
      * @param ?callable(): void $onLocked called once the run lock is held (the progress display starts there, so
      *     a run that loses the lock never touches the progress of the run that holds it; ruling R29); whatever it
      *     throws is ignored
+     * @param ?callable(string): void $onStep called as each step after prepare starts (see steps()); whatever it
+     *     throws is ignored
      */
-    public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, ?callable $onLocked = null): int
+    public function create(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, ?callable $onLocked = null, ?callable $onStep = null): int
     {
-        return $this->run($includeFiles, $passphrase, $kind, $userId, null, [], $onLocked);
+        return $this->run($includeFiles, $passphrase, $kind, $userId, null, [], $onLocked, null, $onStep);
     }
 
     /**
@@ -156,8 +166,17 @@ class BackupService extends Base
      * @param list<int> $protect archives retention keeps besides the new one
      * @param ?string $runId set for a started run: its checks are done and, though the lock is the caller's, tmp/ is its own
      */
-    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect, ?callable $onLocked = null, ?string $runId = null): int
+    private function run(bool $includeFiles, #[\SensitiveParameter] ?string $passphrase, string $kind, ?int $userId, $heldLock, array $protect, ?callable $onLocked = null, ?string $runId = null, ?callable $onStep = null): int
     {
+        $step = static function (string $name) use ($onStep): void {
+            if ($onStep === null) {
+                return;
+            }
+            try {
+                $onStep($name);
+            } catch (\Throwable) {
+            }
+        };
         if (!in_array($kind, self::KINDS, true)) {
             throw new \InvalidArgumentException('Unknown backup kind');
         }
@@ -202,8 +221,10 @@ class BackupService extends Base
                 outPath: $part,
                 key: $key,
                 excludeDirs: [$this->paths()->root()],
+                onStep: $step,
             ));
             unset($key);
+            $step('store');
 
             if (!@rename($part, $final)) {
                 throw new LifeboatException('archive_invalid', ['reason' => 'io']);

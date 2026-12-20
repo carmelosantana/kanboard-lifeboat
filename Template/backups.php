@@ -1,6 +1,7 @@
 <?php
 /**
- * Settings → Lifeboat → Backups: the exposure warning, the create form (lifeboat.js posts it and shows the steps)
+ * Settings → Lifeboat → Backups: the exposure warning, the create form (lifeboat.js posts it and shows the current
+ * step beside the button)
  * and the archive list. $archives, $exposure (ExposureCheck::status()), $curl, $application_url_set, $skipped come from
  * LifeboatController::backups.
  */
@@ -72,14 +73,22 @@
             </div>
             <div class="form-actions">
                 <button type="submit" class="btn btn-blue"><?= $this->text->e(t('Create backup')) ?></button>
+                <span class="lifeboat-status" role="status" aria-live="polite" hidden>
+                    <i class="fa fa-spinner fa-pulse" aria-hidden="true"></i>
+                    <span class="lifeboat-status-text"></span>
+                </span>
             </div>
-            <?php // lifeboat.js reads the status URL from the step list, as on the restore's and the move's progress page. ?>
+            <?php // The list stays hidden: lifeboat.js reads its status URL and wording, and shows the current step beside the button. ?>
             <ol class="lifeboat-steps" hidden
                 data-status-url="<?= $this->url->href('LifeboatStatusController', 'status', ['plugin' => 'Lifeboat']) ?>"
                 data-msg-waiting="<?= $this->text->e(t('The server stopped waiting for an answer. Lifeboat is checking whether the backup is still running.')) ?>"
                 data-msg-stopped="<?= $this->text->e(t('The backup stopped before it finished, most likely ended by the host (a time limit or memory). Nothing was kept. Run ./cli lifeboat:backup on the server instead.')) ?>"
                 data-msg-gone="<?= $this->text->e(t('This page lost contact with Kanboard and is still trying. The backup may still be running: refresh the page in a few minutes to see whether it finished.')) ?>">
-                <li data-step="backup"><?= $this->text->e(t('Export, encrypt and store the archive')) ?></li>
+                <li data-step="prepare"><?= $this->text->e(t('Preparing the backup')) ?></li>
+                <li data-step="database"><?= $this->text->e(t('Exporting the database')) ?></li>
+                <li data-step="files"><?= $this->text->e(t('Adding the attachments')) ?></li>
+                <li data-step="encrypt"><?= $this->text->e(t('Encrypting the archive')) ?></li>
+                <li data-step="store"><?= $this->text->e(t('Storing the archive')) ?></li>
             </ol>
             <p class="lifeboat-progress-message" hidden></p>
         </form>
