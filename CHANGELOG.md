@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-20
 
 - While a backup made from the Backups page runs, a spinner and the current step now show beside the Create
   backup button: preparing, exporting the database, adding the attachments, encrypting, storing. They replace the
