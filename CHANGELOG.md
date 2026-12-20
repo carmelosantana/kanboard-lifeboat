@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 — 2026-12-20
+
+- Run archive and schema cleanup tests on PHP builds without GLOB_BRACE, including Alpine.
+- No change to plugin behavior.
+
 ## 0.4.0 — 2026-12-19
 
 - Agents can work with backups through McpServer 0.7.0: read stats, list backups, create one, check that one would
